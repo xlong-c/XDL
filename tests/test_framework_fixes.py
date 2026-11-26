@@ -120,6 +120,35 @@ def test_callback_and_task_registries() -> None:
     assert _get_registry("task") is TASK_REGISTRY
 
 
+def test_model_checkpoint_retains_only_save_top_k_without_monitor(
+    tmp_path: Path,
+) -> None:
+    checkpoint = ModelCheckpoint(
+        dirpath=str(tmp_path),
+        save_top_k=1,
+        monitor=None,
+        every_n_epochs=1,
+        save_last=False,
+    )
+    trainer = Trainer(max_epochs=3, device="cpu", callbacks=[checkpoint])
+
+    class SavingModel(DummyModel):
+        def save_checkpoint(self, base_dir: str, **kwargs: object) -> str:
+            path = Path(base_dir) / f"epoch-{self.current_epoch}.pt"
+            path.mkdir()
+            (path / "checkpoint.pt").write_bytes(b"checkpoint")
+            return str(path)
+
+    model = SavingModel()
+    for epoch in range(1, 4):
+        model._current_epoch = epoch
+        checkpoint._save_checkpoint(trainer, model, "epoch")
+
+    retained = list(tmp_path.iterdir())
+    assert len(retained) == 1
+    assert retained[0].name == "epoch-3.pt"
+
+
 def test_fsdp_collective_sampling_guard() -> None:
     """验证当模型声明或检测到 FSDP 活跃时, 强制集体采样以防死锁."""
     model = DummyModel()

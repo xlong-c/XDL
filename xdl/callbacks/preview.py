@@ -29,6 +29,7 @@ class PreviewCallback(Callback):
         first_val_batch_only: bool = True,
         priority: int = 300,
         collective: bool = False,
+        report_preview: Optional[Callable[[Any, int, int], None]] = None,
     ) -> None:
         super().__init__(priority=priority)
         self.output_dir = Path(output_dir) if output_dir is not None else None
@@ -43,6 +44,7 @@ class PreviewCallback(Callback):
         )
         self.first_val_batch_only = bool(first_val_batch_only)
         self.collective = bool(collective)
+        self.report_preview = report_preview
         self._logger = logging.getLogger(__name__)
         self._warned_missing = False
 
@@ -95,7 +97,8 @@ class PreviewCallback(Callback):
         core_module: "CoreModel",
         batch: Any,
     ) -> None:
-        if not self.collective and not self._is_main_process(trainer, core_module):
+        is_main = self._is_main_process(trainer, core_module)
+        if not self.collective and not is_main:
             return
 
         method = getattr(core_module, self.method_name, None)
@@ -111,22 +114,25 @@ class PreviewCallback(Callback):
         if self.collective:
             trainer.wait_for_everyone()
             try:
-                if self.output_dir is not None and self._is_main_process(
-                    trainer, core_module
-                ):
+                if self.output_dir is not None and is_main:
                     self.output_dir.mkdir(parents=True, exist_ok=True)
-                self._invoke_method(method, batch)
+                result = self._invoke_method(method, batch)
             finally:
                 trainer.wait_for_everyone()
         else:
             if self.output_dir is not None:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
-            self._invoke_method(method, batch)
+            result = self._invoke_method(method, batch)
 
-    def _invoke_method(self, method: Callable[..., Any], batch: Any) -> None:
+        if is_main and self.report_preview is not None and result is not None:
+            try:
+                self.report_preview(result, trainer.global_step, trainer.current_epoch)
+            except Exception:
+                self._logger.exception("Could not report completed preview")
+
+    def _invoke_method(self, method: Callable[..., Any], batch: Any) -> Any:
         if self.output_dir is None:
-            method(batch)
-            return
+            return method(batch)
 
         signature = inspect.signature(method)
         parameters = list(signature.parameters.values())
@@ -134,8 +140,7 @@ class PreviewCallback(Callback):
             parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters
         )
         if "output_dir" in signature.parameters or has_var_keyword:
-            method(batch, output_dir=self.output_dir)
-            return
+            return method(batch, output_dir=self.output_dir)
 
         positional_capacity = sum(
             1
@@ -151,6 +156,5 @@ class PreviewCallback(Callback):
             for parameter in parameters
         )
         if has_var_positional or positional_capacity >= 2:
-            method(batch, self.output_dir)
-        else:
-            method(batch)
+            return method(batch, self.output_dir)
+        return method(batch)

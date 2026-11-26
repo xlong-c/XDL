@@ -83,7 +83,7 @@ func (m *Manager) Recover(ctx context.Context) error {
 	}
 	for _, run := range runs {
 		switch run.Status {
-		case store.StatusStarting, store.StatusRunning, store.StatusPaused, store.StatusPauseRequested, store.StatusStopping,
+		case store.StatusStarting, store.StatusValidating, store.StatusRunning, store.StatusPaused, store.StatusPauseRequested, store.StatusStopping,
 			store.StatusCheckpointPausing:
 			if err := m.database.UpdateRunStatus(ctx, run.ID, store.StatusInterrupted, "dashboard service restarted"); err != nil {
 				return err
@@ -209,6 +209,7 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 	}
 	now := time.Now().UTC()
 	configJSON := map[string]any{
+		"max_epochs":           parameters["trainer.max_epochs"],
 		"submitted_parameters": request.Parameters,
 		"resolved_parameters":  parameters,
 		"launcher":             launcher,
@@ -242,10 +243,25 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 	return run, nil
 }
 
-// SubmitWorkflow 以不可变 workflow 快照创建 run.
-//
-// 语义预检在创建快照时已完成; 这里重新做结构校验与规范化, 并把规范化快照固化到
-// run 目录, 保证 run 使用的图不随后续 workflow 记录变化而变化.
+func workflowMaxEpochs(snapshot workflow.Snapshot) int {
+	for _, node := range snapshot.Nodes {
+		if node.Kind != "trainer" {
+			continue
+		}
+		value, exists := node.Params["max_epochs"]
+		if !exists {
+			return 1 // Default declared for builtin:Trainer in the node catalog.
+		}
+		if number, ok := value.(json.Number); ok {
+			if epochs, err := number.Int64(); err == nil {
+				return int(epochs)
+			}
+		}
+	}
+	return 0
+}
+
+// SubmitWorkflow creates a run with a frozen copy of the validated workflow snapshot.
 func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request WorkflowSubmitRequest) (store.Run, error) {
 	item, err := m.database.GetWorkflow(ctx, workflowID)
 	if err != nil {
@@ -360,6 +376,7 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 	}
 	now := time.Now().UTC()
 	configJSON := map[string]any{
+		"max_epochs":             workflowMaxEpochs(snapshot),
 		"workflow_id":            workflowID,
 		"workflow_name":          snapshot.Name,
 		"workflow_snapshot_hash": snapshotHash,
@@ -525,27 +542,21 @@ func (m *Manager) resolveParent(ctx context.Context, parentID, checkpoint string
 		return store.Run{}, "", fmt.Errorf("load parent run: %w", err)
 	}
 	if checkpoint == "" {
+		if parent.Status == store.StatusSucceeded {
+			return store.Run{}, "", errors.New("run already completed; select an earlier checkpoint to resume")
+		}
 		checkpoint = parent.CheckpointPath
 	}
 	if checkpoint == "" {
 		return store.Run{}, "", errors.New("parent run has no checkpoint")
 	}
+	if err := m.CheckpointResumeErrors(ctx, parent, []string{checkpoint})[checkpoint]; err != nil {
+		return store.Run{}, "", err
+	}
 	if !filepath.IsAbs(checkpoint) {
 		checkpoint = filepath.Join(parent.OutputDir, checkpoint)
 	}
-	checkpoint, err = filepath.Abs(checkpoint)
-	if err != nil {
-		return store.Run{}, "", err
-	}
-	rel, err := filepath.Rel(parent.OutputDir, checkpoint)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return store.Run{}, "", errors.New("checkpoint path escapes parent run directory")
-	}
-	info, err := os.Stat(checkpoint)
-	if err != nil || !info.IsDir() {
-		return store.Run{}, "", errors.New("checkpoint must be an existing directory under the parent run")
-	}
-	return parent, checkpoint, nil
+	return parent, filepath.Clean(checkpoint), nil
 }
 
 func (m *Manager) validateDeviceIDs(ctx context.Context, devices []int) error {

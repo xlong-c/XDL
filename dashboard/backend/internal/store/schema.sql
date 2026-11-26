@@ -18,10 +18,12 @@ CREATE TABLE IF NOT EXISTS runs (
     process_id INTEGER,
     last_step INTEGER NOT NULL DEFAULT 0,
     last_epoch INTEGER NOT NULL DEFAULT 0,
+    total_train_steps INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
     workflow_id TEXT,
     workflow_snapshot_hash TEXT,
-    compiler_version TEXT
+    compiler_version TEXT,
+    validation_configured INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_queue ON runs(status, submitted_at);
@@ -44,7 +46,9 @@ CREATE TABLE IF NOT EXISTS metric_samples (
     created_at TEXT NOT NULL,
     global_step INTEGER NOT NULL,
     epoch INTEGER NOT NULL,
-    metrics_json TEXT NOT NULL
+    metrics_json TEXT NOT NULL,
+    sample_kind TEXT NOT NULL DEFAULT 'legacy',
+    source_event_id INTEGER REFERENCES events(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_metrics_run_step ON metric_samples(run_id, global_step);

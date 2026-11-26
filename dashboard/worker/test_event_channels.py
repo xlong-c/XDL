@@ -14,7 +14,7 @@ from dashboard.worker.event_sink import EventSink
 from xdl.trainer import TrainerControl
 
 
-def test_event_sink_coalesces_metrics_and_preserves_reliable_events() -> None:
+def test_event_sink_preserves_metric_samples_and_reliable_events() -> None:
     sink = EventSink(max_reliable_events=4)
     sink.emit("run_state", {"state": "running"}, reliable=True)
     sink.emit("metrics", {"global_step": 1}, reliable=False)
@@ -27,9 +27,9 @@ def test_event_sink_coalesces_metrics_and_preserves_reliable_events() -> None:
         json.loads(line.split("\t", 1)[1]) for line in stream.getvalue().splitlines()
     ]
 
-    assert [record["type"] for record in records] == ["run_state", "metrics"]
-    assert records[1]["payload"]["global_step"] == 2
-    assert sink.dropped_metric_events == 1
+    assert [record["type"] for record in records] == ["run_state", "metrics", "metrics"]
+    assert [record["payload"]["global_step"] for record in records[1:]] == [1, 2]
+    assert sink.dropped_metric_events == 0
 
 
 def test_control_file_watcher_applies_only_new_commands(tmp_path: Path) -> None:
@@ -67,7 +67,7 @@ def test_event_sink_emit_does_not_wait_for_slow_stream() -> None:
         def flush(self) -> None:
             return None
 
-    sink = EventSink()
+    sink = EventSink(max_reliable_events=4)
     writer = threading.Thread(target=sink.run, kwargs={"stream": SlowStream()})
     writer.start()
     start = time.monotonic()

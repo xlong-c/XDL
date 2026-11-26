@@ -947,6 +947,7 @@ class CoreModel(Module):
         return {
             "epoch": self._current_epoch,
             "step": self._total_train_steps,
+            "batch_in_epoch": getattr(self, "_batch_in_epoch", 0),
             "state_dict": {
                 n: self._gather_module_state_dict(m)
                 for n, m in all_modules.items()
@@ -1056,6 +1057,7 @@ class CoreModel(Module):
         """执行状态恢复"""
         self._current_epoch = ckpt.get("epoch", 0)
         self._total_train_steps = ckpt.get("step", 0)
+        self._batch_in_epoch = ckpt.get("batch_in_epoch", 0)
 
         # 恢复模型权重
         for name, state in ckpt.get("state_dict", {}).items():

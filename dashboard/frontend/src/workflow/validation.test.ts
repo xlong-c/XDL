@@ -140,6 +140,20 @@ describe('local validation', () => {
     expect(codes(dag)).toContain('dangling_output')
   })
 
+  it('treats checkpoint output as a terminal artifact in dag-runtime', () => {
+    const graph = buildStarterGraph(index)
+    const nodes = [...graph.nodes, node('checkpoint', 'checkpoint', 'builtin:ModelCheckpoint')]
+    const edges = [...graph.edges, edge('e-checkpoint', ['trainer', 'run'], ['checkpoint', 'run'])]
+    const dag = {
+      name: 'checkpoint terminal',
+      executionProfile: 'dag-runtime' as const,
+      nodes,
+      edges,
+      settings: { launcher: 'none', devices: [], runtime: { seed: 42 } },
+    }
+    expect(codes(dag)).not.toContain('dangling_output')
+  })
+
   it('reports invalid params with the node id attached', () => {
     const graph = starter()
     const patched = {

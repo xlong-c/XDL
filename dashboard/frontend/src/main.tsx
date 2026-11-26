@@ -1,21 +1,24 @@
 import { ComponentChildren, render } from 'preact'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Cpu, Database, FileText, Gauge, GitBranch, HardDrive, Laptop, Layers3, ListPlus, LoaderCircle, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Terminal, X } from 'lucide-preact'
-import uPlot from 'uplot'
-import 'uplot/dist/uPlot.min.css'
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
+import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, Cpu, Database, FileText, Gauge, GitBranch, HardDrive, Laptop, Layers3, ListPlus, LoaderCircle, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Terminal, X } from 'lucide-preact'
 import './styles.css'
-import { api, DashboardEvent, formatBytes, formatDuration, MetricSample, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
+import { api, Artifact, DashboardEvent, formatBytes, formatDuration, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
 import { WorkflowEditor } from './workflow_editor'
+import { RunMetricsPanel } from './run_metrics_panel'
+import { useRunStream } from './run_stream'
+import { PreviewGallery } from './preview_gallery'
+import { imageArtifacts } from './run_artifacts'
 
 const ACTIVE = new Set(['queued', 'validating', 'starting', 'running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
 const LIVE = new Set(['running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
+const STARTUP = ['queued', 'starting', 'validating']
 
 function App() {
   const [templates, setTemplates] = useState<Template[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [selectedId, setSelectedId] = useState<string>('')
-  const [metrics, setMetrics] = useState<MetricSample[]>([])
-  const [logs, setLogs] = useState<DashboardEvent[]>([])
+  const [resuming, setResuming] = useState(false)
+  const resumeRequest = useRef(false)
   const [system, setSystem] = useState<SystemSnapshot>({})
   const [showComposer, setShowComposer] = useState(false)
   const [systemOnline, setSystemOnline] = useState(false)
@@ -58,46 +61,40 @@ function App() {
     return () => source.close()
   }, [])
 
-  useEffect(() => {
-    if (!selectedRun) return
-    let mounted = true
-    Promise.all([api.metrics(selectedRun.id), api.events(selectedRun.id)]).then(([metricResponse, eventResponse]) => {
-      if (!mounted) return
-      setMetrics(metricResponse.metrics)
-      setLogs(eventResponse.events.filter((event) => event.type === 'log').slice(-250))
-    }).catch(() => undefined)
-    const source = subscribe(`/api/runs/${selectedRun.id}/stream`, {
-      metrics: (event) => {
-        const payload = event.payload
-        const sample: MetricSample = {
-          id: event.id,
-          created_at: event.created_at,
-          global_step: Number(payload.global_step ?? 0),
-          epoch: Number(payload.epoch ?? 0),
-          metrics: (payload.metrics ?? {}) as Record<string, number>,
-        }
-        setMetrics((current) => [...current.filter((item) => item.global_step !== sample.global_step), sample].slice(-2000))
-      },
-      log: (event) => setLogs((current) => [...current, event].slice(-250)),
-      run_state: (event) => {
-        setRuns((current) => current.map((run) => run.id === selectedRun.id ? { ...run, status: String(event.payload.state ?? run.status), updated_at: event.created_at } : run))
-      },
-      worker_exit: () => refreshRuns(),
-      worker_error: () => refreshRuns(),
-    })
-    return () => {
-      mounted = false
-      source.close()
-    }
-  }, [selectedRun?.id, refreshRuns])
+  const applyRunState = useCallback((event: DashboardEvent) => {
+    setRuns((current) => current.map((run) => {
+      if (run.id !== event.run_id || Date.parse(event.created_at) < Date.parse(run.updated_at)) return run
+      const status = String(event.payload.state ?? run.status)
+      const startupIndex = STARTUP.indexOf(status)
+      const currentIndex = STARTUP.indexOf(run.status)
+      if (startupIndex >= 0 && (currentIndex < 0 || startupIndex < currentIndex)) return run
+      return { ...run, status, updated_at: event.created_at }
+    }))
+  }, [])
 
-  const runAction = async (action: string) => {
+  const runAction = async (action: string, checkpoint?: string) => {
     if (!selectedRun) return
+    const restoring = action === 'resume-from-checkpoint'
+    if (restoring) {
+      if (resumeRequest.current) return
+      resumeRequest.current = true
+      setResuming(true)
+    }
     try {
-      await api.action(selectedRun.id, action)
+      const payload = checkpoint ? { resume_checkpoint: checkpoint } : undefined
+      const response = await api.action(selectedRun.id, action, payload) as Partial<Run>
+      if (action === 'resume-from-checkpoint' && typeof response.id === 'string') {
+        setRuns((current) => [response as Run, ...current.filter((run) => run.id !== response.id)])
+        setSelectedId(response.id)
+      }
       await refreshRuns()
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Action rejected')
+    } finally {
+      if (restoring) {
+        resumeRequest.current = false
+        setResuming(false)
+      }
     }
   }
 
@@ -124,7 +121,7 @@ function App() {
 
       {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title="Dismiss" onClick={() => setNotice('')}><X size={15} /></button></div>}
 
-      {view === 'workflow' ? <WorkflowEditor gpus={system.gpus ?? []} onQueued={(run) => { setSelectedId(run.id); refreshRuns() }} onNotice={setNotice} /> : <>
+      {view === 'workflow' ? <WorkflowEditor gpus={system.gpus ?? []} onQueued={(run) => { setSelectedId(run.id); refreshRuns() }} onNotice={setNotice} onOpenRuns={() => { setView('overview'); document.getElementById('runs')?.scrollIntoView({ behavior: 'smooth' }) }} onOpenArtifacts={() => { setView('overview'); window.setTimeout(() => document.getElementById('artifacts')?.scrollIntoView({ behavior: 'smooth' }), 0) }} /> : <>
         <section className="signal-strip" id="system">
           <SignalCard icon={<Cpu size={15} />} label="CPU" value={`${Math.round(system.cpu_percent ?? 0)}%`} progress={system.cpu_percent ?? 0} tone="orange" />
           <SignalCard icon={<Database size={15} />} label="MEMORY" value={`${Math.round(system.memory?.percent ?? 0)}%`} progress={system.memory?.percent ?? 0} tone="cyan" detail={system.memory ? `${formatBytes(system.memory.used)} / ${formatBytes(system.memory.total)}` : undefined} />
@@ -136,9 +133,10 @@ function App() {
           <RunRail runs={runs} selectedId={selectedRun?.id ?? ''} onSelect={setSelectedId} onNew={() => setShowComposer(true)} />
           <section className="run-detail">
             {selectedRun ? <>
-              <RunHeader run={selectedRun} template={selectedTemplate} onAction={runAction} />
-              <div className="chart-panel"><div className="panel-head"><div><div className="eyebrow">METRICS / STEP {selectedRun.last_step}</div><h2>Training pulse</h2></div><MetricLegend metrics={metrics} /></div><MetricChart metrics={metrics} /></div>
-              <div className="bottom-grid"><LogPanel logs={logs} /><RunFacts run={selectedRun} template={selectedTemplate} /></div>
+              <RunHeader run={selectedRun} template={selectedTemplate} onAction={runAction} resuming={resuming} />
+              <RunPanels key={selectedRun.id} run={selectedRun} template={selectedTemplate}
+                applyRunState={applyRunState} refreshRuns={refreshRuns}
+                onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} />
             </> : <EmptyState onNew={() => setShowComposer(true)} />}
           </section>
         </section>
@@ -153,41 +151,40 @@ function SignalCard({ icon, label, value, progress, tone, detail }: { icon: Comp
 }
 
 function RunRail({ runs, selectedId, onSelect, onNew }: { runs: Run[]; selectedId: string; onSelect: (id: string) => void; onNew: () => void }) {
-  return <aside className="run-rail" id="runs"><div className="rail-head"><div><div className="eyebrow">WORK QUEUE</div><h2>Runs</h2></div><button className="icon-button accent" title="Create a new run" onClick={onNew}><ListPlus size={17} /></button></div><div className="run-filter"><span>ALL RUNS</span><span>{runs.length.toString().padStart(2, '0')}</span></div><div className="run-list">{runs.length ? runs.map((run) => <button className={`run-item ${run.id === selectedId ? 'selected' : ''}`} key={run.id} onClick={() => onSelect(run.id)}><div className="run-item-top"><span className={`status-marker ${run.status}`} /><strong>{run.config?.workflow_name ?? run.config?.name ?? run.template_id}</strong><ChevronRight size={14} /></div><div className="run-item-meta"><span>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? `GPU ${(run.devices ?? []).join(',')}` : 'CPU'}</span></div><div className="run-progress"><span style={{ width: `${run.status === 'succeeded' ? '100%' : LIVE.has(run.status) ? '48%' : '12%'}` }} /></div></button>) : <div className="empty-list">No runs yet</div>}</div><button className="rail-new" onClick={onNew}><Plus size={15} /> queue a run</button></aside>
+  const progress = (run: Run) => {
+    const total = run.total_train_steps
+    if (total && total > 0) return Math.min(100, Math.max(0, run.last_step / total * 100))
+    return run.status === 'succeeded' ? 100 : 0
+  }
+  return <aside className="run-rail" id="runs"><div className="rail-head"><div><div className="eyebrow">WORK QUEUE</div><h2>Runs</h2></div><button className="icon-button accent" title="Create a new run" onClick={onNew}><ListPlus size={17} /></button></div><div className="run-filter"><span>ALL RUNS</span><span>{runs.length.toString().padStart(2, '0')}</span></div><div className="run-list">{runs.length ? runs.map((run) => <button className={`run-item ${run.id === selectedId ? 'selected' : ''}`} key={run.id} onClick={() => onSelect(run.id)}><div className="run-item-top"><span className={`status-marker ${run.status}`} /><strong>{run.config?.workflow_name ?? run.config?.name ?? run.template_id}{run.parent_run_id ? ` · resume ${run.parent_run_id.slice(0, 6)}` : ''}</strong><ChevronRight size={14} /></div><div className="run-item-meta"><span>{run.status.replaceAll('_', ' ')}</span><span>{run.last_step} steps / epoch {run.last_epoch}</span></div><div className="run-progress"><span style={{ width: `${progress(run)}%` }} /></div></button>) : <div className="empty-list">No runs yet</div>}</div><button className="rail-new" onClick={onNew}><Plus size={15} /> queue a run</button></aside>
 }
 
-function RunHeader({ run, template, onAction }: { run: Run; template?: Template; onAction: (action: string) => void }) {
+function RunHeader({ run, template, onAction, resuming }: { run: Run; template?: Template; onAction: (action: string) => void; resuming: boolean }) {
   const live = LIVE.has(run.status)
-  return <div className="run-header"><div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div><div><div className="eyebrow">{template?.label ?? run.config?.workflow_name ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div><h2>{run.config?.name ?? 'Untitled run'}</h2><div className="run-subline"><span className={`status-word ${run.status}`}>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? `cuda / ${(run.devices ?? []).map((device) => `GPU ${device}`).join(', ')}` : 'cpu'}</span><span>epoch {run.last_epoch}</span></div></div></div><div className="run-controls">{run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title="Resume" onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title="Pause at batch boundary" onClick={() => onAction('pause')}><Pause size={16} /></button>}{live && <button className="icon-button control" title="Save checkpoint and pause" onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}{live && <button className="icon-button danger" title="Stop safely" onClick={() => onAction('stop')}><Square size={15} /></button>}{ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title="Kill process" onClick={() => onAction('kill')}><X size={16} /></button>}{['checkpoint_paused', 'stopped', 'succeeded'].includes(run.status) && run.checkpoint_path && <button className="button subtle" onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> Resume</button>}</div></div>
+  return <div className="run-header"><div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div><div><div className="eyebrow">{template?.label ?? run.config?.workflow_name ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div><h2>{run.config?.name ?? 'Untitled run'}</h2><div className="run-subline"><span className={`status-word ${run.status}`}>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? `cuda / ${(run.devices ?? []).map((device) => `GPU ${device}`).join(', ')}` : 'cpu'}</span><span>epoch {run.last_epoch}</span></div></div></div><div className="run-controls">{run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title="Resume" onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title="Pause at batch boundary" onClick={() => onAction('pause')}><Pause size={16} /></button>}{live && <button className="icon-button control" title="Save checkpoint and pause" onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}{live && <button className="icon-button danger" title="Stop safely" onClick={() => onAction('stop')}><Square size={15} /></button>}{ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title="Kill process" onClick={() => onAction('kill')}><X size={16} /></button>}{['checkpoint_paused', 'stopped'].includes(run.status) && run.checkpoint_path && (!run.total_train_steps || run.last_step < run.total_train_steps) && <button className="button subtle" disabled={resuming} onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> Resume</button>}</div></div>
 }
 
-function MetricLegend({ metrics }: { metrics: MetricSample[] }) {
-  const names = metricNames(metrics).slice(0, 4)
-  return <div className="metric-legend">{names.map((name, index) => <span key={name}><i className={`legend-dot dot-${index}`} />{name}</span>)}</div>
-}
-
-function MetricChart({ metrics }: { metrics: MetricSample[] }) {
-  const target = useRef<HTMLDivElement>(null)
-  const plot = useRef<uPlot | null>(null)
-  const names = metricNames(metrics).slice(0, 4)
-  useEffect(() => {
-    if (!target.current || !names.length) return
-    const data: uPlot.AlignedData = [metrics.map((sample) => sample.global_step), ...names.map((name) => metrics.map((sample) => sample.metrics[name] ?? null))]
-    const options: uPlot.Options = {
-      width: target.current.clientWidth,
-      height: 280,
-      cursor: { drag: { x: true, y: false } },
-      scales: { x: { time: false } },
-      axes: [{ stroke: '#9d9a91', grid: { stroke: '#e2dfd7', width: 1 }, ticks: { stroke: '#d7d3ca' } }, { stroke: '#9d9a91', grid: { stroke: '#e2dfd7', width: 1 }, ticks: { stroke: '#d7d3ca' } }],
-      series: [{ label: 'step' }, ...names.map((name, index) => ({ label: name, stroke: ['#e56b2f', '#1d9b9b', '#253238', '#b4a43d'][index], width: 2, points: { show: metrics.length < 20, size: 5 } }))],
-    }
-    plot.current?.destroy()
-    plot.current = new uPlot(options, data, target.current)
-    const observer = new ResizeObserver(() => { if (target.current && plot.current) plot.current.setSize({ width: target.current.clientWidth, height: 280 }) })
-    observer.observe(target.current)
-    return () => { observer.disconnect(); plot.current?.destroy(); plot.current = null }
-  }, [metrics, names.join('|')])
-  return names.length ? <div className="chart-wrap" ref={target} /> : <div className="chart-empty"><Activity size={22} /><span>Waiting for the first metric sample</span></div>
+function RunPanels({ run, template, applyRunState, refreshRuns, onResume, resuming }: {
+  run: Run
+  template?: Template
+  applyRunState: (event: DashboardEvent) => void
+  refreshRuns: () => void
+  onResume: (path: string) => void
+  resuming: boolean
+}) {
+  const [revision, setRevision] = useState(0)
+  const refreshArtifacts = useCallback(() => setRevision((current) => current + 1), [])
+  const stream = useRunStream(run.id, applyRunState, refreshRuns, refreshArtifacts)
+  return <>
+    <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} />
+    <div className="bottom-grid">
+      <LogPanel logs={stream.logs} />
+      <div>
+        <RunFacts run={run} template={template} />
+        <ArtifactPanel run={run} revision={revision} onResume={onResume} resuming={resuming} />
+      </div>
+    </div>
+  </>
 }
 
 function LogPanel({ logs }: { logs: DashboardEvent[] }) {
@@ -196,6 +193,90 @@ function LogPanel({ logs }: { logs: DashboardEvent[] }) {
 
 function RunFacts({ run, template }: { run: Run; template?: Template }) {
   return <section className="facts-panel"><div className="panel-head compact"><div><div className="eyebrow">RUN RECORD</div><h3>Facts</h3></div><Archive size={16} /></div><dl>{run.workflow_id ? <><div><dt>Workflow</dt><dd title={run.workflow_id}>{run.config?.workflow_name ?? run.workflow_id}</dd></div><div><dt>Snapshot</dt><dd title={run.workflow_snapshot_hash ?? ''}>{(run.workflow_snapshot_hash ?? '').slice(0, 12) || '—'}</dd></div><div><dt>Profile</dt><dd>{run.config?.execution_profile ?? '—'}</dd></div><div><dt>Compiler</dt><dd>{run.compiler_version ?? '—'}</dd></div></> : <div><dt>Template</dt><dd>{template?.label ?? run.template_id}</dd></div>}<div><dt>Duration</dt><dd>{formatDuration(run.started_at, run.finished_at)}</dd></div><div><dt>Launcher</dt><dd>{run.launcher}</dd></div><div><dt>Process</dt><dd>{run.process_id ?? '—'}</dd></div><div><dt>Output</dt><dd title={run.output_dir}>{run.output_dir.split('/').pop()}</dd></div></dl>{run.error_message && <div className="fact-error"><CircleAlert size={14} />{run.error_message}</div>}</section>
+}
+
+function ArtifactPanel({ run, revision, onResume, resuming }: {
+  run: Run
+  revision: number
+  onResume: (path: string) => void
+  resuming: boolean
+}) {
+  const [artifacts, setArtifacts] = useState<Artifact[] | null>(null)
+  const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
+  const [copyMessage, setCopyMessage] = useState('')
+  const requested = useRef(0)
+  const refresh = useRef<() => void>(() => undefined)
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer = 0
+    let inFlight = false
+    const schedule = () => {
+      if (controller.signal.aborted || inFlight || timer) return
+      timer = window.setTimeout(load, 120)
+    }
+    const load = async () => {
+      timer = 0
+      inFlight = true
+      const version = requested.current
+      try {
+        const result = await api.artifacts(run.id, controller.signal)
+        if (!controller.signal.aborted) {
+          setArtifacts(result.artifacts)
+          setError('')
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : 'Request failed')
+      } finally {
+        inFlight = false
+        if (requested.current > version) schedule()
+      }
+    }
+    refresh.current = schedule
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [run.id])
+  useEffect(() => {
+    requested.current += 1
+    refresh.current()
+  }, [run.id, revision, retry])
+
+  const copyPath = async (relativePath: string) => {
+    const path = `${run.output_dir.replace(/\/$/, '')}/${relativePath}`
+    try {
+      await navigator.clipboard.writeText(path)
+      setCopyMessage('Path copied')
+    } catch {
+      setCopyMessage(`Could not copy. Path: ${path}`)
+    }
+  }
+
+  const checkpoints = artifacts?.filter((item) => item.kind === 'checkpoint') ?? []
+  const totalBytes = checkpoints.reduce((total, item) => total + (item.size_bytes ?? 0), 0)
+  return <section className="facts-panel artifact-panel" id="artifacts">
+    <div className="panel-head compact"><div><div className="eyebrow">OUTPUT / CHECKPOINTS</div><h3>Artifacts</h3></div><button className="button subtle artifact-button" type="button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> Refresh</button></div>
+    {!artifacts && !error && <div className="artifact-feedback" role="status">Loading artifacts…</div>}
+    {error && <div className="artifact-feedback">
+      <div className="fact-error" role="alert"><CircleAlert size={14} /><span>Unable to load artifacts. {error}</span></div>
+      <button className="button subtle artifact-button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> Retry</button>
+    </div>}
+    {artifacts && <>
+      <div className="artifact-summary">{checkpoints.length} checkpoints <span>{formatBytes(totalBytes)}</span></div>
+      {checkpoints.length ? <ul className="artifact-list">{checkpoints.map((item) => {
+        const name = item.path.split('/').pop()
+        return <li key={`${item.kind}:${item.path}`}>
+          <span className="status-marker" />
+          <span title={item.path}>{name}</span>
+          <small>{item.kind === 'checkpoint' ? formatBytes(item.size_bytes) : item.kind}</small>
+          <div className="artifact-actions">
+            <button className="button subtle artifact-button" aria-label={`Copy path for ${name}`} onClick={() => copyPath(item.path)}><Copy size={13} /> Copy path</button>
+            {item.kind === 'checkpoint' && item.resume_allowed && !ACTIVE.has(run.status) && <button className="button subtle artifact-button" aria-label={`Resume from ${name}`} disabled={resuming} onClick={() => onResume(item.path)}><RotateCcw size={13} /> Resume</button>}
+          </div>
+        </li>
+      })}</ul> : <div className="artifact-feedback">No indexed checkpoints</div>}
+      <PreviewGallery images={imageArtifacts(artifacts)} copyPath={copyPath} />
+    </>}
+    {copyMessage && <div className="artifact-feedback" role="status">{copyMessage}</div>}
+  </section>
 }
 
 function EmptyState({ onNew }: { onNew: () => void }) {
@@ -232,12 +313,6 @@ function TemplateInput({ field, value, onChange }: { field: TemplateField; value
 
 function defaultsFor(template?: Template): Record<string, unknown> {
   return Object.fromEntries(template?.fields.map((field) => [field.path, field.default ?? (field.type === 'boolean' ? false : '')]) ?? [])
-}
-
-function metricNames(metrics: MetricSample[]): string[] {
-  const names = new Set<string>()
-  metrics.forEach((sample) => Object.keys(sample.metrics).forEach((name) => names.add(name)))
-  return Array.from(names)
 }
 
 render(<App />, document.getElementById('app')!)

@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -10,15 +11,18 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/xlong-c/xdl-dashboard/internal/runartifact"
 )
 
 type artifactResponse struct {
-	Kind      string         `json:"kind"`
-	Path      string         `json:"path"`
-	CreatedAt string         `json:"created_at"`
-	SizeBytes int64          `json:"size_bytes,omitempty"`
-	URL       string         `json:"url,omitempty"`
-	Metadata  map[string]any `json:"metadata,omitempty"`
+	Kind          string         `json:"kind"`
+	Path          string         `json:"path"`
+	CreatedAt     string         `json:"created_at"`
+	SizeBytes     int64          `json:"size_bytes,omitempty"`
+	ResumeAllowed *bool          `json:"resume_allowed,omitempty"`
+	URL           string         `json:"url,omitempty"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
 }
 
 func (s *Server) handleLatestSystem(writer http.ResponseWriter, request *http.Request) {
@@ -49,8 +53,19 @@ func (s *Server) handleArtifacts(writer http.ResponseWriter, request *http.Reque
 		writeError(writer, http.StatusInternalServerError, "artifacts_failed", err.Error())
 		return
 	}
+	var checkpoints []string
+	for _, artifact := range artifacts {
+		if artifact.Kind == "checkpoint" {
+			checkpoints = append(checkpoints, artifact.RelativePath)
+		}
+	}
+	resumeErrors := s.manager.CheckpointResumeErrors(request.Context(), run, checkpoints)
 	result := make([]artifactResponse, 0, len(artifacts))
 	for _, artifact := range artifacts {
+		artifactPath := filepath.Join(run.OutputDir, filepath.FromSlash(artifact.RelativePath))
+		if _, statErr := os.Stat(artifactPath); statErr != nil {
+			continue
+		}
 		sizeBytes := int64(0)
 		if value, ok := artifact.Metadata["size_bytes"].(float64); ok {
 			sizeBytes = int64(value)
@@ -59,6 +74,10 @@ func (s *Server) handleArtifacts(writer http.ResponseWriter, request *http.Reque
 			Kind: artifact.Kind, Path: artifact.RelativePath,
 			CreatedAt: artifact.CreatedAt.Format(time.RFC3339Nano),
 			SizeBytes: sizeBytes, Metadata: artifact.Metadata,
+		}
+		if artifact.Kind == "checkpoint" {
+			allowed := resumeErrors[artifact.RelativePath] == nil
+			item.ResumeAllowed = &allowed
 		}
 		if artifact.Kind == "preview" || artifact.Kind == "image" {
 			item.URL = artifactURL(runID, artifact.RelativePath)
@@ -75,48 +94,27 @@ func (s *Server) handleArtifactFile(writer http.ResponseWriter, request *http.Re
 		writeError(writer, http.StatusNotFound, "run_not_found", err.Error())
 		return
 	}
-	clean := filepath.Clean(filepath.FromSlash(relative))
-	if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		writeError(writer, http.StatusBadRequest, "invalid_artifact_path", "artifact path must stay inside the run output")
-		return
-	}
-	if extension := strings.ToLower(filepath.Ext(clean)); extension != ".png" && extension != ".jpg" && extension != ".jpeg" && extension != ".webp" {
-		writeError(writer, http.StatusForbidden, "artifact_type_denied", "only image artifacts can be previewed")
-		return
-	}
-	root, err := filepath.EvalSymlinks(run.OutputDir)
+	file, info, err := runartifact.Open(run.OutputDir, relative)
 	if err != nil {
-		writeError(writer, http.StatusNotFound, "artifact_not_found", "run output is unavailable")
-		return
-	}
-	candidate, err := filepath.EvalSymlinks(filepath.Join(root, clean))
-	if err != nil {
-		writeError(writer, http.StatusNotFound, "artifact_not_found", "artifact was not found")
-		return
-	}
-	rel, err := filepath.Rel(root, candidate)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		writeError(writer, http.StatusForbidden, "artifact_path_denied", "artifact path escapes the run output")
-		return
-	}
-	file, err := os.Open(candidate)
-	if err != nil {
-		writeError(writer, http.StatusNotFound, "artifact_not_found", "artifact was not found")
+		switch {
+		case errors.Is(err, runartifact.ErrPath):
+			writeError(writer, http.StatusBadRequest, "invalid_artifact_path", "artifact path must stay inside the run output")
+		case errors.Is(err, runartifact.ErrType):
+			writeError(writer, http.StatusForbidden, "artifact_type_denied", "only completed image artifacts can be previewed")
+		default:
+			writeError(writer, http.StatusNotFound, "artifact_not_found", "artifact was not found")
+		}
 		return
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		writeError(writer, http.StatusNotFound, "artifact_not_found", "artifact is not a regular file")
-		return
-	}
-	contentType := mime.TypeByExtension(filepath.Ext(candidate))
+	contentType := mime.TypeByExtension(runartifact.Extension(relative))
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	writer.Header().Set("Content-Type", contentType)
 	writer.Header().Set("Content-Disposition", "inline")
-	http.ServeContent(writer, request, filepath.Base(candidate), info.ModTime(), file)
+	writer.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(writer, request, info.Name(), info.ModTime(), file)
 }
 
 func artifactURL(runID, relative string) string {

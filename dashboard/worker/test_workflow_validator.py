@@ -5,7 +5,25 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict
 
+from dashboard.worker.conftest import load_workflow
 from dashboard.worker.workflow_validator import validate_workflow
+
+
+def test_step_graph_accepts_terminal_checkpoint_without_sink() -> None:
+    payload = load_workflow("step-graph-cpu-demo")
+    payload["nodes"].append(
+        {"id": "ckpt", "kind": "checkpoint", "target": "builtin:ModelCheckpoint"}
+    )
+    payload["edges"].append(
+        {
+            "id": "e-checkpoint",
+            "from": {"node": "trainer", "port": "run"},
+            "to": {"node": "ckpt", "port": "run"},
+        }
+    )
+    assert payload["step_graph"]
+    report = validate_workflow(payload, check_registry=False)
+    assert report.ok, [issue.as_dict() for issue in report.issues]
 
 
 def _codes(payload: Dict[str, Any]) -> set[str]:

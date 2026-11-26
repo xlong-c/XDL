@@ -95,9 +95,17 @@ Windows 多 GPU 使用与 Linux 相同的手动 GPU index 和 `CUDA_VISIBLE_DEVI
 4. 单卡可以使用 single process. 多卡必须选择 `torchrun` 或 `accelerate`.
 5. 运行状态,标量指标,stdout/stderr 和 host telemetry 通过 SQLite + SSE 更新. 指标和系统采样默认约 2 秒批量刷新,不会阻塞训练.
 6. `Pause` 在 batch 边界生效. `Stop` 和 `Save checkpoint and pause` 等待安全边界并使用现有 `ModelCheckpoint` 保存最后 checkpoint.
-7. 从 checkpoint 恢复会创建新的 run record,并保留 parent run 关系.
+7. `Artifacts` 中可复制产物路径, 或为已结束的任务选择尚有训练步数的 checkpoint 恢复. 加载失败时可重试. 恢复会创建新的 run 并保留 parent run 关系, 轮数和步数仍以原配置的总预算为准. 达到训练预算的 checkpoint 只保留复制等产物操作, 显式续训请求也会被拒绝.
+8. Runs 进度条按全局已完成微步数占计划总微步数的比例显示. 从 checkpoint 恢复时, 已完成的微步计入总进度.
 
 SQLite 历史不会按时间自动删除. 训练输出目录由每个 run 单独隔离;图片预览只允许读取 run output 内的 PNG/JPEG/WebP 文件.
+
+## 训练图表和图片预览
+
+- `Training pulse` 默认显示 batch Loss 和验证 Loss. 展开 `Series` 可选训练 epoch 均值, Accuracy, LR 和其他指标. 验证摘要展示最新有效值及全程最佳值. 验证状态区分未知, 未配置, 等待首轮, 已完成但无标量和已有结果.
+- `Recent` 查看最近 2,000 个训练微步. `Full run` 支持填写步数范围和拖拽缩放, 每条序列最多返回 800 个点. SSE 重连时自动重新读取快照和产物索引.
+- `Artifacts` 支持打开图片大图, 复制路径, 加载失败时重试. 具有相同 `sample_id` 的预览可并排比较. 旧图片的 step 和 epoch 显示为未知, 可通过 `Refresh` 扫描已生成的图片.
+- 预览任务可通过 `save_preview()` 返回已关闭并原子重命名的图片, 提供可选的 `sample_id` 以启用对比. 事件和 API 的具体契约见 [Run 指标与预览契约](../docs/md/architecture/dashboard-workflow-ir.md#run-指标与预览契约).
 
 ## Workflow editor
 
@@ -140,6 +148,14 @@ SQLite 历史不会按时间自动删除. 训练输出目录由每个 run 单独
 
 测试通过 HTTP handler 创建工作流和 run, 使用临时 SQLite 数据库及真实 Python worker 验证两个 profile 的最终训练步数和快照关联. 不启动监听服务, 不需要 GPU 或下载数据. 未设置 `XDL_DASHBOARD_E2E_PYTHON` 时, 常规 Go 测试会跳过此项.
 
+### 训练可视化浏览器验收
+
+先构建前端, 并在测试 Python 环境安装 Playwright 和 Chromium. 以下命令会启动临时 loopback 服务, 驱动真实 CPU worker 和隔离的长历史夹具. 如需使用本机已有的 Chromium 可执行文件, 设置 `XDL_VIS_CHROMIUM`.
+
+```bash
+(cd dashboard/backend && XDL_DASHBOARD_E2E_PYTHON="$(command -v python)" XDL_DASHBOARD_VISUALIZATION_BROWSER=1 go test ./internal/api -run '^TestRunVisualizationBrowserFixture$' -count=1 -v)
+```
+
 ## API quick reference
 
 - `GET /api/health`
@@ -149,9 +165,9 @@ SQLite 历史不会按时间自动删除. 训练输出目录由每个 run 单独
 - `GET /api/runs`
 - `POST /api/runs`
 - `GET /api/runs/:id`
-- `GET /api/runs/:id/metrics`
-- `GET /api/runs/:id/events`
-- `GET /api/runs/:id/stream`
+- `GET /api/runs/:id/metrics` (兼容), `?view=recent|overview` (类型化快照)
+- `GET /api/runs/:id/events`, `?tail=logs`
+- `GET /api/runs/:id/stream`, `?after=<snapshot_event_id>`
 - `POST /api/runs/:id/actions/pause|resume|stop|checkpoint-pause|kill`
 - `POST /api/runs/:id/actions/resume-from-checkpoint`
 - `GET /api/runs/:id/artifacts`

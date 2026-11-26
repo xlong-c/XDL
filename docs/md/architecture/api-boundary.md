@@ -122,6 +122,7 @@ xdl-usage
 - `xdl.analysis` 中的中间表征解析与可解释性工具, 包括 activation capture, linear probe, concept probe / TCAV, Grad-CAM 和 attention rollout.
 - `xdl.config` 中的 schema dataclass 与 resolver 工具.
 - Accelerate, DeepSpeed, FSDP 相关配置字段和行为.
+- `PreviewCallback` 与 Dashboard 的可选预览报告, 由 `save_preview()` 提供完成文件及可选样本 ID. 返回 `None` 的任务继续使用目录扫描. 见 [Run 指标与预览契约](dashboard-workflow-ir.md#run-指标与预览契约).
 - 具体内置模型, 数据集, loss, metric, optimizer, scheduler 的注册名称和参数细节.
 
 使用这些 API 时, 建议通过测试固定自己的项目契约.

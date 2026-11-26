@@ -33,8 +33,8 @@ class EventSink:
     """Write structured events from a background thread without blocking emitters.
 
     Reliable events are kept in a small unbounded control deque because they are
-    infrequent. Metric events are coalesced to the newest value so a slow pipe
-    cannot stall the training thread or grow memory without a bound.
+    infrequent. Metric events use a bounded FIFO so short training jobs retain
+    their full curve while a slow pipe cannot stall the training thread.
     """
 
     def __init__(self, *, max_reliable_events: int = 1024) -> None:
@@ -43,7 +43,7 @@ class EventSink:
         self.max_reliable_events = int(max_reliable_events)
         self._condition = threading.Condition()
         self._reliable: Deque[DashboardEvent] = deque()
-        self._latest_metric: DashboardEvent | None = None
+        self._metrics: Deque[DashboardEvent] = deque()
         self._closed = False
         self.dropped_metric_events = 0
         self.dropped_reliable_events = 0
@@ -64,9 +64,10 @@ class EventSink:
             if event.reliable:
                 self._reliable.append(event)
             elif event.event_type == "metrics":
-                if self._latest_metric is not None:
+                if len(self._metrics) >= self.max_reliable_events:
+                    self._metrics.popleft()
                     self.dropped_metric_events += 1
-                self._latest_metric = event
+                self._metrics.append(event)
             else:
                 if len(self._reliable) >= self.max_reliable_events:
                     self.dropped_reliable_events += 1
@@ -94,15 +95,13 @@ class EventSink:
 
     def _next_event(self) -> DashboardEvent | None:
         with self._condition:
-            while not self._reliable and self._latest_metric is None:
+            while not self._reliable and not self._metrics:
                 if self._closed:
                     return None
                 self._condition.wait(timeout=0.5)
             if self._reliable:
                 return self._reliable.popleft()
-            event = self._latest_metric
-            self._latest_metric = None
-            return event
+            return self._metrics.popleft()
 
 
 __all__ = ["DashboardEvent", "EventSink"]

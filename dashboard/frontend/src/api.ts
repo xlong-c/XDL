@@ -34,6 +34,7 @@ export type RunConfig = {
   workflow_name?: string
   workflow_snapshot_hash?: string
   execution_profile?: string
+  max_epochs?: number
 }
 
 export type Run = {
@@ -50,6 +51,7 @@ export type Run = {
   process_id?: number
   last_step: number
   last_epoch: number
+  total_train_steps?: number
   checkpoint_path?: string
   output_dir: string
   error_message?: string
@@ -68,12 +70,51 @@ export type DashboardEvent = {
   reliable: boolean
 }
 
+export type Artifact = {
+  kind: string
+  path: string
+  created_at: string
+  size_bytes?: number
+  resume_allowed?: boolean
+  url?: string
+  metadata?: Record<string, unknown>
+}
+
+export type SampleKind = 'train_step' | 'train_epoch' | 'validation_epoch' | 'legacy'
+export type MetricSeries = { sample_kind: SampleKind; name: string }
 export type MetricSample = {
   id: number
+  source_event_id: number | null
+  sample_kind: SampleKind
   created_at: string
   global_step: number
   epoch: number
   metrics: Record<string, number>
+}
+export type MetricPoint = { global_step: number; epoch: number; value: number | null }
+export type MetricTrend = MetricSeries & { points: MetricPoint[] }
+export type ValidationValues = {
+  latest: MetricPoint
+  best: MetricPoint
+  latest_kind: SampleKind
+  best_kind: SampleKind
+}
+export type MetricSnapshot = {
+  snapshot_event_id: number
+  validation_configured: boolean | null
+  last_validation: MetricSample | null
+  validation: Record<string, ValidationValues>
+  from_step: number | null
+  to_step: number | null
+  available_series: MetricSeries[]
+  metrics: MetricSample[]
+  trends: MetricTrend[]
+}
+export type MetricQuery = {
+  view: 'recent' | 'overview'
+  from?: number
+  to?: number
+  series?: string[]
 }
 
 export type SystemSnapshot = {
@@ -134,8 +175,15 @@ export const api = {
   runs: () => request<{ runs: Run[] }>('/api/runs?limit=100'),
   system: () => request<{ sample: SystemSnapshot }>('/api/system'),
   run: (id: string) => request<Run>(`/api/runs/${encodeURIComponent(id)}`),
-  metrics: (id: string) => request<{ metrics: MetricSample[] }>(`/api/runs/${encodeURIComponent(id)}/metrics`),
-  events: (id: string) => request<{ events: DashboardEvent[] }>(`/api/runs/${encodeURIComponent(id)}/events`),
+  metrics: (id: string, query: MetricQuery, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ view: query.view })
+    if (query.from !== undefined) params.set('from_step', String(query.from))
+    if (query.to !== undefined) params.set('to_step', String(query.to))
+    for (const key of query.series ?? []) params.append('series', key)
+    return request<MetricSnapshot>(`/api/runs/${encodeURIComponent(id)}/metrics?${params}`, { signal })
+  },
+  artifacts: (id: string, signal?: AbortSignal) => request<{ artifacts: Artifact[]; checkpoint_path?: string }>(`/api/runs/${encodeURIComponent(id)}/artifacts`, { signal }),
+  events: (id: string, signal?: AbortSignal) => request<{ events: DashboardEvent[] }>(`/api/runs/${encodeURIComponent(id)}/events?tail=logs`, { signal }),
   submit: (payload: unknown) => request<Run>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
   action: (id: string, action: string, payload?: unknown) => request<unknown>(`/api/runs/${encodeURIComponent(id)}/actions/${action}`, { method: 'POST', body: JSON.stringify(payload ?? {}) }),
 

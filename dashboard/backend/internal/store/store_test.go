@@ -118,8 +118,10 @@ func TestStoreRejectsWorkflowWithoutSnapshot(t *testing.T) {
 	}
 }
 
-func TestStoreMigratesLegacyRunsTable(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.sqlite")
+func TestMigrateLegacyMetricSamples(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "legacy.sqlite")
+	checkpoint := filepath.Join(directory, "checkpoints", "epoch_1")
 	legacy, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -138,10 +140,23 @@ func TestStoreMigratesLegacyRunsTable(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := legacy.Exec(`INSERT INTO runs (
 		id, template_id, status, submitted_at, updated_at, config_json, config_path,
-		manifest_path, control_path, output_dir, launcher, devices_json
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		manifest_path, control_path, output_dir, checkpoint_path, launcher, devices_json
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		"legacy-run", "synthetic-classification", StatusQueued, now, now, "{}",
-		"config.yaml", "manifest.json", "control.json", "runs/legacy-run", "none", "[]"); err != nil {
+		"config.yaml", "manifest.json", "control.json", directory, checkpoint, "none", "[]"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`CREATE TABLE metric_samples (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, created_at TEXT NOT NULL,
+		global_step INTEGER NOT NULL, epoch INTEGER NOT NULL, metrics_json TEXT NOT NULL);
+		INSERT INTO metric_samples VALUES (42, 'legacy-run', ?, 32, 1, '{"train_loss":1.45,"val_loss":1.60,"val_accuracy":0.55}')`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`CREATE TABLE artifacts (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, kind TEXT NOT NULL,
+		relative_path TEXT NOT NULL, created_at TEXT NOT NULL, metadata_json TEXT NOT NULL,
+		UNIQUE(run_id, relative_path));
+		INSERT INTO artifacts VALUES (7, 'legacy-run', 'checkpoint', 'checkpoints/epoch_1', ?, '{}')`, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := legacy.Close(); err != nil {
@@ -152,13 +167,47 @@ func TestStoreMigratesLegacyRunsTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy database must migrate: %v", err)
 	}
-	defer database.Close()
 	run, err := database.GetRun(context.Background(), "legacy-run")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.WorkflowID != "" || run.WorkflowSnapshotHash != "" || run.CompilerVersion != "" {
-		t.Fatalf("unexpected workflow columns on legacy run: %+v", run)
+	if run.WorkflowID != "" || run.WorkflowSnapshotHash != "" || run.CompilerVersion != "" || run.CheckpointPath != checkpoint {
+		t.Fatalf("unexpected legacy run metadata: %+v", run)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen migrated database: %v", err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	before, err := database.MetricSnapshot(ctx, run.ID, MetricQuery{})
+	if err != nil || len(before.Metrics) != 1 {
+		t.Fatalf("legacy snapshot: %+v, %v", before, err)
+	}
+	artifacts, err := database.ListArtifacts(ctx, run.ID)
+	if err != nil || len(artifacts) != 1 || artifacts[0].Kind != "checkpoint" || artifacts[0].RelativePath != "checkpoints/epoch_1" {
+		t.Fatalf("legacy artifact index: %+v, %v", artifacts, err)
+	}
+	merged, err := database.ListMetrics(ctx, run.ID, 200)
+	if err != nil || len(merged) != 1 || merged[0].Metrics["val_accuracy"] != .55 {
+		t.Fatalf("legacy compatibility view: %+v, %v", merged, err)
+	}
+	row := before.Metrics[0]
+	if row.ID != 42 || row.CreatedAt.Format(time.RFC3339Nano) != now || row.Kind != LegacySample || row.SourceEventID != nil || row.Metrics["val_loss"] != 1.60 || before.ValidationConfigured != nil {
+		t.Fatalf("legacy metadata changed: %+v", row)
+	}
+	for _, kind := range []string{"metrics", "train_epoch_end", "validation_epoch_end"} {
+		if _, err := database.RecordEvent(ctx, Event{RunID: run.ID, Type: kind, CreatedAt: row.CreatedAt,
+			Payload: map[string]any{"global_step": 32, "epoch": 1, "metrics": map[string]float64{"train_loss": 1.20}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := database.MetricSnapshot(ctx, run.ID, MetricQuery{})
+	if err != nil || len(after.Metrics) != 4 {
+		t.Fatalf("same-coordinate samples after migration: %+v, %v", after, err)
 	}
 }
 

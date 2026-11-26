@@ -66,7 +66,7 @@ from xdl.trainer import CoreModel, Trainer, TrainSetupModel
 - `Tensor / dict / list / tuple / dataclass` batch 递归迁移
 - callback 调度
 - 验证与推理采样周期
-- 训练生命周期管理：在 `model.setup("fit")` 与 `configure_optimizers()` 之前自动回填 `model.trainer`，提前注入梯度累积步数并预计算 `trainer.total_train_steps` 与 `trainer.total_optimizer_steps` (或通过 `trainer.attach_model(model)` 显式预挂载).
+- 训练生命周期管理:在 `model.setup("fit")` 与 `configure_optimizers()` 之前自动回填 `model.trainer`,提前注入梯度累积步数并预计算 `trainer.total_train_steps` 与 `trainer.total_optimizer_steps` (或通过 `trainer.attach_model(model)` 显式预挂载).
 
 最小用法:
 
@@ -300,7 +300,7 @@ trainer.fit(model, setup.train_loader, setup.val_loader)
 - `CoreModel` 负责任务逻辑,不负责日志,检查点等横切能力
 - 日志,检查点,早停,监控优先通过 `xdl/callbacks/` 接入
 - 大模型,外部 pipeline,LoRA 等重组件适合放到 `model.setup("fit")` 中惰性初始化
-- `Trainer.load_checkpoint()` 会恢复模型 checkpoint 中的 callback state
+- `Trainer.load_checkpoint()` 会恢复模型 checkpoint 中的 callback state. `fit(resume_from_checkpoint=...)` 用已恢复步数计算剩余预算, 批次中途从当前轮的剩余批次继续, 整轮结束后从下一轮开始. 已达到训练预算时不再执行训练批次.
 
 ## 阅读顺序
 

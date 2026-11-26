@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from pathlib import Path
 from typing import Any, Dict
 
@@ -207,7 +208,10 @@ def test_dag_runtime_compiles_without_yaml(dag_workflow: Dict[str, Any]) -> None
     assert result.runtime_manifest["topological_order"][-1] == "trainer"
 
 
-def test_data_path_param_is_resolved_under_data_root(tmp_path: Path) -> None:
+@pytest.mark.parametrize("invalid", [None, "checksum", "missing test split"])
+def test_data_path_param_is_resolved_under_data_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str | None
+) -> None:
     payload = {
         "version": 1,
         "name": "cifar-path",
@@ -283,8 +287,29 @@ def test_data_path_param_is_resolved_under_data_root(tmp_path: Path) -> None:
             },
         ],
     }
+    from torchvision.datasets import CIFAR10
+
     data_root = tmp_path / "data"
-    data_root.mkdir()
+    cifar_dir = data_root / "cifar10" / CIFAR10.base_folder
+    cifar_dir.mkdir(parents=True)
+    (cifar_dir / "train").write_bytes(b"train fixture")
+    (cifar_dir / "test").write_bytes(b"test fixture")
+    (cifar_dir / "meta").write_bytes(b"metadata fixture")
+    monkeypatch.setattr(
+        CIFAR10, "train_list", [("train", hashlib.md5(b"train fixture").hexdigest())]
+    )
+    monkeypatch.setattr(
+        CIFAR10, "test_list", [("test", hashlib.md5(b"test fixture").hexdigest())]
+    )
+    monkeypatch.setattr(
+        CIFAR10,
+        "meta",
+        {"filename": "meta", "md5": hashlib.md5(b"metadata fixture").hexdigest()},
+    )
+    if invalid == "checksum":
+        (cifar_dir / "train").write_bytes(b"corrupt")
+    elif invalid == "missing test split":
+        (cifar_dir / "test").unlink()
     result = compile_workflow(
         payload,
         CompileOptions(
@@ -294,6 +319,17 @@ def test_data_path_param_is_resolved_under_data_root(tmp_path: Path) -> None:
             check_registry=False,
         ),
     )
+    if invalid:
+        expected_file = "train" if invalid == "checksum" else "test"
+        assert not result.ok
+        assert any(
+            issue.path == "nodes/ds/params/root"
+            and "校验和不匹配" in issue.message
+            and issue.message.endswith(expected_file)
+            for issue in result.issues
+        )
+        assert not any("数据预览" in issue.message for issue in result.issues)
+        return
     assert result.ok, [issue.as_dict() for issue in result.issues]
     assert _dig(result.config, ("train_dataset", "params", "root")) == str(
         data_root / "cifar10"

@@ -99,7 +99,7 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 
 参数类型封闭集合: `integer`, `number`, `boolean`, `string`, `enum`, `list_integer`, `list_number`, `data_path`.
 
-`data_path` 必须是相对路径, 不允许绝对路径, 不允许 `..`; 实际解析到 configured `data_root` 由 dashboard 侧完成.
+`data_path` 必须是相对路径, 不允许绝对路径和 `..`, 由 dashboard 解析到配置的 `data_root`. CIFAR-10/100 设置 `download: false` 时, 预检使用 torchvision 的目录布局和校验和检查训练文件, 测试文件与元数据. 校验通过后才显示样本预览.
 
 端口声明里的 `multi: true` 表示该输入端口可以同时接入多个上游, 例如 `trainer.loss` 和 `StepOutput.metrics`. 其余输入端口只允许一个来源.
 
@@ -113,7 +113,7 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 
 标准 `schema-v1` 图必须包含且只包含一个 `trainer` 节点, 一个 `model` 节点, 一个 `optimizer` 节点, 至少一个 `loss` 节点, 至少一个接到 `trainer.train_loader` 的 `dataloader`. 可选 `val_loader`, `scheduler`, `checkpoint`, 多个 `metric`.
 
-共享测试快照包括 [CIFAR-10 标准图](<../../../dashboard/templates/workflows/cifar10-demo.json>)、[CPU 冒烟图](<../../../dashboard/templates/workflows/synthetic-cpu-demo.json>)、[分支合并图](<../../../dashboard/templates/workflows/dag-runtime-demo.json>) 和 [CPU 双层训练图](<../../../dashboard/templates/workflows/step-graph-cpu-demo.json>).
+共享测试快照包括 [CIFAR-10 标准图](<../../../dashboard/templates/workflows/cifar10-demo.json>),[CPU 冒烟图](<../../../dashboard/templates/workflows/synthetic-cpu-demo.json>),[分支合并图](<../../../dashboard/templates/workflows/dag-runtime-demo.json>) 和 [CPU 双层训练图](<../../../dashboard/templates/workflows/step-graph-cpu-demo.json>).
 
 ### schema-v1 lowering 规则
 
@@ -146,12 +146,12 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 
 - `dataset_split.dataset -> train / val`: 输入可索引数据集, 输出两个不重叠的子集. `val_ratio` 控制比例, `seed` 可覆盖 `settings.runtime.seed`, 均未指定时用 42. 输入至少有两个样本.
 - `collate.collate -> dataloader.collate`: 可选的批次整理函数. 默认整理可处理同形状张量, `DictCollate` 需要字典样本, `PadCollate` 面向变长张量. `dataloader.batch_size` 显式值优先于旧 `trainer.batch_size` 默认来源; `gradient_accumulation_steps` 是独立的优化设置.
-- `identity` 原样保留上游类型; `compose` 按 `left` 后 `right` 串联 transform, 或对两个 loss 等权求和后归一化. `merge` 只拼接数据集; 已知样本结构或合成样本形状不一致时预检拒绝. `sink` 只消费输入, 不产生文件或指标.
-- `dag-runtime` 检查沿透传链的端口类型、模型与优化器绑定、优化器与调度器绑定, 以及目录中可确认的样本和模型契约. 运行时张量形状不靠静态猜测.
+- `identity` 原样保留上游类型; `compose` 按 `left` 后 `right` 串联 transform, 或对两个 loss 等权求和后归一化. `merge` 只拼接数据集; 已知样本结构或合成样本形状不一致时预检拒绝. `sink` 只消费输入, 不产生文件或指标. `checkpoint.checkpoint` 是写入 run 输出目录的产物句柄, 可作为终端输出; 不必连接 `sink`, 也不会因未连接而丢弃文件.
+- `dag-runtime` 检查沿透传链的端口类型,模型与优化器绑定,优化器与调度器绑定, 以及目录中可确认的样本和模型契约. 运行时张量形状不靠静态猜测.
 
 ### 训练步图
 
-装配图构建数据和训练组件, 训练步图描述如何处理一个 batch. 训练与验证共用训练步图; 只有训练步调用 CoreModel 的现有手动优化接口. 梯度累积、检查点与控制仍走 XDL 生命周期. 调度器只在优化器实际更新后步进. 省略 `step_graph` 时沿用旧训练适配器.
+装配图构建数据和训练组件, 训练步图描述如何处理一个 batch. 训练与验证共用训练步图; 只有训练步调用 CoreModel 的现有手动优化接口. 梯度累积,检查点与控制仍走 XDL 生命周期. 调度器只在优化器实际更新后步进. 省略 `step_graph` 时沿用旧训练适配器.
 
 | 节点 | 输入与输出 | 属性 |
 | --- | --- | --- |
@@ -163,7 +163,7 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 | `WeightedSum` | `left`, `right` -> `loss` | `left_weight` 和 `right_weight` 默认 1, 非负, 不归一化 |
 | `StepOutput` | 必需 `loss`, 可选多输入 `metrics` | 恰好一个, 交回优化用标量和日志指标 |
 
-端口的批次、张量、标量和指标类型必须匹配; 不接受表达式或任意组件导入. 预检问题的路径以 `step_graph/` 开头, 运行期异常包含出错节点 ID. 当前仅支持单张量模型输入和输出, 不自动解包嵌套结构.
+端口的批次,张量,标量和指标类型必须匹配; 不接受表达式或任意组件导入. 预检问题的路径以 `step_graph/` 开头, 运行期异常包含出错节点 ID. 当前仅支持单张量模型输入和输出, 不自动解包嵌套结构.
 
 ## 错误码
 
@@ -262,6 +262,10 @@ run 请求体:
 
 模板 run 路径 `POST /api/runs` 保持不变, 旧模板不依赖 workflow.
 
+run 对象在训练开始后提供 `total_train_steps`, 表示 Trainer 计划的全局训练微步数. 进度按 `last_step / total_train_steps` 显示, 续训继承已完成的步数. 历史记录缺少总步数时, 成功的 run 显示完成, 其余 run 不估算百分比.
+
+`GET /api/runs/:id/artifacts` 在检查点条目上返回 `resume_allowed`. 检查点的实际保存步数达到训练总步数时, 显式和快捷续训均在排队前拒绝, 同一任务的较早检查点仍可续训. 新检查点使用 `training-progress.json` 记录 `global_step` 与 `total_train_steps`.
+
 ## Python compiler 契约
 
 模块: `dashboard.worker.workflow_compiler`. CLI: `python -m dashboard.worker.workflow_cli`, 从 stdin 读请求, 向 stdout 写结果, 不使用命令行参数解析库.
@@ -338,6 +342,18 @@ worker 处理顺序:
 5. 训练生命周期, 控制文件, DashboardCallback 与模板 run 完全一致.
 
 `workflow_compiled` 事件载荷: `{"compiler_version", "execution_profile", "config_path", "config_hash"}`. Go 侧记录到 `runs.compiler_version`, 供 run 详情展示.
+
+## Run 指标与预览契约
+
+两个执行 profile 和模板 run 使用相同的事件与存储契约. `metrics`, `train_epoch_end`, `validation_epoch_end` 分别持久化为 `train_step`, `train_epoch`, `validation_epoch`. 三种样本可以位于同一 `(global_step, epoch)`. `global_step` 是累计训练微步, checkpoint 恢复的子 run 继承计数并单独保存历史. `running` 事件携带 `validation_configured` 以区分验证 loader 是否存在. 实际验证结束时允许空指标, 推理采样阶段不发验证结束事件.
+
+- `GET /api/runs/:id/metrics` 保留按 step/epoch 合并的兼容视图. 已有合并行归类为 `legacy`, 保留其原始 ID, 时间戳和数值.
+- `?view=recent` 返回最近 2,000 个微步范围内的类型化记录. `?view=overview` 接受包含端点的 `from_step`, `to_step` 和可重复的 `series=<sample_kind>:<metric_name>`, 最多 8 条序列. 每条最多 800 点, 保留首末点与各桶的有效极值.
+- 两个视图均返回 `snapshot_event_id`, 验证配置和全程验证摘要. 最新验证结束按 `(epoch, global_step)` 排序. 各指标的最新有效值和最佳值来自完整验证记录. Loss 取最小值, Accuracy 取最大值, 相等时保留更早的记录. Accuracy 保留原始单位. `null` 验证配置表示未知.
+- 前端先取快照, 再从 `GET /api/runs/:id/stream?after=<snapshot_event_id>` 回放. 自动重连时 `Last-Event-ID` 优先. 有超过 1,000 条待回放的事件时收到 `resync_required`, 客户端重新获取快照. 日志通过 `GET /api/runs/:id/events?tail=logs` 独立回补.
+- 预览任务在 run 输出目录写入临时图片, 关闭后在同一目录原子重命名为 PNG/JPEG/WebP, 然后从 `save_preview()` 返回已完成图片的 `str` / `Path`, 或返回 `{"path": ..., "sample_id": ...}`. `sample_id` 可省略. 主进程发可靠的 `artifact_ready` 事件, payload 包含相对 `path`, `global_step`, `epoch` 和可选 `sample_id`. 后端先索引文件再发通知, 同一 run 内按相对路径合并. 返回 `None` 的既有任务使用目录扫描, 列表保留已报告元数据.
+
+- `GET /api/runs/:id/artifacts` 优先校验并索引 run 已记录的 checkpoint, 包括输出目录内的自定义子目录. 已记录路径失效时, 从默认 `checkpoints/` 发现最新项. 图片扫描每次最多索引 1,000 张, checkpoint 使用独立扫描. 续训仍根据 checkpoint 的训练进度与步数预算判定资格.
 
 ## ADR
 

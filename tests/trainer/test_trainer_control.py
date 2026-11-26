@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
+import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from xdl.callbacks import Callback
+from xdl.callbacks import Callback, ModelCheckpoint
 from xdl.trainer import CoreModel, Trainer, TrainerControl
 
 
@@ -110,7 +112,8 @@ def test_resume_restores_weights_optimizer_and_remaining_steps(tmp_path) -> None
     source = CountingModel()
     source._optimizers = [source.configure_optimizers()]
     source._current_epoch = 1
-    source._total_train_steps = 4
+    source._total_train_steps = 2
+    source._batch_in_epoch = 2
     checkpoint = source.save_checkpoint(
         str(tmp_path),
         naming_keys=["step"],
@@ -125,4 +128,23 @@ def test_resume_restores_weights_optimizer_and_remaining_steps(tmp_path) -> None
 
     assert torch.equal(model.layer.weight.detach(), expected_weight) is False
     assert trainer.global_step == 8
+    assert model.seen_batches == 6
     assert trainer.current_epoch == 2
+
+
+@pytest.mark.parametrize("max_epochs", [1, 4])
+def test_resume_last_checkpoint_at_epoch_boundary(
+    tmp_path: Path, max_epochs: int
+) -> None:
+    checkpoint = ModelCheckpoint(str(tmp_path), every_n_epochs=None)
+    source = Trainer(max_epochs=1, device="cpu", callbacks=[checkpoint])
+    source.fit(CountingModel(), _loader())
+    assert checkpoint.last_model_path
+
+    model = CountingModel()
+    trainer = Trainer(max_epochs=max_epochs, device="cpu")
+    trainer.fit(model, _loader(), resume_from_checkpoint=checkpoint.last_model_path)
+
+    assert model.seen_batches == (max_epochs - 1) * len(_loader())
+    assert trainer.global_step == max_epochs * len(_loader())
+    assert trainer.current_epoch == max_epochs

@@ -6,7 +6,7 @@
 - 边的端口是否存在, 端口类型是否兼容, 输入端口是否只有一个来源.
 - 每个 profile 必需的节点角色与必需输入端口.
 - 图连通性: 每个节点都必须在 trainer 所在的连通分量里.
-- dag-runtime 的输出必须被消费 (sink 或 trainer.run 除外).
+- dag-runtime 的输出必须被消费 (trainer.run 和 checkpoint.checkpoint 可作为终端输出).
 - 可选地校验 target 在当前 XDL 环境中真实存在.
 """
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import prod
+import os
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -163,6 +164,7 @@ def validate_workflow(
     report.execution_profile = snapshot.execution_profile
 
     _resolve_nodes(report, snapshot, resolved_catalog, check_registry)
+    _validate_local_datasets(report, data_root)
     port_types = assembly_port_types(snapshot, resolved_catalog)
     _validate_edges(report, snapshot, port_types)
     _validate_bindings(report, snapshot, port_types)
@@ -228,6 +230,81 @@ def _resolve_nodes(
             kind=kind_spec,
             target=target_spec,
             params=apply_param_defaults(target_spec, node.params),
+        )
+
+
+def _validate_local_datasets(
+    report: WorkflowReport, data_root: Optional[str | Path]
+) -> None:
+    if data_root is None:
+        return
+    integrity: dict[tuple[Path, str], bool] = {}
+    for resolved in report.of_kind("dataset"):
+        target = resolved.target.target
+        if target not in (
+            "torchvision.datasets:CIFAR10",
+            "torchvision.datasets:CIFAR100",
+        ):
+            continue
+        relative = resolved.param("root")
+        if not isinstance(relative, str) or resolved.param("download", False):
+            continue
+        root = Path(data_root).expanduser().resolve() / relative
+        param_path = f"nodes/{resolved.id}/params/root"
+        if not root.is_dir() or not os.access(root, os.R_OK | os.X_OK):
+            report.add(
+                error_issue(
+                    INVALID_PARAM,
+                    f"数据目录不存在或不可读: {root}",
+                    path=param_path,
+                    node_id=resolved.id,
+                )
+            )
+            continue
+
+        from torchvision.datasets import CIFAR10, CIFAR100
+        from torchvision.datasets.utils import check_integrity
+
+        is_cifar10 = target.endswith("CIFAR10")
+        dataset_cls = CIFAR10 if is_cifar10 else CIFAR100
+        extracted = root / dataset_cls.base_folder
+        # torchvision checks both splits, even when loading only one split.
+        expected = (
+            dataset_cls.train_list
+            + dataset_cls.test_list
+            + [(dataset_cls.meta["filename"], dataset_cls.meta["md5"])]
+        )
+        invalid = []
+        for name, checksum in expected:
+            path = extracted / name
+            key = (path, checksum)
+            if key not in integrity:
+                try:
+                    integrity[key] = check_integrity(str(path), checksum)
+                except OSError:
+                    integrity[key] = False
+            if not integrity[key]:
+                invalid.append(name)
+        if invalid:
+            report.add(
+                error_issue(
+                    INVALID_PARAM,
+                    "CIFAR 数据文件缺失、不可读或校验和不匹配: " + ", ".join(invalid),
+                    path=param_path,
+                    node_id=resolved.id,
+                )
+            )
+            continue
+        train = bool(resolved.param("train", True))
+        dataset_name = "CIFAR-10" if is_cifar10 else "CIFAR-100"
+        sample_count = 50000 if train else 10000
+        report.add(
+            warning_issue(
+                INVALID_PARAM,
+                f"数据预览: {dataset_name} 标准 split 约 {sample_count} 个样本, 图像形状为 [3, 32, 32]",
+                path=f"nodes/{resolved.id}/params/root",
+                node_id=resolved.id,
+            )
         )
 
 
@@ -584,6 +661,8 @@ def _validate_outputs_consumed(
             if (node.id, port.name) in consumed:
                 continue
             if node.id in trainers and port.name == "run":
+                continue
+            if node.kind == "checkpoint" and port.name == "checkpoint":
                 continue
             report.add(
                 error_issue(

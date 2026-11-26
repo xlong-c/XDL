@@ -303,6 +303,7 @@ function validateOutputsConsumed(state: EditorState, index: CatalogIndex): Workf
     for (const port of kind.outputs) {
       if (consumed.has(`${node.id}:${port.name}`)) continue
       if (trainers.has(node.id) && port.name === 'run') continue
+      if (node.kind === 'checkpoint' && port.name === 'checkpoint') continue
       issues.push(
         issue(
           'dangling_output',

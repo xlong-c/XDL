@@ -22,11 +22,12 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from xdl.callbacks import DashboardCallback
+from xdl.callbacks import DashboardCallback, PreviewCallback
 from xdl.config import TrainSetup, setup_from_yaml
 from xdl.trainer import Trainer, TrainerControl
 from xdl.workflow import WorkflowError
 
+from .artifact_reporting import preview_reporter
 from .config_builder import build_template_config
 from .control_file import ControlFileWatcher
 from .event_sink import EventSink
@@ -78,8 +79,14 @@ def run_worker(manifest: Dict[str, Any], event_sink: EventSink) -> int:
                 event_sink.emit,
                 every_n_steps=int(manifest.get("metrics_every_n_steps", 1)),
                 interval_s=float(manifest.get("metrics_interval_s", 2.0)),
+                validation_configured=setup.val_loader is not None,
             )
         )
+        if int(os.environ.get("RANK", "0")) == 0:
+            report = preview_reporter(config_path.parent, event_sink)
+            for callback in setup.callbacks:
+                if isinstance(callback, PreviewCallback):
+                    callback.report_preview = report
         trainer = Trainer.from_setup(setup)
         model = setup.create_model()
         resume_checkpoint = manifest.get("resume_checkpoint") or None

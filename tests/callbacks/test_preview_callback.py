@@ -65,3 +65,34 @@ def test_preview_callback_can_run_on_train_step_interval(tmp_path) -> None:
     )
 
     assert core.calls == [({"train": True}, tmp_path)]
+
+
+def test_preview_reports_completed_image_on_main_rank(tmp_path: Path) -> None:
+    class ReportingCore(FakePreviewCore):
+        def __init__(self, main: bool) -> None:
+            super().__init__()
+            self.main = main
+
+        def is_main_process(self) -> bool:
+            return self.main
+
+        def save_preview(self, batch: Any, output_dir: Path) -> dict[str, Any]:
+            temporary = output_dir / "image.png.tmp"
+            temporary.write_bytes(b"image")
+            completed = temporary.with_suffix("")
+            temporary.replace(completed)
+            return {"path": completed, "sample_id": "fixed"}
+
+    reported: list[tuple[Any, int, int]] = []
+
+    def report(result: Any, step: int, epoch: int) -> None:
+        assert result["path"].is_file()
+        reported.append((result, step, epoch))
+
+    callback = PreviewCallback(tmp_path, every_n_train_steps=2, report_preview=report)
+    trainer = FakeTrainer()
+    callback.on_train_batch_end(trainer, ReportingCore(False), None, None, 0)
+    callback.on_train_batch_end(trainer, FakePreviewCore(), None, None, 0)
+    assert reported == []
+    callback.on_train_batch_end(trainer, ReportingCore(True), None, None, 0)
+    assert reported == [({"path": tmp_path / "image.png", "sample_id": "fixed"}, 4, 2)]

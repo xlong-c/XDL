@@ -37,26 +37,27 @@ const (
 )
 
 type Run struct {
-	ID             string
-	ParentRunID    string
-	TemplateID     string
-	Status         string
-	SubmittedAt    time.Time
-	UpdatedAt      time.Time
-	StartedAt      *time.Time
-	FinishedAt     *time.Time
-	ConfigJSON     map[string]any
-	ConfigPath     string
-	ManifestPath   string
-	ControlPath    string
-	OutputDir      string
-	CheckpointPath string
-	Launcher       string
-	Devices        []int
-	ProcessID      int
-	LastStep       int
-	LastEpoch      int
-	ErrorMessage   string
+	ID              string
+	ParentRunID     string
+	TemplateID      string
+	Status          string
+	SubmittedAt     time.Time
+	UpdatedAt       time.Time
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	ConfigJSON      map[string]any
+	ConfigPath      string
+	ManifestPath    string
+	ControlPath     string
+	OutputDir       string
+	CheckpointPath  string
+	Launcher        string
+	Devices         []int
+	ProcessID       int
+	LastStep        int
+	LastEpoch       int
+	TotalTrainSteps int
+	ErrorMessage    string
 
 	// workflow 关联字段; 模板 run 保持为空.
 	WorkflowID           string
@@ -83,14 +84,6 @@ type Event struct {
 	CreatedAt time.Time
 	Payload   map[string]any
 	Reliable  bool
-}
-
-type MetricSample struct {
-	ID         int64
-	CreatedAt  time.Time
-	GlobalStep int
-	Epoch      int
-	Metrics    map[string]float64
 }
 
 type Artifact struct {
@@ -154,8 +147,22 @@ func (s *Store) migrate(ctx context.Context) error {
 		"workflow_id":            "TEXT",
 		"workflow_snapshot_hash": "TEXT",
 		"compiler_version":       "TEXT",
+		"total_train_steps":      "INTEGER NOT NULL DEFAULT 0",
+		"validation_configured":  "INTEGER",
 	}); err != nil {
 		return err
+	}
+	if err := s.ensureColumns(ctx, "metric_samples", map[string]string{
+		"sample_kind":     "TEXT NOT NULL DEFAULT 'legacy'",
+		"source_event_id": "INTEGER REFERENCES events(id) ON DELETE CASCADE",
+	}); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_source_event ON metric_samples(source_event_id);
+		CREATE INDEX IF NOT EXISTS idx_metrics_validation ON metric_samples(run_id, sample_kind, epoch, global_step);
+	`); err != nil {
+		return fmt.Errorf("create metric sample indexes: %w", err)
 	}
 	// 索引必须在列迁移之后创建, 否则旧数据库会因为缺少 workflow_id 列而失败.
 	if _, err := s.db.ExecContext(ctx,
@@ -215,13 +222,13 @@ func (s *Store) InsertRun(ctx context.Context, run Run) error {
 		INSERT INTO runs (
 			id, parent_run_id, template_id, status, submitted_at, updated_at,
 			config_json, config_path, manifest_path, control_path, output_dir,
-			checkpoint_path, launcher, devices_json, last_step, last_epoch,
+			checkpoint_path, launcher, devices_json, last_step, last_epoch, total_train_steps,
 			workflow_id, workflow_snapshot_hash
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, run.ID, nullableString(run.ParentRunID), run.TemplateID, run.Status,
 		run.SubmittedAt.UTC().Format(time.RFC3339Nano), run.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		string(configJSON), run.ConfigPath, run.ManifestPath, run.ControlPath, run.OutputDir,
-		nullableString(run.CheckpointPath), run.Launcher, string(devicesJSON), run.LastStep, run.LastEpoch,
+		nullableString(run.CheckpointPath), run.Launcher, string(devicesJSON), run.LastStep, run.LastEpoch, run.TotalTrainSteps,
 		nullableString(run.WorkflowID), nullableString(run.WorkflowSnapshotHash))
 	if err != nil {
 		return fmt.Errorf("insert run: %w", err)
@@ -234,7 +241,7 @@ func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
 		id, COALESCE(parent_run_id, ''), template_id, status, submitted_at,
 		updated_at, started_at, finished_at, config_json, config_path,
 		manifest_path, control_path, output_dir, COALESCE(checkpoint_path, ''),
-		launcher, devices_json, COALESCE(process_id, 0), last_step, last_epoch,
+		launcher, devices_json, COALESCE(process_id, 0), last_step, last_epoch, total_train_steps,
 		COALESCE(error_message, ''), COALESCE(workflow_id, ''),
 		COALESCE(workflow_snapshot_hash, ''), COALESCE(compiler_version, '')
 		FROM runs WHERE id = ?`, id)
@@ -249,7 +256,7 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]Run, error) {
 		id, COALESCE(parent_run_id, ''), template_id, status, submitted_at,
 		updated_at, started_at, finished_at, config_json, config_path,
 		manifest_path, control_path, output_dir, COALESCE(checkpoint_path, ''),
-		launcher, devices_json, COALESCE(process_id, 0), last_step, last_epoch,
+		launcher, devices_json, COALESCE(process_id, 0), last_step, last_epoch, total_train_steps,
 		COALESCE(error_message, ''), COALESCE(workflow_id, ''),
 		COALESCE(workflow_snapshot_hash, ''), COALESCE(compiler_version, '')
 		FROM runs ORDER BY submitted_at DESC LIMIT ?`, limit)
@@ -383,6 +390,16 @@ func (s *Store) SetCheckpointPath(ctx context.Context, id, checkpointPath string
 	return nil
 }
 
+// RefreshCheckpointPath applies discovery only if the runner has not updated the path during the scan.
+func (s *Store) RefreshCheckpointPath(ctx context.Context, id, previous, checkpointPath string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET checkpoint_path = ?, updated_at = ?
+		WHERE id = ? AND COALESCE(checkpoint_path, '') = ?`, nullableString(checkpointPath), time.Now().UTC().Format(time.RFC3339Nano), id, previous)
+	if err != nil {
+		return fmt.Errorf("refresh checkpoint path: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) SetProcess(ctx context.Context, id string, pid int) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE runs SET process_id = ?, updated_at = ? WHERE id = ?`, pid, time.Now().UTC().Format(time.RFC3339Nano), id)
 	if err != nil {
@@ -391,8 +408,10 @@ func (s *Store) SetProcess(ctx context.Context, id string, pid int) error {
 	return nil
 }
 
-func (s *Store) UpdateProgress(ctx context.Context, id string, step, epoch int) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE runs SET last_step = ?, last_epoch = ?, updated_at = ? WHERE id = ?`, step, epoch, time.Now().UTC().Format(time.RFC3339Nano), id)
+func (s *Store) UpdateProgress(ctx context.Context, id string, step, epoch, totalSteps int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET last_step = MAX(last_step, ?),
+		last_epoch = MAX(last_epoch, ?), total_train_steps = CASE WHEN ? > 0 THEN ? ELSE total_train_steps END,
+		updated_at = ? WHERE id = ?`, step, epoch, totalSteps, totalSteps, time.Now().UTC().Format(time.RFC3339Nano), id)
 	if err != nil {
 		return fmt.Errorf("update run progress: %w", err)
 	}
@@ -400,19 +419,50 @@ func (s *Store) UpdateProgress(ctx context.Context, id string, step, epoch int) 
 }
 
 func (s *Store) RecordEvent(ctx context.Context, event Event) (int64, error) {
+	kind := MetricKind(event.Type)
+	configured, hasConfig := event.Payload["validation_configured"].(bool)
+	hasConfig = hasConfig && event.Type == "run_state" && event.Payload["state"] == "running"
+	if event.RunID == "" || (kind == "" && !hasConfig) {
+		return insertEvent(ctx, s.db, event)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	id, err := insertEvent(ctx, tx, event)
+	if err != nil {
+		return 0, err
+	}
+	if kind != "" {
+		if err := insertMetricEvent(ctx, tx, event, kind, id); err != nil {
+			return 0, err
+		}
+	}
+	if hasConfig {
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET validation_configured = ? WHERE id = ?`, configured, event.RunID); err != nil {
+			return 0, fmt.Errorf("set validation configuration: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit run event: %w", err)
+	}
+	return id, nil
+}
+
+func insertEvent(ctx context.Context, writer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, event Event) (int64, error) {
 	payload, err := json.Marshal(event.Payload)
 	if err != nil {
 		return 0, fmt.Errorf("marshal event payload: %w", err)
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO events(run_id, event_type, created_at, payload_json, reliable) VALUES (?, ?, ?, ?, ?)`, nullableString(event.RunID), event.Type, event.CreatedAt.UTC().Format(time.RFC3339Nano), string(payload), boolInt(event.Reliable))
+	result, err := writer.ExecContext(ctx, `INSERT INTO events(run_id, event_type, created_at, payload_json, reliable) VALUES (?, ?, ?, ?, ?)`, nullableString(event.RunID), event.Type, event.CreatedAt.UTC().Format(time.RFC3339Nano), string(payload), boolInt(event.Reliable))
 	if err != nil {
 		return 0, fmt.Errorf("insert event: %w", err)
 	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return 0, fmt.Errorf("read event id: %w", err)
-	}
-	return id, nil
+	return result.LastInsertId()
 }
 
 func (s *Store) ListSystemEvents(ctx context.Context, afterID int64, limit int) ([]Event, error) {
@@ -462,39 +512,14 @@ func (s *Store) LatestSystemSample(ctx context.Context) (time.Time, map[string]a
 	return at, value, nil
 }
 
-func (s *Store) ListMetrics(ctx context.Context, runID string, limit int) ([]MetricSample, error) {
-	if limit <= 0 || limit > 100000 {
-		limit = 10000
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, created_at, global_step, epoch, metrics_json FROM metric_samples WHERE run_id = ? ORDER BY global_step LIMIT ?`, runID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list metrics: %w", err)
-	}
-	defer rows.Close()
-	result := make([]MetricSample, 0)
-	for rows.Next() {
-		var sample MetricSample
-		var created, payload string
-		if err := rows.Scan(&sample.ID, &created, &sample.GlobalStep, &sample.Epoch, &payload); err != nil {
-			return nil, fmt.Errorf("scan metric: %w", err)
-		}
-		if sample.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {
-			return nil, fmt.Errorf("parse metric time: %w", err)
-		}
-		if err := json.Unmarshal([]byte(payload), &sample.Metrics); err != nil {
-			return nil, fmt.Errorf("decode metric payload: %w", err)
-		}
-		result = append(result, sample)
-	}
-	return result, rows.Err()
-}
-
 func (s *Store) RecordArtifact(ctx context.Context, artifact Artifact) error {
 	metadata, err := json.Marshal(artifact.Metadata)
 	if err != nil {
 		return fmt.Errorf("marshal artifact metadata: %w", err)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO artifacts(run_id, kind, relative_path, created_at, metadata_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, relative_path) DO UPDATE SET kind = excluded.kind, created_at = excluded.created_at, metadata_json = excluded.metadata_json`, artifact.RunID, artifact.Kind, artifact.RelativePath, artifact.CreatedAt.UTC().Format(time.RFC3339Nano), string(metadata))
+	_, err = s.db.ExecContext(ctx, `INSERT INTO artifacts(run_id, kind, relative_path, created_at, metadata_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, relative_path) DO UPDATE SET kind = CASE WHEN artifacts.kind = 'preview' AND excluded.kind = 'image' THEN artifacts.kind ELSE excluded.kind END,
+		created_at = excluded.created_at,
+		metadata_json = json_patch(COALESCE(artifacts.metadata_json, '{}'), excluded.metadata_json)`, artifact.RunID, artifact.Kind, artifact.RelativePath, artifact.CreatedAt.UTC().Format(time.RFC3339Nano), string(metadata))
 	if err != nil {
 		return fmt.Errorf("insert artifact: %w", err)
 	}
@@ -526,18 +551,6 @@ func (s *Store) ListArtifacts(ctx context.Context, runID string) ([]Artifact, er
 	return result, rows.Err()
 }
 
-func (s *Store) RecordMetric(ctx context.Context, runID string, createdAt time.Time, step, epoch int, metrics map[string]float64) error {
-	payload, err := json.Marshal(metrics)
-	if err != nil {
-		return fmt.Errorf("marshal metrics: %w", err)
-	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO metric_samples(run_id, created_at, global_step, epoch, metrics_json) VALUES (?, ?, ?, ?, ?)`, runID, createdAt.UTC().Format(time.RFC3339Nano), step, epoch, string(payload))
-	if err != nil {
-		return fmt.Errorf("insert metrics: %w", err)
-	}
-	return nil
-}
-
 func (s *Store) RecordSystemSample(ctx context.Context, createdAt time.Time, payload map[string]any) error {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -551,10 +564,18 @@ func (s *Store) RecordSystemSample(ctx context.Context, createdAt time.Time, pay
 }
 
 func (s *Store) ListEvents(ctx context.Context, runID string, afterID int64, limit int) ([]Event, error) {
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 || limit > 1001 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, run_id, event_type, created_at, payload_json, reliable FROM events WHERE run_id = ? AND id > ? ORDER BY id LIMIT ?`, runID, afterID, limit)
+	return s.readRunEvents(ctx, `SELECT id, run_id, event_type, created_at, payload_json, reliable FROM events WHERE run_id = ? AND id > ? ORDER BY id LIMIT ?`, runID, afterID, limit)
+}
+
+func (s *Store) RecentRunLogs(ctx context.Context, runID string, limit int) ([]Event, error) {
+	return s.readRunEvents(ctx, `SELECT * FROM (SELECT id, run_id, event_type, created_at, payload_json, reliable FROM events WHERE run_id = ? AND event_type = 'log' ORDER BY id DESC LIMIT ?) ORDER BY id`, runID, limit)
+}
+
+func (s *Store) readRunEvents(ctx context.Context, query string, args ...any) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list events: %w", err)
 	}
@@ -591,7 +612,7 @@ func scanRun(scanner interface{ Scan(...any) error }) (Run, error) {
 		&run.ID, &run.ParentRunID, &run.TemplateID, &run.Status, &submitted,
 		&updated, &started, &finished, &config, &run.ConfigPath,
 		&run.ManifestPath, &run.ControlPath, &run.OutputDir, &run.CheckpointPath,
-		&run.Launcher, &devices, &run.ProcessID, &run.LastStep, &run.LastEpoch,
+		&run.Launcher, &devices, &run.ProcessID, &run.LastStep, &run.LastEpoch, &run.TotalTrainSteps,
 		&run.ErrorMessage, &run.WorkflowID, &run.WorkflowSnapshotHash,
 		&run.CompilerVersion,
 	); err != nil {

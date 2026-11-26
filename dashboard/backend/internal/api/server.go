@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,6 +55,7 @@ type runResponse struct {
 	ProcessID       int            `json:"process_id,omitempty"`
 	LastStep        int            `json:"last_step"`
 	LastEpoch       int            `json:"last_epoch"`
+	TotalTrainSteps int            `json:"total_train_steps,omitempty"`
 	CheckpointPath  string         `json:"checkpoint_path,omitempty"`
 	OutputDir       string         `json:"output_dir"`
 	ErrorMessage    string         `json:"error_message,omitempty"`
@@ -260,6 +262,12 @@ func (s *Server) handleAction(writer http.ResponseWriter, request *http.Request,
 			writeError(writer, http.StatusNotFound, "run_not_found", err.Error())
 			return
 		}
+		if input.Launcher == "" {
+			input.Launcher = parent.Launcher
+		}
+		if input.Devices == nil {
+			input.Devices = parent.Devices
+		}
 		if parent.WorkflowID != "" {
 			resumed, err := s.manager.SubmitWorkflow(
 				request.Context(),
@@ -305,7 +313,13 @@ func (s *Server) handleRunEvents(writer http.ResponseWriter, request *http.Reque
 	if raw := request.Header.Get("Last-Event-ID"); raw != "" {
 		afterID, _ = strconv.ParseInt(raw, 10, 64)
 	}
-	events, err := s.database.ListEvents(request.Context(), runID, afterID, 1000)
+	var events []store.Event
+	var err error
+	if eventType == "" && request.URL.Query().Get("tail") == "logs" {
+		events, err = s.database.RecentRunLogs(request.Context(), runID, 250)
+	} else {
+		events, err = s.database.ListEvents(request.Context(), runID, afterID, 1000)
+	}
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "events_failed", err.Error())
 		return
@@ -327,6 +341,10 @@ func (s *Server) handleRunEvents(writer http.ResponseWriter, request *http.Reque
 }
 
 func (s *Server) handleRunMetrics(writer http.ResponseWriter, request *http.Request, runID string) {
+	if request.URL.Query().Has("view") {
+		s.handleMetricSnapshot(writer, request, runID)
+		return
+	}
 	limit := 10000
 	if raw := request.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -354,10 +372,69 @@ func (s *Server) handleRunMetrics(writer http.ResponseWriter, request *http.Requ
 	writeJSON(writer, http.StatusOK, map[string]any{"metrics": response})
 }
 
+func (s *Server) handleMetricSnapshot(writer http.ResponseWriter, request *http.Request, runID string) {
+	params := request.URL.Query()
+	view := params.Get("view")
+	if view != "recent" && view != "overview" {
+		writeError(writer, http.StatusBadRequest, "invalid_view", "view must be recent or overview")
+		return
+	}
+	query := store.MetricQuery{Overview: view == "overview"}
+	for _, bound := range []struct {
+		name string
+		step **int
+	}{{"from_step", &query.FromStep}, {"to_step", &query.ToStep}} {
+		if !params.Has(bound.name) {
+			continue
+		}
+		value, err := strconv.ParseInt(params.Get(bound.name), 10, 53)
+		if err != nil || value < 0 || !query.Overview {
+			writeError(writer, http.StatusBadRequest, "invalid_range", "step bounds require overview and non-negative integers")
+			return
+		}
+		step := int(value)
+		*bound.step = &step
+	}
+	if query.FromStep != nil && query.ToStep != nil && *query.FromStep > *query.ToStep {
+		writeError(writer, http.StatusBadRequest, "invalid_range", "from_step must not exceed to_step")
+		return
+	}
+	if len(params["series"]) > store.OverviewSeriesLimit || (!query.Overview && len(params["series"]) > 0) {
+		writeError(writer, http.StatusBadRequest, "invalid_series", "overview accepts up to eight series")
+		return
+	}
+	for _, raw := range params["series"] {
+		kind, name, ok := strings.Cut(raw, ":")
+		if !ok || name == "" || (kind != store.TrainStep && kind != store.TrainEpoch && kind != store.ValidationEpoch && kind != store.LegacySample) {
+			writeError(writer, http.StatusBadRequest, "invalid_series", "expected sample_kind:metric_name")
+			return
+		}
+		query.Series = append(query.Series, store.MetricSeries{Kind: kind, Name: name})
+	}
+	snapshot, err := s.database.MetricSnapshot(request.Context(), runID, query)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(writer, http.StatusNotFound, "run_not_found", "run not found")
+		return
+	}
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "metrics_failed", err.Error())
+		return
+	}
+	if snapshot.FromStep != nil && snapshot.ToStep != nil && *snapshot.FromStep > *snapshot.ToStep {
+		writeError(writer, http.StatusBadRequest, "invalid_range", "the step bounds do not overlap the run")
+		return
+	}
+	writeJSON(writer, http.StatusOK, snapshot)
+}
+
 func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request, runID string) {
 	flusher, ok := writer.(http.Flusher)
 	if !ok {
 		writeError(writer, http.StatusInternalServerError, "sse_unavailable", "streaming is unavailable")
+		return
+	}
+	if runID != "" && request.URL.Query().Has("after") {
+		s.handleSnapshotStream(writer, request, flusher, runID)
 		return
 	}
 	writer.Header().Set("Content-Type", "text/event-stream")
@@ -517,7 +594,7 @@ func toRunResponse(run store.Run) runResponse {
 		ID: run.ID, ParentRunID: run.ParentRunID, TemplateID: run.TemplateID, Status: run.Status,
 		SubmittedAt: run.SubmittedAt.Format(time.RFC3339Nano), UpdatedAt: run.UpdatedAt.Format(time.RFC3339Nano),
 		StartedAt: formatTime(run.StartedAt), FinishedAt: formatTime(run.FinishedAt), Devices: devices,
-		Launcher: run.Launcher, ProcessID: run.ProcessID, LastStep: run.LastStep, LastEpoch: run.LastEpoch,
+		Launcher: run.Launcher, ProcessID: run.ProcessID, LastStep: run.LastStep, LastEpoch: run.LastEpoch, TotalTrainSteps: run.TotalTrainSteps,
 		CheckpointPath: run.CheckpointPath, OutputDir: run.OutputDir, ErrorMessage: run.ErrorMessage,
 		Config: run.ConfigJSON, WorkflowID: run.WorkflowID,
 		WorkflowHash: run.WorkflowSnapshotHash, CompilerVersion: run.CompilerVersion,

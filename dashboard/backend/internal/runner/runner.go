@@ -17,6 +17,7 @@ import (
 
 	"github.com/xlong-c/xdl-dashboard/internal/config"
 	"github.com/xlong-c/xdl-dashboard/internal/events"
+	"github.com/xlong-c/xdl-dashboard/internal/runartifact"
 	"github.com/xlong-c/xdl-dashboard/internal/store"
 )
 
@@ -77,7 +78,6 @@ func (r *Runner) Start(ctx context.Context, run store.Run) error {
 		_ = terminateProcess(cmd, true)
 		return err
 	}
-	_ = r.store.UpdateRunStatus(ctx, run.ID, store.StatusRunning, "")
 	outputReaders := sync.WaitGroup{}
 	outputReaders.Add(2)
 	go func() {
@@ -230,19 +230,23 @@ func (r *Runner) handleStructuredEvent(runID, raw string) error {
 	if value.Type == "" {
 		return errors.New("worker event type is empty")
 	}
+	if value.Type == "artifact_ready" {
+		return r.indexPreview(runID, value.Payload)
+	}
 	if err := r.publish(runID, value.Type, value.Payload, value.Reliable); err != nil {
 		return err
 	}
-	if value.Type == "metrics" {
-		step := intValue(value.Payload["global_step"])
-		epoch := intValue(value.Payload["epoch"])
-		metrics := floatMap(value.Payload["metrics"])
-		_ = r.store.RecordMetric(context.Background(), runID, time.Now().UTC(), step, epoch, metrics)
-		_ = r.store.UpdateProgress(context.Background(), runID, step, epoch)
+	if store.MetricKind(value.Type) != "" {
+		if err := r.store.UpdateProgress(context.Background(), runID, intValue(value.Payload["global_step"]), intValue(value.Payload["epoch"]), 0); err != nil {
+			return err
+		}
 	}
 	if value.Type == "run_state" {
 		if state, ok := value.Payload["state"].(string); ok {
 			mapped := mapWorkerState(state)
+			if totalSteps := intValue(value.Payload["total_train_steps"]); mapped == store.StatusRunning && totalSteps > 0 {
+				_ = r.store.UpdateProgress(context.Background(), runID, intValue(value.Payload["global_step"]), intValue(value.Payload["epoch"]), totalSteps)
+			}
 			if mapped != "" {
 				_ = r.store.UpdateRunStatus(context.Background(), runID, mapped, "")
 			}
@@ -256,6 +260,7 @@ func (r *Runner) handleStructuredEvent(runID, raw string) error {
 			runID,
 			intValue(value.Payload["global_step"]),
 			intValue(value.Payload["epoch"]),
+			0,
 		)
 		controlState := stringValue(value.Payload["control_state"])
 		stopMode := stringValue(value.Payload["stop_mode"])
@@ -287,12 +292,52 @@ func (r *Runner) handleStructuredEvent(runID, raw string) error {
 	return nil
 }
 
-func (r *Runner) publish(runID, eventType string, payload map[string]any, reliable bool) error {
-	id, err := r.store.RecordEvent(context.Background(), store.Event{RunID: runID, Type: eventType, CreatedAt: time.Now().UTC(), Payload: payload, Reliable: reliable})
+func (r *Runner) indexPreview(runID string, payload map[string]any) error {
+	ctx := context.Background()
+	run, err := r.store.GetRun(ctx, runID)
 	if err != nil {
 		return err
 	}
-	r.hub.Publish(events.Event{ID: id, RunID: runID, Type: eventType, CreatedAt: time.Now().UTC(), Payload: payload, Reliable: reliable})
+	relative := stringValue(payload["path"])
+	metadata := make(map[string]any, 6)
+	for _, key := range []string{"global_step", "epoch"} {
+		value, ok := payload[key].(float64)
+		if !ok || value < 0 || value > (1<<53)-1 || value != float64(int64(value)) {
+			return fmt.Errorf("invalid preview %s", key)
+		}
+		metadata[key] = value
+	}
+	if raw, present := payload["sample_id"]; present {
+		sampleID, ok := raw.(string)
+		if !ok || sampleID == "" || len([]rune(sampleID)) > 256 {
+			return errors.New("invalid preview sample_id")
+		}
+		metadata["sample_id"] = sampleID
+	}
+	file, info, err := runartifact.Open(run.OutputDir, relative)
+	if err != nil {
+		return fmt.Errorf("index completed preview: %w", err)
+	}
+	defer file.Close()
+	modified := info.ModTime().UTC()
+	metadata["modified_at"] = modified.Format(time.RFC3339Nano)
+	metadata["size_bytes"] = info.Size()
+	metadata["extension"] = runartifact.Extension(relative)
+	if err := r.store.RecordArtifact(ctx, store.Artifact{
+		RunID: runID, Kind: "preview", RelativePath: relative, CreatedAt: modified, Metadata: metadata,
+	}); err != nil {
+		return err
+	}
+	return r.publish(runID, "artifact_ready", payload, true)
+}
+
+func (r *Runner) publish(runID, eventType string, payload map[string]any, reliable bool) error {
+	created := time.Now().UTC()
+	id, err := r.store.RecordEvent(context.Background(), store.Event{RunID: runID, Type: eventType, CreatedAt: created, Payload: payload, Reliable: reliable})
+	if err != nil {
+		return err
+	}
+	r.hub.Publish(events.Event{ID: id, RunID: runID, Type: eventType, CreatedAt: created, Payload: payload, Reliable: reliable})
 	return nil
 }
 
@@ -316,6 +361,11 @@ func (r *Runner) wait(runID string, cmd *exec.Cmd) {
 			status = store.StatusStopped
 		case store.StatusCheckpointPaused:
 			status = store.StatusCheckpointPaused
+		case store.StatusFailed:
+			status = store.StatusFailed
+			if run.ErrorMessage != "" {
+				message = run.ErrorMessage
+			}
 		}
 	}
 	_ = r.store.UpdateRunStatus(context.Background(), runID, status, message)
@@ -382,20 +432,6 @@ func intValue(value any) int {
 	default:
 		return 0
 	}
-}
-
-func floatMap(value any) map[string]float64 {
-	result := make(map[string]float64)
-	values, ok := value.(map[string]any)
-	if !ok {
-		return result
-	}
-	for key, raw := range values {
-		if number, ok := raw.(float64); ok {
-			result[key] = number
-		}
-	}
-	return result
 }
 
 func boolValue(value any) bool {

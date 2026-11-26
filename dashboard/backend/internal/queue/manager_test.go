@@ -189,6 +189,9 @@ func TestSubmitWorkflowFreezesSnapshotAndManifest(t *testing.T) {
 	if stored.WorkflowID != item.ID {
 		t.Fatalf("stored workflow id = %q", stored.WorkflowID)
 	}
+	if stored.ConfigJSON["max_epochs"] != float64(1) {
+		t.Fatalf("run config lost trainer max_epochs: %+v", stored.ConfigJSON)
+	}
 	if stored.ConfigJSON["workflow_name"] != item.Name {
 		t.Fatalf("run config lost workflow name: %+v", stored.ConfigJSON)
 	}

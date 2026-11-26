@@ -55,6 +55,8 @@ type WorkflowEditorProps = {
   gpus: NonNullable<SystemSnapshot['gpus']>
   onQueued: (run: Run) => void
   onNotice: (message: string) => void
+  onOpenRuns: () => void
+  onOpenArtifacts: () => void
 }
 
 type Panel = 'library' | 'settings'
@@ -81,7 +83,7 @@ function nodeHeight(index: CatalogIndex, kind: string): number {
   return PORT_TOP + rows * PORT_ROW + 12
 }
 
-export function WorkflowEditor({ gpus, onQueued, onNotice }: WorkflowEditorProps) {
+export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArtifacts }: WorkflowEditorProps) {
   const [assemblyIndex, setIndex] = useState<CatalogIndex | null>(null)
   const [catalogError, setCatalogError] = useState('')
   const [state, setState] = useState<EditorState>(emptyState)
@@ -532,10 +534,10 @@ export function WorkflowEditor({ gpus, onQueued, onNotice }: WorkflowEditorProps
         <button className="selected" type="button" title="节点画布">
           <GitBranch size={16} />
         </button>
-        <button type="button" title="实验">
+        <button type="button" title="实验" onClick={onOpenRuns}>
           <Layers3 size={16} />
         </button>
-        <button type="button" title="产物">
+        <button type="button" title="产物" onClick={onOpenArtifacts}>
           <Box size={16} />
         </button>
         <span className="workflow-rail-rule" />
@@ -1142,9 +1144,25 @@ function ParamField({
   useEffect(() => {
     if (value == null) setRaw('')
   }, [value])
-  const problem = checkParam(spec, value)
   const isNumber = spec.type === 'integer' || spec.type === 'number'
   const isList = spec.type === 'list_integer' || spec.type === 'list_number'
+  const parsedRaw = isNumber
+    ? raw.trim() === '' ? null : Number(raw)
+    : isList
+      ? raw.trim() === '' ? null : raw.split(',').map((item) => Number(item.trim()))
+      : value
+  const rawProblem = isNumber && raw.trim() !== ''
+    ? typeof parsedRaw !== 'number' || !Number.isFinite(parsedRaw)
+      ? '必须是有效数字'
+      : spec.type === 'integer' && !Number.isInteger(parsedRaw)
+        ? '必须是整数'
+        : checkParam(spec, parsedRaw)
+    : isList && raw.trim() !== ''
+      ? (parsedRaw as number[]).some((item) => !Number.isFinite(item) || (spec.type === 'list_integer' && !Number.isInteger(item)))
+        ? spec.type === 'list_integer' ? '必须是整数数组' : '必须是数字数组'
+        : null
+      : null
+  const problem = rawProblem ?? checkParam(spec, value)
   return (
     <label className={`workflow-field ${problem ? 'invalid' : ''}`}>
       <span>
@@ -1188,9 +1206,8 @@ function ParamField({
             if (isNumber) {
               const parsed = Number(text)
               if (!text.trim()) onChange(null)
-              else if (Number.isFinite(parsed)) {
-                onChange(spec.type === 'integer' ? Math.trunc(parsed) : parsed)
-              }
+              else if (Number.isFinite(parsed)) onChange(parsed)
+              else onChange(text)
               return
             }
             if (isList) {
@@ -1200,7 +1217,9 @@ function ParamField({
                 .filter((item) => item !== '')
                 .map(Number)
               if (items.every((item) => Number.isFinite(item))) {
-                onChange(spec.type === 'list_integer' ? items.map(Math.trunc) : items)
+                onChange(items)
+              } else {
+                onChange(text)
               }
               return
             }

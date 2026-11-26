@@ -3,6 +3,7 @@ ModelCheckpoint Callback
 自动保存模型的 Callback, 适配 CoreModel 的增强功能.
 """
 
+import json
 import logging
 import shutil
 from pathlib import Path
@@ -78,6 +79,7 @@ class ModelCheckpoint(Callback):
         self.best_k_models: List[Dict[str, Any]] = []
         self.last_model_path: Optional[str] = None
         self._pending_delete_paths: List[str] = []
+        self._recent_model_paths: List[str] = []
         self._logger = logging.getLogger(__name__)
 
         if mode not in ["min", "max"]:
@@ -182,21 +184,34 @@ class ModelCheckpoint(Callback):
         if not actual_path:
             return
 
-        # 处理 Top K 逻辑: 只有非 last 类型才参与 Top-K 排序管理
-        if save_type != "last" and self.monitor and monitor_val is not None:
-            self._update_best_models(actual_path, monitor_val)
-
-        # 如果没有 monitor 且 save_top_k == 1, 则保留最新的
-        elif self.save_top_k == 1 and not (
-            self.every_n_train_steps or self.every_n_epochs
+        total_steps = getattr(trainer, "total_train_steps", 0)
+        if (
+            isinstance(total_steps, int)
+            and total_steps > 0
+            and trainer.is_main_process()
         ):
-            if self.last_model_path and self.last_model_path != actual_path:
-                lp = Path(self.last_model_path)
-                if lp.exists():
-                    if lp.is_dir():
-                        shutil.rmtree(lp)
-                    else:
-                        lp.unlink()
+            progress = Path(actual_path) / "training-progress.json"
+            pending = progress.with_suffix(".tmp")
+            pending.write_text(
+                json.dumps(
+                    {
+                        "global_step": trainer.global_step,
+                        "total_train_steps": total_steps,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pending.replace(progress)
+
+        if save_type != "last":
+            if self.monitor and monitor_val is not None:
+                self._update_best_models(actual_path, monitor_val)
+            elif self.save_top_k != -1:
+                self._recent_model_paths.append(actual_path)
+                while len(self._recent_model_paths) > self.save_top_k:
+                    expired = self._recent_model_paths.pop(0)
+                    if expired != self.last_model_path:
+                        self._remove_checkpoint(expired)
 
         # 处理 last 引用记录
         if save_type == "last":
@@ -208,6 +223,18 @@ class ModelCheckpoint(Callback):
             if monitor_val is not None:
                 msg += f" ({self.monitor}={monitor_val:.4f})"
             self._logger.info(msg)
+
+    def _remove_checkpoint(self, path: str) -> None:
+        target = Path(path)
+        if not target.exists():
+            return
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        except Exception as exc:
+            self._logger.warning("Failed to remove checkpoint %s: %s", target, exc)
 
     def _cleanup_pending_deletes(self) -> None:
         """清理已不再作为 last 且不在 best_k 列表中的过期 checkpoint"""
@@ -270,9 +297,11 @@ class ModelCheckpoint(Callback):
             "best_k_models": self.best_k_models,
             "last_model_path": self.last_model_path,
             "pending_delete_paths": self._pending_delete_paths,
+            "recent_model_paths": self._recent_model_paths,
         }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         self.best_k_models = state_dict.get("best_k_models", [])
         self.last_model_path = state_dict.get("last_model_path")
         self._pending_delete_paths = state_dict.get("pending_delete_paths", [])
+        self._recent_model_paths = state_dict.get("recent_model_paths", [])

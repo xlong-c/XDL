@@ -578,17 +578,24 @@ class Trainer:
 
         self._train_iterator = _infinite_loader(self._train_dataloader)
 
-        # 对齐已恢复模型的 epoch 与步数
+        # 对齐已恢复模型的 epoch、批次游标与步数.
         start_epoch = 1
+        resume_batch = 0
         if hasattr(model, "current_epoch") and model.current_epoch > 0:
-            start_epoch = model.current_epoch + 1
-        model_global_step = getattr(model, "global_step", 0)
-        if isinstance(model_global_step, int) and model_global_step > 0:
-            self.state.global_step = model_global_step
+            start_epoch = model.current_epoch
+            resume_batch = int(getattr(model, "_batch_in_epoch", 0))
+            if resume_batch == 0 or resume_batch >= self.steps_per_epoch:
+                start_epoch += 1
+                resume_batch = 0
+        model._resume_batch_in_epoch = resume_batch
+        self.state.global_step = self.global_step
 
         # 训练循环 (现在 epoch 指向的是虚拟 epoch)
         for epoch in range(start_epoch, self.max_epochs + 1):
-            if self.state.should_stop:
+            if (
+                self.state.should_stop
+                or self.state.global_step >= self._target_total_train_steps
+            ):
                 break
 
             self.state.epoch_start(epoch)
@@ -674,14 +681,21 @@ class Trainer:
         model.train()
         model.on_epoch_start()
         self.callback_list.epoch_start(trainer=self, core_module=model)
+        resume_batch = int(getattr(model, "_resume_batch_in_epoch", 0))
+        if resume_batch:
+            model._current_epoch -= 1
         model.on_train_epoch_start()
 
-        num_steps = self.steps_per_epoch
-        target_total_steps = getattr(self, "_target_total_train_steps", None)
-        if target_total_steps is not None:
-            remaining_steps = target_total_steps - self.state.global_step
-            num_steps = 0 if remaining_steps <= 0 else min(num_steps, remaining_steps)
-        for step in range(num_steps):
+        num_steps = self.steps_per_epoch - resume_batch
+        remaining_steps = self._target_total_train_steps - self.state.global_step
+        num_steps = min(num_steps, remaining_steps)
+        if resume_batch:
+            for _ in range(resume_batch):
+                next(self._train_iterator)
+            model._resume_batch_in_epoch = 0
+
+        completed_batches = 0
+        for step in range(resume_batch, resume_batch + num_steps):
             if self._diag_enabled and self._phase_timer is not None:
                 self._phase_timer.mark("step_begin")
             batch = next(self._train_iterator)
@@ -690,6 +704,8 @@ class Trainer:
 
             # 更新全局步数
             self.state.global_step += 1
+            completed_batches += 1
+            model._batch_in_epoch = resume_batch + completed_batches
 
             model.on_train_step_start()
             model.on_train_batch_start()
@@ -765,12 +781,19 @@ class Trainer:
 
         model.on_epoch_end()
         self.callback_list.epoch_end(trainer=self, core_module=model)
+        if completed_batches + resume_batch >= self.steps_per_epoch:
+            model._batch_in_epoch = 0
 
         return {
             "epoch": self.current_epoch,
             "steps": num_steps,
             "avg_metrics": epoch_avg_metrics,
         }
+
+    @property
+    def validation_configured(self) -> bool:
+        """Whether this fit has a validation DataLoader."""
+        return self._val_dataloader is not None
 
     def _validate_epoch(self) -> Dict[str, Any]:
         """验证周期 - 统一处理标准 DataLoader 验证和样本推理采样"""
