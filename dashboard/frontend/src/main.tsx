@@ -1,6 +1,6 @@
-import { ComponentChildren, render } from 'preact'
+import { render } from 'preact'
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
-import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, Cpu, Database, FileText, Gauge, GitBranch, HardDrive, Laptop, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, Terminal, X } from 'lucide-preact'
+import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, FileText, Gauge, GitBranch, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, Terminal, X } from 'lucide-preact'
 import './styles.css'
 import { api, Artifact, DashboardEvent, formatBytes, formatDuration, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
 import { WorkflowEditor } from './workflow_editor'
@@ -9,6 +9,7 @@ import { useRunStream } from './run_stream'
 import { applyTheme, initialTheme, Theme } from './theme'
 import { PreviewGallery } from './preview_gallery'
 import { imageArtifacts } from './run_artifacts'
+import { GpuTelemetry } from './gpu_telemetry'
 
 const ACTIVE = new Set(['queued', 'validating', 'starting', 'running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
 const LIVE = new Set(['running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
@@ -103,7 +104,6 @@ function App() {
   }
 
   const onlineRuns = runs.filter((run) => ACTIVE.has(run.status)).length
-  const gpuCount = system.gpus?.length ?? 0
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -117,7 +117,7 @@ function App() {
       <div className="sidebar-footer"><div className="tiny-label">CONTROL PLANE</div><div className="ssh-line"><span className="signal-dot online" /> loopback / SSH</div><div className="version">dashboard 0.1 / xdl runtime</div></div>
     </aside>
 
-    <main className={`main-content ${view === 'workflow' ? 'workflow-view' : ''}`} id={view === 'workflow' ? 'workflow' : 'overview'}>
+    <main className={`main-content ${view === 'workflow' ? 'workflow-view' : 'console'}`} id={view === 'workflow' ? 'workflow' : 'overview'}>
       <header className="topbar">
         <div>{view === 'workflow' ? <><div className="eyebrow">WORKFLOW BUILDER</div><h1>Blank canvas <span className="slash">/</span> training graph</h1></> : <><div className="eyebrow">LOCAL TRAINING CONTROL</div><h1>Run room <span className="slash">/</span> overview</h1></>}</div>
         <div className="top-actions"><button className="icon-button" title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}</button><div className="clock-chip"><span className="signal-dot online" />{systemOnline ? 'LIVE TELEMETRY' : 'CONNECTING'}</div><button className="button subtle mobile-view-toggle" onClick={() => setView(view === 'workflow' ? 'overview' : 'workflow')}>{view === 'workflow' ? <><Gauge size={15} /> Monitor</> : <><GitBranch size={15} /> Workflow</>}</button>{view === 'workflow' ? <button className="button subtle" onClick={() => setView('overview')}><Gauge size={15} /> Open monitor</button> : <button className="button primary" onClick={() => setShowComposer(true)}><Plus size={16} /> New run</button>}</div>
@@ -126,23 +126,17 @@ function App() {
       {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title="Dismiss" onClick={() => setNotice('')}><X size={15} /></button></div>}
 
       {view === 'workflow' ? <WorkflowEditor gpus={system.gpus ?? []} onQueued={(run) => { setSelectedId(run.id); refreshRuns() }} onNotice={setNotice} onOpenRuns={() => { setView('overview'); document.getElementById('runs')?.scrollIntoView({ behavior: 'smooth' }) }} onOpenArtifacts={() => { setView('overview'); window.setTimeout(() => document.getElementById('artifacts')?.scrollIntoView({ behavior: 'smooth' }), 0) }} /> : <>
-        <section className="signal-strip" id="system">
-          <SignalCard icon={<Cpu size={15} />} label="CPU" value={`${Math.round(system.cpu_percent ?? 0)}%`} progress={system.cpu_percent ?? 0} tone="orange" />
-          <SignalCard icon={<Database size={15} />} label="MEMORY" value={`${Math.round(system.memory?.percent ?? 0)}%`} progress={system.memory?.percent ?? 0} tone="cyan" detail={system.memory ? `${formatBytes(system.memory.used)} / ${formatBytes(system.memory.total)}` : undefined} />
-          <SignalCard icon={<HardDrive size={15} />} label="DISK" value={`${Math.round(system.disk?.percent ?? 0)}%`} progress={system.disk?.percent ?? 0} tone="ink" detail={system.disk ? formatBytes(system.disk.free) + ' free' : undefined} />
-          <SignalCard icon={<Laptop size={15} />} label="PROCESSES" value={`${system.processes?.count ?? 0}`} progress={Math.min(100, system.processes?.cpu_percent ?? 0)} tone="green" detail={system.processes ? `${Math.round(system.processes.cpu_percent)}% cpu` : undefined} />
-          <div className="gpu-signal"><div className="signal-heading"><span><Layers3 size={15} /> NVIDIA</span><span className="tiny-label">{gpuCount} DEVICES</span></div><div className="gpu-list">{system.gpus?.length ? system.gpus.map((gpu) => <span className="gpu-pill" key={gpu.index}><b>GPU {gpu.index}</b><i>{Math.round(gpu.utilization)}%</i></span>) : <span className="empty-signal">no sample</span>}</div></div>
-        </section>
-        <section className="workspace-grid">
-          <RunRail runs={runs} selectedId={selectedRun?.id ?? ''} onSelect={setSelectedId} onNew={() => setShowComposer(true)} />
-          <section className="run-detail">
-            {selectedRun ? <>
-              <RunHeader run={selectedRun} template={selectedTemplate} onAction={runAction} resuming={resuming} />
-              <RunPanels key={selectedRun.id} run={selectedRun} template={selectedTemplate}
-                applyRunState={applyRunState} refreshRuns={refreshRuns}
-                onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} theme={theme} />
-            </> : <EmptyState onNew={() => setShowComposer(true)} />}
-          </section>
+        <ConsoleStatus run={selectedRun} />
+        <section className="console-grid">
+          <div className="console-col console-left">
+            <GpuTelemetry gpus={system.gpus ?? []} />
+            <HostBox system={system} />
+          </div>
+          {selectedRun ? <RunPanels key={selectedRun.id} run={selectedRun} template={selectedTemplate}
+            applyRunState={applyRunState} refreshRuns={refreshRuns} onAction={runAction}
+            runs={runs} selectedId={selectedRun?.id ?? ''} onSelect={setSelectedId} onNew={() => setShowComposer(true)}
+            onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} theme={theme} />
+            : <div className="console-col console-center"><EmptyState onNew={() => setShowComposer(true)} /></div>}
         </section>
       </>}
     </main>
@@ -150,8 +144,42 @@ function App() {
   </div>
 }
 
-function SignalCard({ icon, label, value, progress, tone, detail }: { icon: ComponentChildren; label: string; value: string; progress: number; tone: string; detail?: string }) {
-  return <div className="signal-card"><div className="signal-heading"><span>{icon} {label}</span><strong>{value}</strong></div><div className="meter"><span className={`meter-fill ${tone}`} style={{ width: `${Math.min(100, Math.max(0, progress))}%` }} /></div><small>{detail ?? 'awaiting sample'}</small></div>
+function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—'
+  if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))}m`
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`
+}
+
+function ConsoleStatus({ run }: { run?: Run }) {
+  if (!run) return <div className="console-status"><span className="cs-seg cs-brand">XDL ▸ RUN-ROOM</span><span className="cs-seg">no run selected</span><span className="cs-grow" /></div>
+  const total = run.total_train_steps ?? 0
+  const progress = total > 0 ? Math.min(1, Math.max(0, run.last_step / total)) : run.status === 'succeeded' ? 1 : 0
+  let eta = ''
+  if (run.status === 'running' && total > 0 && run.started_at && progress > 0.005) {
+    const elapsed = (Date.now() - Date.parse(run.started_at)) / 1000
+    eta = formatEta(elapsed * (1 - progress) / progress)
+  }
+  return <div className="console-status">
+    <span className="cs-seg cs-brand">XDL ▸ RUN-ROOM</span>
+    <span className="cs-seg cs-run">{run.config?.name ?? run.config?.workflow_name ?? run.template_id}</span>
+    <span className={`cs-seg cs-state ${run.status}`}>[{run.status.replaceAll('_', ' ')}]</span>
+    <span className="cs-seg">epoch {run.last_epoch} · step {run.last_step.toLocaleString()}{total > 0 ? `/${total.toLocaleString()}` : ''}</span>
+    {total > 0 && <span className="cs-seg cs-progress" title={`${(progress * 100).toFixed(1)}%`}><i style={{ width: `${progress * 100}%` }} /></span>}
+    <span className="cs-seg">{(run.devices ?? []).length ? `${(run.devices ?? []).length}×GPU` : 'cpu'}</span>
+    {eta && <span className="cs-seg">ETA {eta}</span>}
+    <span className="cs-grow" />
+    <span className="cs-seg">{run.launcher}</span>
+  </div>
+}
+
+function HostBox({ system }: { system: SystemSnapshot }) {
+  return <section className="console-box host-box" id="system" aria-label="Host signals">
+    <div className="box-title"><span>HOST</span><span className="box-aux">live</span></div>
+    <div className="host-kv"><span>CPU</span><b>{Math.round(system.cpu_percent ?? 0)}%</b></div>
+    <div className="host-kv"><span>RAM</span><b>{system.memory ? `${formatBytes(system.memory.used)} / ${formatBytes(system.memory.total)}` : '—'}</b></div>
+    <div className="host-kv"><span>DISK</span><b>{system.disk ? `${formatBytes(system.disk.free)} free` : '—'}</b></div>
+    <div className="host-kv"><span>PROC</span><b>{system.processes ? `${system.processes.count} · ${Math.round(system.processes.cpu_percent)}% cpu` : '—'}</b></div>
+  </section>
 }
 
 function RunRail({ runs, selectedId, onSelect, onNew }: { runs: Run[]; selectedId: string; onSelect: (id: string) => void; onNew: () => void }) {
@@ -168,11 +196,16 @@ function RunHeader({ run, template, onAction, resuming }: { run: Run; template?:
   return <div className="run-header"><div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div><div><div className="eyebrow">{template?.label ?? run.config?.workflow_name ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div><h2>{run.config?.name ?? 'Untitled run'}</h2><div className="run-subline"><span className={`status-word ${run.status}`}>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? ((run.devices ?? []).length > 4 ? `cuda / ${(run.devices ?? []).length} GPUs` : `cuda / ${(run.devices ?? []).map((device) => `GPU ${device}`).join(', ')}`) : 'cpu'}</span><span>epoch {run.last_epoch}</span></div></div></div><div className="run-controls">{run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title="Resume" onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title="Pause at batch boundary" onClick={() => onAction('pause')}><Pause size={16} /></button>}{live && <button className="icon-button control" title="Save checkpoint and pause" onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}{live && <button className="icon-button danger" title="Stop safely" onClick={() => onAction('stop')}><Square size={15} /></button>}{ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title="Kill process" onClick={() => onAction('kill')}><X size={16} /></button>}{['checkpoint_paused', 'stopped'].includes(run.status) && run.checkpoint_path && (!run.total_train_steps || run.last_step < run.total_train_steps) && <button className="button subtle" disabled={resuming} onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> Resume</button>}</div></div>
 }
 
-function RunPanels({ run, template, applyRunState, refreshRuns, onResume, resuming, theme }: {
+function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, selectedId, onSelect, onNew, onResume, resuming, theme }: {
   run: Run
   template?: Template
   applyRunState: (event: DashboardEvent) => void
   refreshRuns: () => void
+  onAction: (action: string) => void
+  runs: Run[]
+  selectedId: string
+  onSelect: (id: string) => void
+  onNew: () => void
   onResume: (path: string) => void
   resuming: boolean
   theme: Theme
@@ -181,19 +214,21 @@ function RunPanels({ run, template, applyRunState, refreshRuns, onResume, resumi
   const refreshArtifacts = useCallback(() => setRevision((current) => current + 1), [])
   const stream = useRunStream(run.id, applyRunState, refreshRuns, refreshArtifacts)
   return <>
-    <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} />
-    <div className="bottom-grid">
-      <LogPanel logs={stream.logs} />
-      <div>
-        <RunFacts run={run} template={template} />
-        <ArtifactPanel run={run} revision={revision} onResume={onResume} resuming={resuming} />
-      </div>
+    <div className="console-col console-center">
+      <RunHeader run={run} template={template} onAction={onAction} resuming={resuming} />
+      <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} />
     </div>
+    <div className="console-col console-right">
+      <RunFacts run={run} template={template} />
+      <ArtifactPanel run={run} revision={revision} onResume={onResume} resuming={resuming} />
+      <RunRail runs={runs} selectedId={selectedId} onSelect={onSelect} onNew={onNew} />
+    </div>
+    <LogPanel logs={stream.logs} />
   </>
 }
 
 function LogPanel({ logs }: { logs: DashboardEvent[] }) {
-  return <section className="log-panel"><div className="panel-head compact"><div><div className="eyebrow">STREAM / STDOUT + STDERR</div><h3>Worker log</h3></div><Terminal size={16} /></div><div className="log-body">{logs.length ? logs.map((log) => <div className="log-line" key={`${log.id}-${log.created_at}`}><time>{new Date(log.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span className={log.payload.stream === 'stderr' ? 'stderr' : ''}>{String(log.payload.message ?? '')}</span></div>) : <div className="log-empty">No worker output</div>}</div></section>
+  return <section className="log-panel console-log"><div className="panel-head compact"><div><div className="eyebrow">STREAM / STDOUT + STDERR</div><h3>Worker log</h3></div><Terminal size={16} /></div><div className="log-body">{logs.length ? logs.map((log) => <div className="log-line" key={`${log.id}-${log.created_at}`}><time>{new Date(log.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span className={log.payload.stream === 'stderr' ? 'stderr' : ''}>{String(log.payload.message ?? '')}</span></div>) : <div className="log-empty">No worker output</div>}</div></section>
 }
 
 function RunFacts({ run, template }: { run: Run; template?: Template }) {

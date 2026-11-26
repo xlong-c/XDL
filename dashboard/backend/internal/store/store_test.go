@@ -247,3 +247,33 @@ func TestStoreRecordsWorkflowRunAssociation(t *testing.T) {
 		t.Fatalf("compiler version not stored: %+v", loaded)
 	}
 }
+
+func TestSystemSamplesListAndPrune(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "dashboard.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, at := range []time.Time{now.Add(-8 * 24 * time.Hour), now.Add(-time.Hour), now} {
+		if err := database.RecordSystemSample(ctx, at, map[string]any{"cpu_percent": 10.0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	samples, err := database.ListSystemSamples(ctx, now.Add(-2*time.Hour), 100)
+	if err != nil || len(samples) != 2 {
+		t.Fatalf("list samples: %d %v", len(samples), err)
+	}
+	if !samples[0].CreatedAt.Before(samples[1].CreatedAt) {
+		t.Fatalf("samples not ascending: %+v", samples)
+	}
+	removed, err := database.PruneSystemSamples(ctx, now.Add(-2*time.Hour))
+	if err != nil || removed != 1 {
+		t.Fatalf("prune: %d %v", removed, err)
+	}
+	samples, err = database.ListSystemSamples(ctx, now.Add(-9*24*time.Hour), 100)
+	if err != nil || len(samples) != 2 {
+		t.Fatalf("after prune: %d %v", len(samples), err)
+	}
+}

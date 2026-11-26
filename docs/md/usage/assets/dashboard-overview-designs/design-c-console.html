@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>方案 C · 控制台</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+:root {
+  --bg: #12151a; --panel: #171b21; --edge: #262d37; --edge-soft: #1f242d;
+  --ink: #e6e8ec; --muted: #9aa4b2; --faint: #5d6673;
+  --orange: #f08a4b; --cyan: #4fc3c7; --green: #7fbf7f; --amber: #e0b45a; --red: #e07a7a;
+  --mono: 'IBM Plex Mono', monospace;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: var(--bg); color: var(--ink); font-family: var(--mono); font-size: 12px; width: 1600px; position: relative; }
+body::after { content: ''; position: fixed; inset: 0; pointer-events: none; background: repeating-linear-gradient(0deg, rgba(255,255,255,.014) 0 1px, transparent 1px 3px); }
+.shell { padding: 14px 18px 18px; }
+
+/* ── status bar ─────────────────────────── */
+.statusbar { display: flex; align-items: center; gap: 0; margin-bottom: 14px; font-size: 12px; }
+.statusbar .seg { padding: 6px 14px; border: 1px solid var(--edge); border-left: 0; color: var(--muted); white-space: nowrap; }
+.statusbar .seg:first-child { border-left: 1px solid var(--edge); }
+.statusbar .brand { background: var(--ink); color: var(--bg); font-weight: 600; letter-spacing: .1em; border-color: var(--ink); }
+.statusbar .run { color: var(--ink); font-weight: 600; }
+.statusbar .st { color: var(--green); font-weight: 600; }
+.statusbar .grow { flex: 1; border-left: 0; border-right: 0; border-top: 1px solid var(--edge); border-bottom: 1px solid var(--edge); padding: 6px 0; }
+.statusbar b { color: var(--cyan); font-weight: 500; }
+.statusbar .prog { color: var(--orange); }
+
+/* ── grid ───────────────────────────────── */
+.grid { display: grid; grid-template-columns: 400px 1fr 330px; gap: 14px; margin-bottom: 14px; }
+.col { display: flex; flex-direction: column; gap: 14px; }
+.box { border: 1px solid var(--edge); background: var(--panel); position: relative; padding: 14px 16px 12px; }
+.box > .ttl { position: absolute; top: -8px; left: 12px; background: var(--bg); padding: 0 8px; font-size: 10px; letter-spacing: .18em; color: var(--muted); font-weight: 600; }
+.box > .ttl::before { content: '┤ '; color: var(--faint); }
+.box > .ttl::after { content: ' ├'; color: var(--faint); }
+.box > .aux { position: absolute; top: -8px; right: 12px; background: var(--bg); padding: 0 8px; font-size: 10px; color: var(--faint); }
+
+/* ── GPU rows ───────────────────────────── */
+.gpu { padding: 9px 0 10px; border-bottom: 1px dashed var(--edge-soft); }
+.gpu:last-child { border-bottom: 0; padding-bottom: 2px; }
+.gpu .l1 { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; }
+.gpu .l1 .id { font-weight: 600; font-size: 13px; }
+.gpu .l1 .rk { color: var(--cyan); font-size: 10.5px; }
+.gpu .l1 .pc { margin-left: auto; color: var(--muted); font-size: 11px; }
+.gpu .l1 .pc .warn { color: var(--amber); font-weight: 600; }
+.mrow { display: flex; align-items: center; gap: 8px; font-size: 11px; line-height: 1.7; }
+.mrow .k { width: 42px; color: var(--faint); font-size: 10px; letter-spacing: .1em; }
+.meter { letter-spacing: 0; font-size: 11px; }
+.meter .on { color: var(--orange); }
+.meter .on.hi { color: var(--amber); }
+.meter .off { color: #2a313c; }
+.meter.vram .on { color: var(--cyan); }
+.mrow .v { margin-left: auto; color: var(--muted); }
+.mrow .v b { color: var(--ink); font-weight: 500; }
+
+/* ── host / queue ───────────────────────── */
+.kv { display: flex; justify-content: space-between; padding: 4.5px 0; font-size: 11px; border-bottom: 1px dashed var(--edge-soft); }
+.kv:last-child { border-bottom: 0; }
+.kv .k { color: var(--faint); letter-spacing: .08em; font-size: 10px; }
+.kv .v { color: var(--ink); }
+.kv .v.dim { color: var(--muted); }
+.q { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 11.5px; border-bottom: 1px dashed var(--edge-soft); }
+.q:last-child { border-bottom: 0; }
+.q .s { width: 8px; text-align: center; }
+.q .nm { flex: 1; }
+.q .need { color: var(--faint); font-size: 10px; }
+.q.run .nm { color: var(--orange); } .q.run .s { color: var(--green); }
+.q.wait .s { color: var(--amber); }
+
+/* ── chart ──────────────────────────────── */
+.chart-box svg { display: block; width: 100%; height: 348px; }
+.readout { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; border: 1px solid var(--edge); background: var(--panel); }
+.readout .cell { padding: 10px 14px; border-left: 1px solid var(--edge); }
+.readout .cell:first-child { border-left: 0; }
+.readout .k { font-size: 9.5px; letter-spacing: .16em; color: var(--faint); margin-bottom: 5px; }
+.readout .v { font-size: 19px; font-weight: 600; }
+.readout .v small { font-size: 10px; color: var(--muted); font-weight: 400; margin-left: 6px; }
+.readout .good .v { color: var(--green); }
+.readout .acc .v { color: var(--orange); }
+.tp svg { display: block; width: 100%; height: 76px; }
+.tp .now { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted); margin-top: 4px; }
+.tp .now b { color: var(--cyan); font-weight: 500; }
+
+/* ── log ────────────────────────────────── */
+.log pre { font-size: 11.5px; line-height: 1.85; color: #b9c1cc; }
+.log .r0 { color: var(--orange); } .log .r2 { color: var(--cyan); } .log .ck { color: var(--green); } .log .dim { color: var(--faint); } .log .wr { color: var(--amber); }
+.cursor { display: inline-block; width: 7px; height: 13px; background: var(--green); vertical-align: -2px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="statusbar">
+    <span class="seg brand">XDL ▸ RUN-ROOM</span>
+    <span class="seg run">resnet50-imagenet-ddp</span>
+    <span class="seg st">[RUNNING]</span>
+    <span class="seg">epoch <b>23/90</b></span>
+    <span class="seg prog">step 46,200/180,000 ▸ 25.7%</span>
+    <span class="seg"><b>1,842</b> img/s</span>
+    <span class="seg">ETA <b>21h06m</b></span>
+    <span class="grow"></span>
+    <span class="seg">4×RTX4090 · torchrun</span>
+    <span class="seg">15:21:04</span>
+    <span class="seg" style="color:var(--ink)">☾</span>
+    <span class="seg" style="background:var(--orange);color:#12151a;font-weight:600;border-color:var(--orange)">+ NEW RUN</span>
+  </div>
+
+  <div class="grid">
+    <!-- left: devices -->
+    <div class="col">
+      <div class="box">
+        <span class="ttl">GPU TELEMETRY</span><span class="aux">1s · nvidia-smi</span>
+        <div id="gpus"></div>
+      </div>
+      <div class="box">
+        <span class="ttl">HOST</span>
+        <div class="kv"><span class="k">CPU</span><span class="v">38% · 32 threads</span></div>
+        <div class="kv"><span class="k">RAM</span><span class="v">61.8 / 128 GB</span></div>
+        <div class="kv"><span class="k">DISK</span><span class="v">2.1 TB free (43%)</span></div>
+        <div class="kv"><span class="k">TOPO</span><span class="v dim">4×PCIe4.0 x16 · NCCL ring</span></div>
+        <div class="kv"><span class="k">WORKER</span><span class="v dim">torchrun · 5 proc · rss 41.2G</span></div>
+      </div>
+      <div class="box">
+        <span class="ttl">WORK QUEUE</span><span class="aux">gpu mutex</span>
+        <div class="q run"><span class="s">●</span><span class="nm">resnet50-imagenet-ddp</span><span class="need">4G · run</span></div>
+        <div class="q wait"><span class="s">◐</span><span class="nm">vit-b16-finetune</span><span class="need">2G · queue</span></div>
+        <div class="q"><span class="s" style="color:var(--faint)">○</span><span class="nm">swin-tiny-probe</span><span class="need">1G · queue</span></div>
+      </div>
+    </div>
+
+    <!-- center: pulse -->
+    <div class="col">
+      <div class="box">
+        <span class="ttl">TRAINING PULSE</span><span class="aux">recent · steps 44,200–46,200</span>
+        <div class="chart-box"><svg id="chart" viewBox="0 0 800 252" preserveAspectRatio="none"></svg></div>
+      </div>
+      <div class="readout">
+        <div class="cell acc"><div class="k">TRAIN LOSS · SMOOTH</div><div class="v">0.823<small>lr 3.20e-4</small></div></div>
+        <div class="cell"><div class="k">VAL LOSS · EPOCH 22</div><div class="v">0.941<small>44,000</small></div></div>
+        <div class="cell good"><div class="k">VAL ACC · BEST</div><div class="v">76.1%<small>epoch 22 ★</small></div></div>
+      </div>
+      <div class="box tp">
+        <span class="ttl">THROUGHPUT</span><span class="aux">img/s · 120s</span>
+        <svg id="tp" viewBox="0 0 800 56" preserveAspectRatio="none"></svg>
+        <div class="now"><span>min 1,791</span><b>now 1,842 img/s · step 0.556s</b><span>max 1,876</span></div>
+      </div>
+    </div>
+
+    <!-- right: record -->
+    <div class="col">
+      <div class="box">
+        <span class="ttl">RUN RECORD</span>
+        <div class="kv"><span class="k">TEMPLATE</span><span class="v">classification</span></div>
+        <div class="kv"><span class="k">LAUNCHER</span><span class="v">torchrun · nproc 4</span></div>
+        <div class="kv"><span class="k">BATCH</span><span class="v">256×4 = 1024</span></div>
+        <div class="kv"><span class="k">PRECISION</span><span class="v">bf16 AMP</span></div>
+        <div class="kv"><span class="k">OPTIM</span><span class="v">SGD mom 0.9</span></div>
+        <div class="kv"><span class="k">SCHED</span><span class="v">cosine · warmup 5ep</span></div>
+        <div class="kv"><span class="k">ELAPSED</span><span class="v">7h24m · start 06:12</span></div>
+      </div>
+      <div class="box">
+        <span class="ttl">CHECKPOINTS</span><span class="aux">refresh ↻</span>
+        <div class="kv"><span class="v" style="color:var(--green)">epoch-22.pt ★</span><span class="v dim">97.8M</span></div>
+        <div class="kv"><span class="v">epoch-20.pt</span><span class="v dim">97.8M</span></div>
+        <div class="kv"><span class="v">last.pt</span><span class="v dim">97.8M</span></div>
+        <div class="kv"><span class="v dim">metrics.sqlite</span><span class="v dim">4.2M</span></div>
+      </div>
+      <div class="box">
+        <span class="ttl">PROCESSES</span>
+        <div class="kv"><span class="k">PID 4180</span><span class="v dim">rank0 · gpu0 · 9.8G</span></div>
+        <div class="kv"><span class="k">PID 4181</span><span class="v dim">rank1 · gpu1 · 9.7G</span></div>
+        <div class="kv"><span class="k">PID 4182</span><span class="v dim">rank2 · gpu2 · 9.9G</span></div>
+        <div class="kv"><span class="k">PID 4183</span><span class="v dim">rank3 · gpu3 · 9.6G</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="box log">
+    <span class="ttl">WORKER LOG</span><span class="aux">stdout+stderr · tail -f</span>
+    <pre><span class="dim">15:21:04</span> <span class="r0">[rank0]</span> epoch 23 step 46200 loss 0.823 lr 3.20e-4 · 1842 img/s · grad_norm 1.84
+<span class="dim">15:21:03</span> <span class="r2">[rank2]</span> epoch 23 step 46199 loss 0.831 · data 12ms fwd 201ms bwd 328ms
+<span class="dim">15:20:58</span> <span class="ck">[ckpt]</span> saved epoch-22.pt · val_acc 0.761 (best) · 97.8 MB · optimizer included
+<span class="dim">15:20:57</span> <span class="r0">[rank0]</span> validation epoch 22 · loss 0.941 acc 0.761 · 50,000 images · 27.4s
+<span class="dim">15:20:44</span> <span class="wr">[nccl]</span> ring re-negotiated after val barrier · 24.1 GB/s · ok
+<span class="dim">15:20:31</span> <span class="r0">[rank0]</span> epoch 23 step 46100 loss 0.819 lr 3.21e-4 · 1839 img/s <span class="cursor"></span></pre>
+  </div>
+</div>
+
+<script>
+const GPUS = [
+  { i: 0, util: 97, used: 21.3, total: 24.0, temp: 71, watt: 385 },
+  { i: 1, util: 96, used: 21.1, total: 24.0, temp: 68, watt: 372 },
+  { i: 2, util: 98, used: 21.4, total: 24.0, temp: 74, watt: 391 },
+  { i: 3, util: 93, used: 20.9, total: 24.0, temp: 66, watt: 358 },
+];
+function meter(frac, n, cls) {
+  const on = Math.round(frac * n);
+  let s = '';
+  for (let k = 0; k < n; k++) s += k < on ? `<span class="on${k >= n - 3 ? ' hi' : ''}">█</span>` : '<span class="off">░</span>';
+  return `<span class="meter ${cls}">${s}</span>`;
+}
+document.getElementById('gpus').innerHTML = GPUS.map(g => `
+  <div class="gpu">
+    <div class="l1"><span class="id">GPU${g.i}</span><span class="rk">rank${g.i} · RTX4090</span>
+      <span class="pc"><span class="${g.temp >= 73 ? 'warn' : ''}">${g.temp}°C</span> · ${g.watt}W</span></div>
+    <div class="mrow"><span class="k">UTIL</span>${meter(g.util / 100, 22, '')}<span class="v"><b>${g.util}%</b></span></div>
+    <div class="mrow"><span class="k">VRAM</span>${meter(g.used / g.total, 22, 'vram')}<span class="v"><b>${g.used.toFixed(1)}</b>/24.0G</span></div>
+  </div>`).join('');
+
+function rng(seed) { let s = seed; return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
+
+// recent-window loss: dense oscillation around 0.82
+(function () {
+  const svg = document.getElementById('chart'), W = 800, H = 252, L = 46, B = 24, T = 10, R = 8;
+  const r = rng(77), n = 400, pts = [];
+  for (let k = 0; k <= n; k++) pts.push(0.823 + Math.sin(k * .9) * .028 + (r() - .5) * .05);
+  const x = k => L + k / n * (W - L - R);
+  const y = v => T + (0.92 - v) / (0.92 - 0.72) * (H - T - B);
+  let grid = '';
+  for (const v of [0.74, 0.78, 0.82, 0.86, 0.90]) grid += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--edge-soft)"/><text x="${L - 7}" y="${y(v) + 3.5}" text-anchor="end" font-size="9.5" fill="var(--faint)" font-family="IBM Plex Mono">${v.toFixed(2)}</text>`;
+  for (const s of [44400, 44800, 45200, 45600, 46000]) grid += `<text x="${x((s - 44200) / 2000 * n)}" y="${H - 6}" text-anchor="middle" font-size="9.5" fill="var(--faint)" font-family="IBM Plex Mono">${s.toLocaleString()}</text>`;
+  const d = pts.map((v, k) => `${k ? 'L' : 'M'}${x(k).toFixed(1)},${y(v).toFixed(1)}`).join('');
+  const smooth = `<line x1="${L}" x2="${W - R}" y1="${y(0.823)}" y2="${y(0.823)}" stroke="var(--amber)" stroke-dasharray="5 4" stroke-width="1" opacity=".8"/>
+    <text x="${L + 6}" y="${y(0.823) - 6}" font-size="9.5" fill="var(--amber)" font-family="IBM Plex Mono">smoothed 0.823</text>`;
+  svg.innerHTML = grid + `<path d="${d}" fill="none" stroke="var(--orange)" stroke-width="1.2" opacity=".9"/>` + smooth;
+})();
+
+// throughput sparkline
+(function () {
+  const svg = document.getElementById('tp'), W = 800, H = 56;
+  const r = rng(31), n = 120, pts = [];
+  for (let k = 0; k <= n; k++) {
+    let v = 1842 + (r() - .5) * 46;
+    if (k > 78 && k < 92) v -= 42; // validation dip
+    pts.push(v);
+  }
+  const x = k => k / n * W;
+  const y = v => 4 + (1890 - v) / (1890 - 1770) * (H - 8);
+  const d = pts.map((v, k) => `${k ? 'L' : 'M'}${x(k).toFixed(1)},${y(v).toFixed(1)}`).join('');
+  svg.innerHTML = `<path d="${d}L${W},${H}L0,${H}Z" fill="var(--cyan)" opacity=".08"/>` +
+    `<path d="${d}" fill="none" stroke="var(--cyan)" stroke-width="1.3" opacity=".85"/>` +
+    `<text x="${x(85)}" y="${y(1800) + 14}" text-anchor="middle" font-size="9" fill="var(--faint)" font-family="IBM Plex Mono">val barrier</text>`;
+})();
+</script>
+</body>
+</html>

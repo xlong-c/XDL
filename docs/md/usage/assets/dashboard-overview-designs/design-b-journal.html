@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>方案 B · 训练志</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+:root {
+  --paper: #f3f0e9; --panel: #fbf9f4; --ink: #26221c; --muted: #756c60; --faint: #a89e8f;
+  --hair: #e0d9ca; --hair-soft: #ebe6da;
+  --orange: #bd4e1e; --cyan: #087477; --green: #3f7d44; --amber: #9a6b1f;
+  --display: 'Fraunces', serif; --body: 'IBM Plex Sans', sans-serif; --mono: 'IBM Plex Mono', monospace;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: var(--paper); color: var(--ink); font-family: var(--body); font-size: 13px; width: 1600px; }
+.shell { padding: 0 44px 40px; }
+
+/* ── masthead ───────────────────────────── */
+.masthead { display: flex; justify-content: space-between; align-items: baseline; padding: 20px 0 14px; border-bottom: 2px solid var(--ink); font-family: var(--mono); font-size: 10.5px; letter-spacing: .18em; color: var(--muted); }
+.masthead b { color: var(--ink); font-weight: 600; }
+.title-row { display: flex; align-items: flex-end; justify-content: space-between; padding: 26px 0 18px; }
+.title-row h1 { font-family: var(--display); font-weight: 600; font-size: 44px; letter-spacing: -.01em; line-height: 1.05; }
+.title-row h1 em { font-style: italic; font-weight: 400; font-size: 24px; color: var(--orange); margin-left: 14px; }
+.title-row .meta { text-align: right; font-family: var(--mono); font-size: 11px; color: var(--muted); line-height: 1.9; }
+.title-row .meta b { color: var(--ink); font-weight: 500; }
+.progress { position: relative; height: 3px; background: var(--hair); margin-bottom: 8px; }
+.progress i { position: absolute; inset: 0 auto 0 0; width: 25.7%; background: var(--orange); }
+.progress-lbl { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10px; color: var(--faint); letter-spacing: .08em; margin-bottom: 26px; }
+
+/* ── stat ledger ────────────────────────── */
+.stats { display: grid; grid-template-columns: repeat(5, 1fr); border-top: 1px solid var(--hair); border-bottom: 1px solid var(--hair); margin-bottom: 30px; }
+.stat { padding: 18px 26px 16px; border-left: 1px solid var(--hair); }
+.stat:first-child { border-left: 0; padding-left: 0; }
+.stat .k { font-family: var(--mono); font-size: 10px; letter-spacing: .16em; color: var(--faint); margin-bottom: 7px; }
+.stat .v { font-family: var(--display); font-weight: 600; font-size: 34px; line-height: 1; letter-spacing: -.01em; }
+.stat .v small { font-size: 15px; font-weight: 400; color: var(--muted); margin-left: 4px; }
+.stat .s { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 7px; }
+.stat.accent .v { color: var(--orange); }
+.stat.good .v { color: var(--green); }
+
+/* ── columns ────────────────────────────── */
+.cols { display: grid; grid-template-columns: 1fr 330px; gap: 40px; }
+figure { margin-bottom: 34px; }
+.fig-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+.fig-head h2 { font-family: var(--display); font-weight: 600; font-size: 21px; }
+.fig-head .seg { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.fig-head .seg b { color: var(--ink); border-bottom: 2px solid var(--orange); padding-bottom: 2px; font-weight: 500; }
+.chart-box { background: var(--panel); border: 1px solid var(--hair); padding: 14px 10px 6px; }
+.chart-box svg { display: block; width: 100%; height: 290px; }
+figcaption { font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.8; padding: 10px 2px 0; }
+figcaption b { color: var(--ink); font-weight: 500; }
+.legend { display: flex; gap: 22px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); padding: 8px 2px 0; }
+.legend i { display: inline-block; width: 16px; height: 2.5px; margin-right: 7px; vertical-align: middle; }
+
+/* ── GPU ledger table ───────────────────── */
+.table-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+.table-head h2 { font-family: var(--display); font-weight: 600; font-size: 21px; }
+.table-head span { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+table.ledger { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--hair); }
+.ledger th { font-family: var(--mono); font-size: 9.5px; letter-spacing: .16em; color: var(--faint); font-weight: 500; text-align: left; padding: 10px 16px; border-bottom: 1px solid var(--hair); }
+.ledger td { padding: 13px 16px; border-bottom: 1px solid var(--hair-soft); font-family: var(--mono); font-size: 12px; vertical-align: middle; }
+.ledger tr:last-child td { border-bottom: 0; }
+.ledger .dev { font-family: var(--display); font-weight: 600; font-size: 15px; }
+.ledger .dev em { display: block; font-style: normal; font-family: var(--mono); font-weight: 400; font-size: 9.5px; color: var(--faint); letter-spacing: .06em; margin-top: 2px; }
+.ledger .rank { color: var(--cyan); }
+.meter { display: flex; align-items: center; gap: 10px; }
+.meter .bar { width: 110px; height: 5px; background: var(--hair-soft); border-radius: 3px; overflow: hidden; }
+.meter .bar i { display: block; height: 100%; background: var(--orange); }
+.meter.vram .bar i { background: var(--cyan); }
+.meter b { font-weight: 500; min-width: 38px; }
+.ledger .temp.warn { color: var(--amber); font-weight: 600; }
+.ledger svg { display: block; width: 90px; height: 22px; }
+.table-note { font-family: var(--mono); font-size: 10.5px; color: var(--muted); padding: 10px 2px 0; line-height: 1.8; }
+
+/* ── rail ───────────────────────────────── */
+.rail section { border-top: 2px solid var(--ink); padding: 12px 0 22px; margin-bottom: 8px; }
+.rail h3 { font-family: var(--mono); font-size: 10px; letter-spacing: .2em; color: var(--muted); font-weight: 500; margin-bottom: 12px; }
+.q-item { display: flex; align-items: baseline; gap: 9px; padding: 8px 0; border-bottom: 1px solid var(--hair-soft); font-size: 12.5px; }
+.q-item:last-child { border-bottom: 0; }
+.q-item .dot { width: 7px; height: 7px; border-radius: 50%; align-self: center; }
+.q-item .nm { flex: 1; font-weight: 500; }
+.q-item .need { font-family: var(--mono); font-size: 10px; color: var(--faint); }
+.q-item.active .nm { color: var(--orange); }
+.facts { font-family: var(--mono); font-size: 11px; }
+.facts .row { display: flex; justify-content: space-between; padding: 6.5px 0; border-bottom: 1px solid var(--hair-soft); }
+.facts .row:last-child { border-bottom: 0; }
+.facts .k { color: var(--faint); letter-spacing: .08em; font-size: 10px; }
+.art { display: flex; justify-content: space-between; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--hair-soft); font-family: var(--mono); font-size: 11px; }
+.art:last-child { border-bottom: 0; }
+.art .nm { font-weight: 500; }
+.art .nm .star { color: var(--green); }
+.art .sz { color: var(--faint); font-size: 10px; }
+
+/* ── log inset ──────────────────────────── */
+.log-inset { margin-top: 30px; background: #23201b; border-radius: 6px; padding: 16px 20px; }
+.log-inset h3 { font-family: var(--mono); font-size: 10px; letter-spacing: .2em; color: #8d8577; font-weight: 500; margin-bottom: 10px; }
+.log-inset pre { font-family: var(--mono); font-size: 11px; line-height: 1.9; color: #cfc8ba; }
+.log-inset .r0 { color: #f0975a; } .log-inset .r2 { color: #4fc3c7; } .log-inset .ck { color: #7fbf7f; } .log-inset .dim { color: #6f6759; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="masthead">
+    <span><b>XDL</b> · TRAINING JOURNAL · 单机多卡</span>
+    <span>THU 26 NOV 2026 · 15:21 UTC+8 · <b>LIVE</b></span>
+  </div>
+
+  <div class="title-row">
+    <h1>resnet50-imagenet-ddp<em>running, epoch 23 of 90</em></h1>
+    <div class="meta">
+      started <b>06:12</b> · elapsed <b>7h 24m</b><br>
+      torchrun · <b>4 × RTX 4090</b> · bf16 AMP
+    </div>
+  </div>
+  <div class="progress"><i></i></div>
+  <div class="progress-lbl"><span>EPOCH 0</span><span>STEP 46,200 / 180,000 — 25.7%</span><span>EPOCH 90</span></div>
+
+  <div class="stats">
+    <div class="stat"><div class="k">GLOBAL STEP</div><div class="v">46,200</div><div class="s">0.556 s / step</div></div>
+    <div class="stat accent"><div class="k">TRAIN LOSS</div><div class="v">0.823</div><div class="s">smoothed · lr 3.20e-4</div></div>
+    <div class="stat good"><div class="k">VAL ACCURACY · BEST</div><div class="v">76.1<small>%</small></div><div class="s">epoch 22 · step 44,000</div></div>
+    <div class="stat"><div class="k">THROUGHPUT</div><div class="v">1,842<small>img/s</small></div><div class="s">batch 256 × 4 = 1024</div></div>
+    <div class="stat"><div class="k">EST. REMAINING</div><div class="v">21h 06m</div><div class="s">finish fri 12:27</div></div>
+  </div>
+
+  <div class="cols">
+    <div>
+      <figure>
+        <div class="fig-head">
+          <h2>Training pulse</h2>
+          <span class="seg">RECENT &nbsp;·&nbsp; <b>FULL RUN</b></span>
+        </div>
+        <div class="chart-box"><svg id="chart" viewBox="0 0 1120 290" preserveAspectRatio="none"></svg></div>
+        <div class="legend">
+          <span><i style="background:#ac5031"></i>train_loss</span>
+          <span><i style="background:#087477"></i>val_loss</span>
+          <span><i style="background:var(--green);height:7px;width:7px;border-radius:50%"></i>best checkpoint</span>
+        </div>
+        <figcaption><b>Fig. 1</b> — Loss over the full run, steps 0 – 46,200 (530 samples). Validation every 2,000 steps; latest val_loss <b>0.941</b>, best accuracy <b>76.1%</b> recorded at epoch 22.</figcaption>
+      </figure>
+
+      <div class="table-head">
+        <h2>Device telemetry</h2>
+        <span>sampled 1 s · nvidia-smi</span>
+      </div>
+      <table class="ledger">
+        <thead><tr><th>DEVICE</th><th>RANK</th><th>UTILIZATION</th><th>VRAM</th><th>TEMP</th><th>POWER</th><th>60 S</th></tr></thead>
+        <tbody id="ledger"></tbody>
+      </table>
+      <div class="table-note"><b>Table 1</b> — All four devices hold &gt;93% utilization; VRAM headroom ≈ 2.7 GiB per card. GPU 2 runs 6–8 °C warmer (chassis position); PCIe 4.0 x16, NCCL ring, no NVLink.</div>
+
+      <div class="log-inset">
+        <h3>WORKER LOG — TAIL</h3>
+        <pre><span class="dim">15:21:04</span> <span class="r0">[rank0]</span> epoch 23 step 46200 loss 0.823 lr 3.20e-4 · 1842 img/s
+<span class="dim">15:20:58</span> <span class="ck">[checkpoint]</span> saved epoch-22.pt · val_acc 0.761 (best) · 97.8 MB
+<span class="dim">15:20:57</span> <span class="r0">[rank0]</span> validation epoch 22 · loss 0.941 acc 0.761 · 27.4s
+<span class="dim">15:20:31</span> <span class="r2">[rank2]</span> epoch 23 step 46100 loss 0.827 · data 12ms fwd 201ms bwd 328ms</pre>
+      </div>
+    </div>
+
+    <div class="rail">
+      <section>
+        <h3>WORK QUEUE</h3>
+        <div class="q-item active"><span class="dot" style="background:var(--green)"></span><span class="nm">resnet50-imagenet-ddp</span><span class="need">4 GPU · running</span></div>
+        <div class="q-item"><span class="dot" style="background:var(--amber)"></span><span class="nm">vit-b16-finetune</span><span class="need">2 GPU · queued</span></div>
+        <div class="q-item"><span class="dot" style="background:var(--faint)"></span><span class="nm">swin-tiny-probe</span><span class="need">1 GPU · queued</span></div>
+      </section>
+      <section>
+        <h3>RUN RECORD</h3>
+        <div class="facts">
+          <div class="row"><span class="k">TEMPLATE</span><span>classification</span></div>
+          <div class="row"><span class="k">LAUNCHER</span><span>torchrun · nproc 4</span></div>
+          <div class="row"><span class="k">OPTIMIZER</span><span>SGD · mom 0.9</span></div>
+          <div class="row"><span class="k">SCHEDULE</span><span>cosine · warmup 5 ep</span></div>
+          <div class="row"><span class="k">HOST</span><span>cpu 38% · ram 61.8/128 G</span></div>
+          <div class="row"><span class="k">DISK</span><span>2.1 TB free</span></div>
+        </div>
+      </section>
+      <section>
+        <h3>CHECKPOINTS</h3>
+        <div class="art"><span class="nm">epoch-22.pt <span class="star">★ best</span></span><span class="sz">97.8 MB</span></div>
+        <div class="art"><span class="nm">epoch-20.pt</span><span class="sz">97.8 MB</span></div>
+        <div class="art"><span class="nm">last.pt</span><span class="sz">97.8 MB</span></div>
+        <div class="art"><span class="nm">metrics.sqlite</span><span class="sz">4.2 MB</span></div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script>
+const GPUS = [
+  { i: 0, util: 97, used: 21.3, total: 24.0, temp: 71, watt: 385 },
+  { i: 1, util: 96, used: 21.1, total: 24.0, temp: 68, watt: 372 },
+  { i: 2, util: 98, used: 21.4, total: 24.0, temp: 74, watt: 391 },
+  { i: 3, util: 93, used: 20.9, total: 24.0, temp: 66, watt: 358 },
+];
+function rng(seed) { let s = seed; return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
+function spark(seed, base) {
+  const r = rng(seed), pts = [];
+  for (let k = 0; k < 40; k++) {
+    let v = base + (r() - .5) * 5;
+    if (k % 15 === 11) v -= 24;
+    pts.push(Math.max(40, Math.min(100, v)));
+  }
+  return pts;
+}
+document.getElementById('ledger').innerHTML = GPUS.map(g => {
+  const pts = spark(7 + g.i * 13, g.util - 1);
+  const d = pts.map((v, k) => `${k ? 'L' : 'M'}${(k / 39 * 90).toFixed(1)},${(22 - (v - 40) / 60 * 20).toFixed(1)}`).join('');
+  return `<tr>
+    <td class="dev">GPU ${g.i}<em>RTX 4090 · 24 GiB</em></td>
+    <td class="rank">rank ${g.i}</td>
+    <td><div class="meter"><span class="bar"><i style="width:${g.util}%"></i></span><b>${g.util}%</b></div></td>
+    <td><div class="meter vram"><span class="bar"><i style="width:${(g.used / g.total * 100).toFixed(1)}%"></i></span><b>${g.used.toFixed(1)} G</b></div></td>
+    <td class="temp ${g.temp >= 73 ? 'warn' : ''}">${g.temp} °C</td>
+    <td>${g.watt} W</td>
+    <td><svg viewBox="0 0 90 22" preserveAspectRatio="none"><path d="${d}" fill="none" stroke="#bd4e1e" stroke-width="1.2" opacity=".7"/></svg></td>
+  </tr>`;
+}).join('');
+
+(function () {
+  const svg = document.getElementById('chart'), W = 1120, H = 290, L = 46, B = 26, T = 12, R = 10;
+  const r = rng(42);
+  const n = 460, pts = [];
+  for (let k = 0; k <= n; k++) {
+    const t = k / n;
+    pts.push(0.82 + 1.62 * Math.exp(-3.1 * t) + (r() - .5) * 0.10 * (1 - t * .55));
+  }
+  const x = k => L + k / n * (W - L - R);
+  const y = v => T + (2.6 - v) / 2.0 * (H - T - B);
+  let grid = '';
+  for (const v of [0.8, 1.2, 1.6, 2.0, 2.4]) grid += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#ebe7df"/><text x="${L - 8}" y="${y(v) + 3.5}" text-anchor="end" font-size="10" fill="#756c60" font-family="IBM Plex Mono">${v.toFixed(1)}</text>`;
+  for (const s of [0, 10000, 20000, 30000, 40000]) grid += `<text x="${x(s / 46200 * n)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#756c60" font-family="IBM Plex Mono">${s.toLocaleString()}</text>`;
+  const train = pts.map((v, k) => `${k ? 'L' : 'M'}${x(k).toFixed(1)},${y(v).toFixed(1)}`).join('');
+  let val = '', dots = '';
+  const vr = rng(9);
+  for (let s = 2000; s <= 44000; s += 2000) {
+    const t = s / 46200, v = 0.94 + 1.5 * Math.exp(-3.0 * t) + (vr() - .5) * .05;
+    val += `${val ? 'L' : 'M'}${x(t * n).toFixed(1)},${y(v).toFixed(1)}`;
+    dots += `<circle cx="${x(t * n).toFixed(1)}" cy="${y(v).toFixed(1)}" r="2.6" fill="#087477"/>`;
+  }
+  svg.innerHTML = grid + `<path d="${train}" fill="none" stroke="#ac5031" stroke-width="1.5" opacity=".9"/>` +
+    `<path d="${val}" fill="none" stroke="#087477" stroke-width="1.6"/>` + dots +
+    `<circle cx="${x(44000 / 46200 * n)}" cy="${y(0.941)}" r="5.5" fill="none" stroke="#3f7d44" stroke-width="1.6"/>`;
+})();
+</script>
+</body>
+</html>

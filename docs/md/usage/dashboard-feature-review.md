@@ -127,11 +127,25 @@ CPU, 内存, 磁盘, 训练进程与 NVIDIA GPU 采样约 2 秒批量刷新, 走
 
 实测: 切换后 `data-theme` 与 localStorage 一致, 刷新后主题保留; 双主题下浏览器验收夹具全部通过. 顺带修复了 `.nav-item` 按钮缺省 background/border 导致夜间暴露 UA 默认按钮灰底的潜在问题.
 
+## 15. Overview 控制台重构 + GPU 中长期历史 (1~8 卡)
+
+按选型方案 C (见 [设计稿目录](assets/dashboard-overview-designs/README.md)) 重构 Overview: run 状态条 + 三列控制台 (左 GPU/主机, 中 run 头/Training pulse, 右 Facts/Artifacts/队列) + 全宽 Worker log, 数据统一等宽字体与角标盒线. GPU 遥测从一条横条升级为按卡面板: 块字符电平表 (利用率/显存), 温度/功耗 (>=80°C 琥珀), 利用率 sparkline 与 min/avg/max; 历史窗口 60s/5m/30m/6h 来自新端点 `GET /api/system/gpu-history` (system_samples 表, 每卡降采样 240 点, 统计用原始样本, 保留 7 天). 卡数自适应: 1-4 单列, 5-8 双列紧凑, >8 双列限高滚动.
+
+![4 卡夜间: 单列宽行电平表与历史统计](assets/dashboard-review/24-console-4gpu-dark.png)
+
+![8 卡夜间: 双列紧凑卡无溢出, 超温卡琥珀告警](assets/dashboard-review/25-console-8gpu-dark.png)
+
+![4 卡日间: 暖纸色下电平表与角标盒线](assets/dashboard-review/26-console-4gpu-light.png)
+
+![1 卡夜间: 单卡宽行与空余列布局](assets/dashboard-review/23-console-1gpu-dark.png)
+
+实测: 1/4/8 卡双主题截图无溢出错位; 前端 54 项测试 (含 gpu_telemetry 9 项) 与构建通过; Go 全量测试通过; 浏览器验收夹具在重构后连续通过 (验证 25-59 ms, 预览 ~200 ms, 重连 ~789 ms), 既有类名/testid/aria-label 全部保留.
+
 ## 已知限制
 
 - 无登录系统, 只允许 loopback/SSH 隧道访问; 公网暴露需外层认证与 TLS.
 - batch 级 SSE 在 worker 队列压力下可丢弃, 断线回补以已提交 SQLite 的事件为准; 可靠事件 (生命周期, 验证, 产物) 不丢.
-- 全程视图为降采样展示 (每序列 800 点), 原始历史完整留在 SQLite, 无自动清理.
+- 全程视图为降采样展示 (每序列 800 点), 训练原始历史完整留在 SQLite, 无自动清理; 主机遥测 system_samples 保留 7 天.
 - CUDA 分支按默认开关跳过, 本轮验收覆盖 CPU + Chromium headless.
 - 图片预览白名单 PNG/JPEG/WebP, 只允许读 run 输出目录内文件; 扫描上限 1,000 张.
 

@@ -126,6 +126,23 @@ export type SystemSnapshot = {
   processes?: { count: number; rss_bytes: number; cpu_percent: number }
 }
 
+export type GpuHistoryWindow = '60s' | '5m' | '30m' | '6h'
+export type GpuStat = { min: number; avg: number; max: number }
+/** 点顺序: unix_ms, utilization, memory_used_mib, temperature_c, power_w. */
+export type GpuHistoryPoint = [number, number, number, number, number]
+export type GpuHistorySeries = {
+  index: number
+  points: GpuHistoryPoint[]
+  stats: Partial<Record<'utilization' | 'memory_used_mib' | 'temperature_c' | 'power_w', GpuStat>>
+}
+export type GpuHistory = {
+  window: GpuHistoryWindow
+  from: string
+  to: string
+  sample_count: number
+  gpus: GpuHistorySeries[]
+}
+
 /** 工作流请求失败时携带服务端返回的可定位问题. */
 export class WorkflowRequestError extends Error {
   readonly issues: WorkflowIssue[]
@@ -174,6 +191,7 @@ export const api = {
   templates: () => request<{ templates: Template[] }>('/api/templates'),
   runs: () => request<{ runs: Run[] }>('/api/runs?limit=100'),
   system: () => request<{ sample: SystemSnapshot }>('/api/system'),
+  gpuHistory: (window: GpuHistoryWindow, signal?: AbortSignal) => request<GpuHistory>(`/api/system/gpu-history?window=${window}`, { signal }),
   run: (id: string) => request<Run>(`/api/runs/${encodeURIComponent(id)}`),
   metrics: (id: string, query: MetricQuery, signal?: AbortSignal) => {
     const params = new URLSearchParams({ view: query.view })

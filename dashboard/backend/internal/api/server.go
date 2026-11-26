@@ -135,6 +135,8 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 		s.handleLatestSystem(writer, request)
 	case path == "system/stream" && request.Method == http.MethodGet:
 		s.handleSSE(writer, request, "")
+	case path == "system/gpu-history" && request.Method == http.MethodGet:
+		s.handleGPUHistory(writer, request)
 	case path == "workflows" && request.Method == http.MethodGet:
 		s.handleListWorkflows(writer, request)
 	case path == "workflows" && request.Method == http.MethodPost:
@@ -571,8 +573,12 @@ func (s *Server) handleFrontend(writer http.ResponseWriter, request *http.Reques
 	s.frontend.ServeHTTP(writer, request)
 }
 
+// systemSampleRetention 是 system_samples 的保留时长, 供 GPU 中长期历史查询.
+const systemSampleRetention = 7 * 24 * time.Hour
+
 func (s *Server) StartSystemStream(ctx context.Context, collector *system.Collector, processIDs func() []int) {
 	go func() {
+		ticks := 0
 		for sample := range collector.Start(ctx, processIDs) {
 			id, err := s.database.RecordEvent(ctx, store.Event{RunID: "", Type: "system", CreatedAt: sample.CreatedAt, Payload: sample.Payload, Reliable: false})
 			if err != nil {
@@ -580,6 +586,10 @@ func (s *Server) StartSystemStream(ctx context.Context, collector *system.Collec
 			}
 			s.hub.Publish(events.Event{ID: id, RunID: "", Type: "system", CreatedAt: sample.CreatedAt, Payload: sample.Payload, Reliable: false})
 			_ = s.database.RecordSystemSample(ctx, sample.CreatedAt, sample.Payload)
+			// 每 256 个样本 (默认约 8.5 分钟) 清理一次过期遥测, 避免表无限增长.
+			if ticks++; ticks%256 == 0 {
+				_, _ = s.database.PruneSystemSamples(ctx, sample.CreatedAt.Add(-systemSampleRetention))
+			}
 		}
 	}()
 }

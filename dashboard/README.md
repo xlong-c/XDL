@@ -98,7 +98,7 @@ Windows 多 GPU 使用与 Linux 相同的手动 GPU index 和 `CUDA_VISIBLE_DEVI
 7. `Artifacts` 中可复制产物路径, 或为已结束的任务选择尚有训练步数的 checkpoint 恢复. 加载失败时可重试. 恢复会创建新的 run 并保留 parent run 关系, 轮数和步数仍以原配置的总预算为准. 达到训练预算的 checkpoint 只保留复制等产物操作, 显式续训请求也会被拒绝.
 8. Runs 进度条按全局已完成微步数占计划总微步数的比例显示. 从 checkpoint 恢复时, 已完成的微步计入总进度.
 
-SQLite 历史不会按时间自动删除. 训练输出目录由每个 run 单独隔离;图片预览只允许读取 run output 内的 PNG/JPEG/WebP 文件.
+训练指标与事件历史不会按时间自动删除; 主机遥测 `system_samples` 保留 7 天 (每 256 个样本清理一次). 训练输出目录由每个 run 单独隔离;图片预览只允许读取 run output 内的 PNG/JPEG/WebP 文件.
 
 ## 训练图表和图片预览
 
@@ -106,6 +106,14 @@ SQLite 历史不会按时间自动删除. 训练输出目录由每个 run 单独
 - `Recent` 查看最近 2,000 个训练微步. `Full run` 支持填写步数范围和拖拽缩放, 每条序列最多返回 800 个点. SSE 重连时自动重新读取快照和产物索引.
 - `Artifacts` 支持打开图片大图, 复制路径, 加载失败时重试. 具有相同 `sample_id` 的预览可并排比较. 旧图片的 step 和 epoch 显示为未知, 可通过 `Refresh` 扫描已生成的图片.
 - 预览任务可通过 `save_preview()` 返回已关闭并原子重命名的图片, 提供可选的 `sample_id` 以启用对比. 事件和 API 的具体契约见 [Run 指标与预览契约](../docs/md/architecture/dashboard-workflow-ir.md#run-指标与预览契约).
+
+## Overview 控制台与 GPU 中长期历史
+
+Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step 进度, 设备数, ETA), 左列 GPU 遥测 + 主机信号, 中列 run 头 + Training pulse, 右列 Facts + Artifacts + 工作队列, 底部全宽 Worker log. 数据字体统一等宽, 面板用角标盒线.
+
+- GPU 遥测按卡展示块字符电平表 (利用率/显存), 温度/功耗 (>=80°C 琥珀告警), 以及利用率 sparkline 与 min/avg/max 统计. 历史窗口 `60s / 5m / 30m / 6h` 可切换, 数据来自 `GET /api/system/gpu-history?window=`, 每卡降采样到 240 点, 统计量用窗口内原始样本计算.
+- 卡数自适应: 1-4 卡单列宽行 (22 段电平表), 5-8 卡双列紧凑卡 (12 段), 超过 8 卡双列限高滚动兜底. 无 NVIDIA 样本时显示空态, 不渲染假卡.
+- 历史窗口越长刷新越稀疏 (5s/15s/60s/120s); live 电平表仍随 SSE system 事件实时更新.
 
 ## 日间与夜间主题
 
@@ -166,6 +174,7 @@ SQLite 历史不会按时间自动删除. 训练输出目录由每个 run 单独
 - `GET /api/templates`
 - `GET /api/system`
 - `GET /api/system/stream`
+- `GET /api/system/gpu-history?window=60s|5m|30m|6h`
 - `GET /api/runs`
 - `POST /api/runs`
 - `GET /api/runs/:id`

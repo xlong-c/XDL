@@ -563,6 +563,49 @@ func (s *Store) RecordSystemSample(ctx context.Context, createdAt time.Time, pay
 	return nil
 }
 
+// SystemSample 是一次主机遥测落盘记录, payload 与 SSE system 事件一致.
+type SystemSample struct {
+	CreatedAt time.Time
+	Payload   map[string]any
+}
+
+// ListSystemSamples 返回 since 之后 (含) 的遥测样本, 按时间升序, 最多 limit 条.
+func (s *Store) ListSystemSamples(ctx context.Context, since time.Time, limit int) ([]SystemSample, error) {
+	if limit <= 0 || limit > 20000 {
+		limit = 20000
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT created_at, payload_json FROM system_samples WHERE created_at >= ? ORDER BY id LIMIT ?`, since.UTC().Format(time.RFC3339Nano), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list system samples: %w", err)
+	}
+	defer rows.Close()
+	result := make([]SystemSample, 0)
+	for rows.Next() {
+		var sample SystemSample
+		var created, payload string
+		if err := rows.Scan(&created, &payload); err != nil {
+			return nil, fmt.Errorf("scan system sample: %w", err)
+		}
+		if sample.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {
+			return nil, fmt.Errorf("parse system sample time: %w", err)
+		}
+		if err := json.Unmarshal([]byte(payload), &sample.Payload); err != nil {
+			return nil, fmt.Errorf("decode system sample: %w", err)
+		}
+		result = append(result, sample)
+	}
+	return result, rows.Err()
+}
+
+// PruneSystemSamples 删除 before 之前的遥测样本, 返回删除行数.
+func (s *Store) PruneSystemSamples(ctx context.Context, before time.Time) (int64, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM system_samples WHERE created_at < ?`, before.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, fmt.Errorf("prune system samples: %w", err)
+	}
+	return result.RowsAffected()
+}
+
 func (s *Store) ListEvents(ctx context.Context, runID string, afterID int64, limit int) ([]Event, error) {
 	if limit <= 0 || limit > 1001 {
 		limit = 200
