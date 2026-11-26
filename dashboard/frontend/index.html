@@ -5,6 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f3f0e9" />
     <title>XDL / Training Observatory</title>
+    <script>
+      // Apply the persisted theme before first paint to avoid a flash.
+      (function () {
+        var stored = null
+        try { stored = localStorage.getItem('xdl-dashboard-theme') } catch (error) { /* ignore */ }
+        var dark = stored === 'dark' || (stored !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+        document.querySelector('meta[name="theme-color"]').content = dark ? '#14171c' : '#f3f0e9'
+      })()
+    </script>
   </head>
   <body>
     <div id="app"></div>

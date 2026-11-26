@@ -1,11 +1,12 @@
 import { ComponentChildren, render } from 'preact'
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
-import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, Cpu, Database, FileText, Gauge, GitBranch, HardDrive, Laptop, Layers3, ListPlus, LoaderCircle, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Terminal, X } from 'lucide-preact'
+import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, Cpu, Database, FileText, Gauge, GitBranch, HardDrive, Laptop, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, Terminal, X } from 'lucide-preact'
 import './styles.css'
 import { api, Artifact, DashboardEvent, formatBytes, formatDuration, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
 import { WorkflowEditor } from './workflow_editor'
 import { RunMetricsPanel } from './run_metrics_panel'
 import { useRunStream } from './run_stream'
+import { applyTheme, initialTheme, Theme } from './theme'
 import { PreviewGallery } from './preview_gallery'
 import { imageArtifacts } from './run_artifacts'
 
@@ -24,6 +25,9 @@ function App() {
   const [systemOnline, setSystemOnline] = useState(false)
   const [notice, setNotice] = useState('')
   const [view, setView] = useState<'overview' | 'workflow'>('overview')
+  const [theme, setTheme] = useState<Theme>(initialTheme)
+
+  useEffect(() => { applyTheme(theme) }, [theme])
 
   const selectedRun = runs.find((run) => run.id === selectedId) ?? runs[0]
   const selectedTemplate = templates.find((template) => template.id === selectedRun?.template_id)
@@ -116,7 +120,7 @@ function App() {
     <main className={`main-content ${view === 'workflow' ? 'workflow-view' : ''}`} id={view === 'workflow' ? 'workflow' : 'overview'}>
       <header className="topbar">
         <div>{view === 'workflow' ? <><div className="eyebrow">WORKFLOW BUILDER</div><h1>Blank canvas <span className="slash">/</span> training graph</h1></> : <><div className="eyebrow">LOCAL TRAINING CONTROL</div><h1>Run room <span className="slash">/</span> overview</h1></>}</div>
-        <div className="top-actions"><div className="clock-chip"><span className="signal-dot online" />{systemOnline ? 'LIVE TELEMETRY' : 'CONNECTING'}</div><button className="button subtle mobile-view-toggle" onClick={() => setView(view === 'workflow' ? 'overview' : 'workflow')}>{view === 'workflow' ? <><Gauge size={15} /> Monitor</> : <><GitBranch size={15} /> Workflow</>}</button>{view === 'workflow' ? <button className="button subtle" onClick={() => setView('overview')}><Gauge size={15} /> Open monitor</button> : <button className="button primary" onClick={() => setShowComposer(true)}><Plus size={16} /> New run</button>}</div>
+        <div className="top-actions"><button className="icon-button" title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}</button><div className="clock-chip"><span className="signal-dot online" />{systemOnline ? 'LIVE TELEMETRY' : 'CONNECTING'}</div><button className="button subtle mobile-view-toggle" onClick={() => setView(view === 'workflow' ? 'overview' : 'workflow')}>{view === 'workflow' ? <><Gauge size={15} /> Monitor</> : <><GitBranch size={15} /> Workflow</>}</button>{view === 'workflow' ? <button className="button subtle" onClick={() => setView('overview')}><Gauge size={15} /> Open monitor</button> : <button className="button primary" onClick={() => setShowComposer(true)}><Plus size={16} /> New run</button>}</div>
       </header>
 
       {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title="Dismiss" onClick={() => setNotice('')}><X size={15} /></button></div>}
@@ -136,7 +140,7 @@ function App() {
               <RunHeader run={selectedRun} template={selectedTemplate} onAction={runAction} resuming={resuming} />
               <RunPanels key={selectedRun.id} run={selectedRun} template={selectedTemplate}
                 applyRunState={applyRunState} refreshRuns={refreshRuns}
-                onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} />
+                onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} theme={theme} />
             </> : <EmptyState onNew={() => setShowComposer(true)} />}
           </section>
         </section>
@@ -161,22 +165,23 @@ function RunRail({ runs, selectedId, onSelect, onNew }: { runs: Run[]; selectedI
 
 function RunHeader({ run, template, onAction, resuming }: { run: Run; template?: Template; onAction: (action: string) => void; resuming: boolean }) {
   const live = LIVE.has(run.status)
-  return <div className="run-header"><div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div><div><div className="eyebrow">{template?.label ?? run.config?.workflow_name ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div><h2>{run.config?.name ?? 'Untitled run'}</h2><div className="run-subline"><span className={`status-word ${run.status}`}>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? `cuda / ${(run.devices ?? []).map((device) => `GPU ${device}`).join(', ')}` : 'cpu'}</span><span>epoch {run.last_epoch}</span></div></div></div><div className="run-controls">{run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title="Resume" onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title="Pause at batch boundary" onClick={() => onAction('pause')}><Pause size={16} /></button>}{live && <button className="icon-button control" title="Save checkpoint and pause" onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}{live && <button className="icon-button danger" title="Stop safely" onClick={() => onAction('stop')}><Square size={15} /></button>}{ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title="Kill process" onClick={() => onAction('kill')}><X size={16} /></button>}{['checkpoint_paused', 'stopped'].includes(run.status) && run.checkpoint_path && (!run.total_train_steps || run.last_step < run.total_train_steps) && <button className="button subtle" disabled={resuming} onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> Resume</button>}</div></div>
+  return <div className="run-header"><div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div><div><div className="eyebrow">{template?.label ?? run.config?.workflow_name ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div><h2>{run.config?.name ?? 'Untitled run'}</h2><div className="run-subline"><span className={`status-word ${run.status}`}>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? ((run.devices ?? []).length > 4 ? `cuda / ${(run.devices ?? []).length} GPUs` : `cuda / ${(run.devices ?? []).map((device) => `GPU ${device}`).join(', ')}`) : 'cpu'}</span><span>epoch {run.last_epoch}</span></div></div></div><div className="run-controls">{run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title="Resume" onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title="Pause at batch boundary" onClick={() => onAction('pause')}><Pause size={16} /></button>}{live && <button className="icon-button control" title="Save checkpoint and pause" onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}{live && <button className="icon-button danger" title="Stop safely" onClick={() => onAction('stop')}><Square size={15} /></button>}{ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title="Kill process" onClick={() => onAction('kill')}><X size={16} /></button>}{['checkpoint_paused', 'stopped'].includes(run.status) && run.checkpoint_path && (!run.total_train_steps || run.last_step < run.total_train_steps) && <button className="button subtle" disabled={resuming} onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> Resume</button>}</div></div>
 }
 
-function RunPanels({ run, template, applyRunState, refreshRuns, onResume, resuming }: {
+function RunPanels({ run, template, applyRunState, refreshRuns, onResume, resuming, theme }: {
   run: Run
   template?: Template
   applyRunState: (event: DashboardEvent) => void
   refreshRuns: () => void
   onResume: (path: string) => void
   resuming: boolean
+  theme: Theme
 }) {
   const [revision, setRevision] = useState(0)
   const refreshArtifacts = useCallback(() => setRevision((current) => current + 1), [])
   const stream = useRunStream(run.id, applyRunState, refreshRuns, refreshArtifacts)
   return <>
-    <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} />
+    <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} />
     <div className="bottom-grid">
       <LogPanel logs={stream.logs} />
       <div>

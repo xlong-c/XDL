@@ -6,9 +6,17 @@ import { api } from './api'
 import type { MetricPoint, MetricSeries, MetricSnapshot, MetricTrend, SampleKind } from './api'
 import { defaultSeries, metricTrends, seriesKey, SERIES_LIMIT, validationStatus } from './run_metrics'
 import type { RunStreamState } from './run_stream'
+import type { Theme } from './theme'
 
 const KIND: Record<SampleKind, string> = { train_step: 'batch', train_epoch: 'epoch mean', validation_epoch: 'validation', legacy: 'historical' }
-const COLORS = ['#ac5031', '#087477', '#4d4a8a', '#507137', '#8b5b15', '#934467', '#39586e', '#696154']
+const COLORS: Record<Theme, string[]> = {
+  light: ['#ac5031', '#087477', '#4d4a8a', '#507137', '#8b5b15', '#934467', '#39586e', '#696154'],
+  dark: ['#f08a4b', '#4fc3c7', '#a9a3e8', '#9fcf7f', '#e0b45a', '#e88ab0', '#8fc0e8', '#cfc4a8'],
+}
+const AXIS: Record<Theme, { stroke: string; grid: string }> = {
+  light: { stroke: '#756c60', grid: '#ebe7df' },
+  dark: { stroke: '#9aa4b2', grid: '#262d37' },
+}
 const numberFormat = new Intl.NumberFormat('en', { maximumSignificantDigits: 7 })
 
 function scaleFor(name: string): string {
@@ -17,8 +25,8 @@ function scaleFor(name: string): string {
     : /(^|_)lr($|_)/.test(name) ? 'LR' : name
 }
 
-export function RunMetricsPanel({ runId, snapshot, state, onRetry }: {
-  runId: string; snapshot: MetricSnapshot | null; state: RunStreamState; onRetry: () => void
+export function RunMetricsPanel({ runId, snapshot, state, onRetry, theme }: {
+  runId: string; snapshot: MetricSnapshot | null; state: RunStreamState; onRetry: () => void; theme: Theme
 }) {
   const [view, setView] = useState<'recent' | 'overview'>('recent')
   const [overview, setOverview] = useState<MetricSnapshot | null>(null)
@@ -115,7 +123,7 @@ export function RunMetricsPanel({ runId, snapshot, state, onRetry }: {
       })}</div>
     </details>}
     {trends.some((trend) => trend.points.some((point) => point.value !== null))
-      ? <MetricChart key={view} trends={trends} from={visible?.from_step} to={visible?.to_step} onZoom={view === 'overview' ? (from, to) => {
+      ? <MetricChart key={view} trends={trends} theme={theme} from={visible?.from_step} to={visible?.to_step} onZoom={view === 'overview' ? (from, to) => {
         const next = { from: String(from), to: String(to) }
         setDraft(next)
         updateRange(next)
@@ -146,7 +154,7 @@ function PointValue({ point, kind }: { point: MetricPoint; kind: SampleKind }) {
   return <span><b>{point.value == null ? '—' : numberFormat.format(point.value)}</b> <small>epoch {point.epoch} · step {point.global_step}{kind === 'legacy' ? ' · historical' : ''}</small></span>
 }
 
-function MetricChart({ trends, from, to, onZoom }: { trends: MetricTrend[]; from?: number | null; to?: number | null; onZoom?: (from: number, to: number) => void }) {
+function MetricChart({ trends, theme, from, to, onZoom }: { trends: MetricTrend[]; theme: Theme; from?: number | null; to?: number | null; onZoom?: (from: number, to: number) => void }) {
   const target = useRef<HTMLDivElement>(null)
   const plot = useRef<uPlot | null>(null)
   const userScale = useRef<{ min: number; max: number } | null>(null)
@@ -182,13 +190,13 @@ function MetricChart({ trends, from, to, onZoom }: { trends: MetricTrend[]; from
         }
       }] },
       scales: { x: { time: false } },
-      axes: [{ stroke: '#756c60', grid: { stroke: '#ebe7df' } }, ...scales.map((scale, index): uPlot.Axis => ({
+      axes: [{ stroke: AXIS[theme].stroke, grid: { stroke: AXIS[theme].grid } }, ...scales.map((scale, index): uPlot.Axis => ({
         scale, label: scale, side: index === 0 ? 3 : 1, size: 49, labelSize: 16,
-        stroke: '#756c60', grid: { show: index === 0, stroke: '#ebe7df' },
+        stroke: AXIS[theme].stroke, grid: { show: index === 0, stroke: AXIS[theme].grid },
       }))],
       series: [{ label: 'step' }, ...series.map((item, index): uPlot.Series => ({
         label: `${item.name} · ${KIND[item.sample_kind]}`, scale: scaleFor(item.name),
-        stroke: COLORS[index], width: item.sample_kind === 'validation_epoch' || (item.sample_kind === 'legacy' && item.name.startsWith('val_')) ? 0 : 1.6,
+        stroke: COLORS[theme][index], width: item.sample_kind === 'validation_epoch' || (item.sample_kind === 'legacy' && item.name.startsWith('val_')) ? 0 : 1.6,
         dash: item.sample_kind === 'train_epoch' || item.sample_kind === 'legacy' ? [6, 4] : undefined,
         points: { show: item.sample_kind !== 'train_step', size: 6 }, spanGaps: false,
       }))],
@@ -197,7 +205,7 @@ function MetricChart({ trends, from, to, onZoom }: { trends: MetricTrend[]; from
     const observer = new ResizeObserver(() => instance.setSize({ width: Math.max(1, node.clientWidth), height: 270 }))
     observer.observe(node)
     return () => { observer.disconnect(); instance.destroy(); plot.current = null }
-  }, [signature])
+  }, [signature, theme])
 
   useEffect(() => {
     const instance = plot.current

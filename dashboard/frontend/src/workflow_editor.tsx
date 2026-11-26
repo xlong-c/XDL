@@ -782,7 +782,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                       markerHeight="6"
                       orient="auto"
                     >
-                      <path d="M0 0 L8 4 L0 8 z" fill="#607080" />
+                      <path d="M0 0 L8 4 L0 8 z" fill="var(--wf-link)" />
                     </marker>
                   </defs>
                   {graph.edges.map((edge) => {

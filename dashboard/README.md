@@ -107,6 +107,10 @@ SQLite 历史不会按时间自动删除. 训练输出目录由每个 run 单独
 - `Artifacts` 支持打开图片大图, 复制路径, 加载失败时重试. 具有相同 `sample_id` 的预览可并排比较. 旧图片的 step 和 epoch 显示为未知, 可通过 `Refresh` 扫描已生成的图片.
 - 预览任务可通过 `save_preview()` 返回已关闭并原子重命名的图片, 提供可选的 `sample_id` 以启用对比. 事件和 API 的具体契约见 [Run 指标与预览契约](../docs/md/architecture/dashboard-workflow-ir.md#run-指标与预览契约).
 
+## 日间与夜间主题
+
+顶栏的 Sun/Moon 按钮在日间 (暖纸色) 与夜间 (石墨色) 主题间切换, Overview 与 Workflow editor 共用同一套主题 token, 图表轴色与序列配色随主题重建. 选择保存在浏览器 localStorage (`xdl-dashboard-theme`), 未手动选择时跟随系统 `prefers-color-scheme`; `index.html` 的内联脚本在首帧前应用主题, 避免闪烁.
+
 ## Workflow editor
 
 `Workflow editor` 视图把画布上的有类型 DAG 变成真实训练对象, 完整契约见
