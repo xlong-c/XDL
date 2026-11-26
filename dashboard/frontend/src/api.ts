@@ -124,6 +124,17 @@ export type SystemSnapshot = {
   disk?: { total: number; used: number; free: number; percent: number }
   gpus?: Array<{ index: number; utilization: number; memory_used_mib: number; memory_total_mib: number; temperature_c: number; power_w: number }>
   processes?: { count: number; rss_bytes: number; cpu_percent: number }
+  disk_io?: { read_bytes_per_sec: number; write_bytes_per_sec: number }
+  network?: { bytes_sent_per_sec: number; bytes_recv_per_sec: number }
+}
+
+export type HostHistoryField = { points: [number, number][]; stats: GpuStat }
+export type HostHistory = {
+  window: GpuHistoryWindow
+  from: string
+  to: string
+  sample_count: number
+  fields: Record<string, HostHistoryField>
 }
 
 export type GpuHistoryWindow = '60s' | '5m' | '30m' | '6h'
@@ -192,6 +203,7 @@ export const api = {
   runs: () => request<{ runs: Run[] }>('/api/runs?limit=100'),
   system: () => request<{ sample: SystemSnapshot }>('/api/system'),
   gpuHistory: (window: GpuHistoryWindow, signal?: AbortSignal) => request<GpuHistory>(`/api/system/gpu-history?window=${window}`, { signal }),
+  hostHistory: (window: GpuHistoryWindow, signal?: AbortSignal) => request<HostHistory>(`/api/system/host-history?window=${window}`, { signal }),
   run: (id: string) => request<Run>(`/api/runs/${encodeURIComponent(id)}`),
   metrics: (id: string, query: MetricQuery, signal?: AbortSignal) => {
     const params = new URLSearchParams({ view: query.view })

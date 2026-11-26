@@ -153,6 +153,18 @@ CPU, 内存, 磁盘, 训练进程与 NVIDIA GPU 采样约 2 秒批量刷新, 走
 
 实测: 8 卡 3 并发 run (2+2+2) 截图核对矩阵/归属/对比同色; 前端 60 项测试 (含 buildOverlay 并集/null/epoch 与 sparkValues 降采样) 与构建通过; 浏览器验收夹具默认路径通过.
 
+## 17. Run archive 与 Host signals 真实视图
+
+侧栏底部两项原为锚点快捷方式 (滚到队列/HOST 盒), 名字承诺大于实际. 本轮升级为真视图: Run archive = 全量 run 表格 (状态/模板过滤, 名称/id 搜索, 五列排序, Open 回 Overview 聚焦); Host signals = 主机详情 (六张 live 卡含此前未渲染的 disk_io/network 速率 + 四组历史曲线, 新端点 system/host-history 复用 system_samples, 降采样 240 点 + min/avg/max). 侧栏改视图切换按钮, 顶栏标题随视图变化, 控制台皮肤延续.
+
+![Run archive 表格与过滤条 (夜间)](assets/dashboard-review/32-archive-dark.png)
+
+![Host signals: live 卡与磁盘/网络历史曲线 (夜间)](assets/dashboard-review/34-host-dark.png)
+
+![Host signals 日间主题](assets/dashboard-review/34-host-light.png)
+
+实测: 4 run (3 active + 1 succeeded) 归档过滤/排序核对; 主机历史含 disk_io/network 种子数据双主题截图无溢出; 前端 68 项测试 (filterRuns/sortRuns/formatRate/pathFor) 与构建通过; Go 全量与浏览器夹具通过.
+
 ## 已知限制
 
 - 无登录系统, 只允许 loopback/SSH 隧道访问; 公网暴露需外层认证与 TLS.

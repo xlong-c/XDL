@@ -13,6 +13,8 @@ import { GpuTelemetry, GpuOwner } from './gpu_telemetry'
 import { ACTIVE_STATUSES, COMPARE_LIMIT, RunMatrix } from './run_matrix'
 import { ComparePanel } from './compare_panel'
 import { runColor } from './run_colors'
+import { RunArchive } from './run_archive'
+import { HostSignals } from './host_signals'
 
 const ACTIVE = ACTIVE_STATUSES
 const LIVE = new Set(['running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
@@ -28,7 +30,7 @@ function App() {
   const [showComposer, setShowComposer] = useState(false)
   const [systemOnline, setSystemOnline] = useState(false)
   const [notice, setNotice] = useState('')
-  const [view, setView] = useState<'overview' | 'workflow'>('overview')
+  const [view, setView] = useState<'overview' | 'workflow' | 'archive' | 'host'>('overview')
   const [theme, setTheme] = useState<Theme>(initialTheme)
   const [compareIds, setCompareIds] = useState<string[]>([])
 
@@ -134,21 +136,21 @@ function App() {
       <nav className="side-nav">
         <button className={`nav-item ${view === 'overview' ? 'active' : ''}`} onClick={() => setView('overview')}><Gauge size={16} /> Overview <span className="nav-count">{onlineRuns}</span></button>
         <button className={`nav-item ${view === 'workflow' ? 'active' : ''}`} onClick={() => setView('workflow')}><GitBranch size={16} /> Workflow editor <span className="nav-count muted">{view === 'workflow' ? 'ON' : ''}</span></button>
-        <a className="nav-item" href="#runs"><Layers3 size={16} /> Run archive <span className="nav-count muted">{runs.length}</span></a>
-        <a className="nav-item" href="#system"><Activity size={16} /> Host signals <span className={`signal-dot ${systemOnline ? 'online' : ''}`} /></a>
+        <button className={`nav-item ${view === 'archive' ? 'active' : ''}`} onClick={() => setView('archive')}><Layers3 size={16} /> Run archive <span className="nav-count muted">{runs.length}</span></button>
+        <button className={`nav-item ${view === 'host' ? 'active' : ''}`} onClick={() => setView('host')}><Activity size={16} /> Host signals <span className={`signal-dot ${systemOnline ? 'online' : ''}`} /></button>
       </nav>
       <div className="sidebar-footer"><div className="tiny-label">CONTROL PLANE</div><div className="ssh-line"><span className="signal-dot online" /> loopback / SSH</div><div className="version">dashboard 0.1 / xdl runtime</div></div>
     </aside>
 
-    <main className={`main-content ${view === 'workflow' ? 'workflow-view' : 'console'}`} id={view === 'workflow' ? 'workflow' : 'overview'}>
+    <main className={`main-content ${view === 'workflow' ? 'workflow-view' : 'console'}`} id={view === 'workflow' ? 'workflow' : view}>
       <header className="topbar">
-        <div>{view === 'workflow' ? <><div className="eyebrow">WORKFLOW BUILDER</div><h1>Blank canvas <span className="slash">/</span> training graph</h1></> : <><div className="eyebrow">LOCAL TRAINING CONTROL</div><h1>Run room <span className="slash">/</span> overview</h1></>}</div>
+        <div>{view === 'workflow' ? <><div className="eyebrow">WORKFLOW BUILDER</div><h1>Blank canvas <span className="slash">/</span> training graph</h1></> : view === 'archive' ? <><div className="eyebrow">RUN ARCHIVE</div><h1>All runs <span className="slash">/</span> history</h1></> : view === 'host' ? <><div className="eyebrow">HOST TELEMETRY</div><h1>Host signals <span className="slash">/</span> live + history</h1></> : <><div className="eyebrow">LOCAL TRAINING CONTROL</div><h1>Run room <span className="slash">/</span> overview</h1></>}</div>
         <div className="top-actions"><button className="icon-button" title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}</button><div className="clock-chip"><span className="signal-dot online" />{systemOnline ? 'LIVE TELEMETRY' : 'CONNECTING'}</div><button className="button subtle mobile-view-toggle" onClick={() => setView(view === 'workflow' ? 'overview' : 'workflow')}>{view === 'workflow' ? <><Gauge size={15} /> Monitor</> : <><GitBranch size={15} /> Workflow</>}</button>{view === 'workflow' ? <button className="button subtle" onClick={() => setView('overview')}><Gauge size={15} /> Open monitor</button> : <button className="button primary" onClick={() => setShowComposer(true)}><Plus size={16} /> New run</button>}</div>
       </header>
 
       {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title="Dismiss" onClick={() => setNotice('')}><X size={15} /></button></div>}
 
-      {view === 'workflow' ? <WorkflowEditor gpus={system.gpus ?? []} onQueued={(run) => { setSelectedId(run.id); refreshRuns() }} onNotice={setNotice} onOpenRuns={() => { setView('overview'); document.getElementById('runs')?.scrollIntoView({ behavior: 'smooth' }) }} onOpenArtifacts={() => { setView('overview'); window.setTimeout(() => document.getElementById('artifacts')?.scrollIntoView({ behavior: 'smooth' }), 0) }} /> : <>
+      {view === 'workflow' ? <WorkflowEditor gpus={system.gpus ?? []} onQueued={(run) => { setSelectedId(run.id); refreshRuns() }} onNotice={setNotice} onOpenRuns={() => { setView('overview'); document.getElementById('runs')?.scrollIntoView({ behavior: 'smooth' }) }} onOpenArtifacts={() => { setView('overview'); window.setTimeout(() => document.getElementById('artifacts')?.scrollIntoView({ behavior: 'smooth' }), 0) }} /> : view === 'archive' ? <RunArchive runs={runs} onOpen={(id) => { setSelectedId(id); setView('overview') }} /> : view === 'host' ? <HostSignals system={system} online={systemOnline} /> : <>
         <ConsoleStatus run={selectedRun} />
         <RunMatrix runs={runs} compareIds={compareIds} onToggleCompare={toggleCompare} onSelect={setSelectedId} theme={theme} />
         <section className="console-grid">

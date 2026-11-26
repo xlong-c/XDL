@@ -123,6 +123,13 @@ Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step
 - **跨 run 对比**: 勾选 2-5 个 run 后中列切换为 overlay: 每 run 一色, train 实线 / val 点线, x 轴可切 step 或 epoch 对齐 (各 run 关键点并集, 缺失补 null); 下方对比表给出占卡/步数/耗时/latest loss/best val loss/best val acc. `Exit` 回到单 run 面板.
 - **卡归属**: GPU 卡 owner chip 由 `runs[].devices` 推导, 颜色与矩阵/overlay 的 run 色一致 (共享 `run_colors.ts` palette), 点击 chip 聚焦该 run; 无 owner 的卡显示 idle.
 
+## Run archive 与 Host signals 视图
+
+侧栏四项均为真实视图 (不再是锚点):
+
+- **Run archive**: 全量 run 表格. 状态/模板过滤 + 名称或 id 搜索; 列头点击排序 (status/name/progress/submitted/duration, 再点反向); 行内 `Open` 回 Overview 并聚焦该 run. 只读视图, 不做删除/批量操作.
+- **Host signals**: 主机详情. live 卡 CPU/内存/磁盘/进程/Disk IO/网络 (后两者速率后端一直采集, 此前未渲染); 历史曲线 CPU%, 内存%, 磁盘读写, 网络收发, 窗口 60s/5m/30m/6h, 来自新端点 `GET /api/system/host-history?window=` (复用 system_samples, 每字段降采样 240 点 + min/avg/max).
+
 ## 日间与夜间主题
 
 顶栏的 Sun/Moon 按钮在日间 (暖纸色) 与夜间 (石墨色) 主题间切换, Overview 与 Workflow editor 共用同一套主题 token, 图表轴色与序列配色随主题重建. 选择保存在浏览器 localStorage (`xdl-dashboard-theme`), 未手动选择时跟随系统 `prefers-color-scheme`; `index.html` 的内联脚本在首帧前应用主题, 避免闪烁.
@@ -183,6 +190,7 @@ Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step
 - `GET /api/system`
 - `GET /api/system/stream`
 - `GET /api/system/gpu-history?window=60s|5m|30m|6h`
+- `GET /api/system/host-history?window=60s|5m|30m|6h`
 - `GET /api/runs`
 - `POST /api/runs`
 - `GET /api/runs/:id`

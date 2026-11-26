@@ -557,3 +557,35 @@ h3 { font-size: 14px; line-height: 1.2; font-weight: 800; }
 .compare-table td i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 7px; }
 .compare-table tr:last-child td { border-bottom: 0; }
 @media (max-width: 1100px) { .matrix-row { grid-template-columns: 22px minmax(120px, 1fr) 90px 64px 70px; }.matrix-progress, .matrix-spark { display: none; } }
+
+/* ── Run archive / Host signals 视图 ── */
+.archive-filters { display: flex; align-items: flex-end; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.archive-filters .field { display: flex; flex-direction: column; gap: 5px; min-width: 150px; }
+.archive-filters .field.grow { flex: 1; min-width: 200px; }
+.archive-filters .field span { color: var(--faint); font: 600 9px var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+.archive-filters select, .archive-filters input { padding: 7px 9px; border: 1px solid var(--line); background: var(--white); color: var(--ink); font: 11px var(--mono); border-radius: 3px; }
+.archive-count { margin-left: auto; color: var(--ink-soft); font: 10px var(--mono); padding-bottom: 8px; }
+.archive-table { width: 100%; border-collapse: collapse; border: 1px solid var(--line); background: var(--white); font: 11px var(--mono); }
+.archive-table th { text-align: left; padding: 0; border-bottom: 1px solid var(--line); }
+.archive-table th button { width: 100%; text-align: left; padding: 9px 12px; border: 0; background: transparent; color: var(--faint); font: 600 9px var(--mono); letter-spacing: .14em; cursor: pointer; }
+.archive-table th button:hover { color: var(--ink); }
+.archive-table td { padding: 9px 12px; border-bottom: 1px dashed var(--line); color: var(--ink); vertical-align: middle; }
+.archive-table tr:last-child td { border-bottom: 0; }
+.archive-table td .status-marker { margin-right: 8px; }
+.archive-name strong { display: block; font-weight: 600; }
+.archive-name small { display: block; color: var(--faint); font-size: 9px; margin-top: 2px; }
+.archive-progress { display: flex; align-items: center; gap: 8px; }
+.archive-progress .bar { width: 90px; height: 4px; background: var(--paper-deep); overflow: hidden; }
+.archive-progress .bar i { display: block; height: 100%; background: var(--orange); }
+.archive-progress small { color: var(--ink-soft); font-size: 9.5px; white-space: nowrap; }
+.host-toolbar { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
+.host-sample-count { color: var(--faint); font: 10px var(--mono); }
+.host-cards { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+.host-card strong { display: block; font: 600 22px var(--mono); margin: 4px 0 3px; }
+.host-card small { color: var(--ink-soft); font: 9.5px var(--mono); }
+.host-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.host-chart svg { display: block; width: 100%; height: 90px; margin-top: 4px; }
+.host-chart-stats { display: flex; justify-content: space-between; gap: 10px; margin-top: 6px; color: var(--ink-soft); font: 9.5px var(--mono); }
+.host-chart-stats .cyan { color: var(--cyan); }
+@media (max-width: 1280px) { .host-cards { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 1100px) { .host-charts { grid-template-columns: 1fr; }.host-cards { grid-template-columns: repeat(2, 1fr); } }

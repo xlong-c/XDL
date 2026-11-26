@@ -142,6 +142,129 @@ func aggregateGPUHistory(samples []store.SystemSample, from, to time.Time) []gpu
 	return result
 }
 
+// hostField 描述一个主机历史字段如何从样本 payload 取值.
+type hostField struct {
+	name  string
+	path  []string
+}
+
+var hostFields = []hostField{
+	{"cpu_percent", []string{"cpu_percent"}},
+	{"memory_percent", []string{"memory", "percent"}},
+	{"disk_percent", []string{"disk", "percent"}},
+	{"disk_read", []string{"disk_io", "read_bytes_per_sec"}},
+	{"disk_write", []string{"disk_io", "write_bytes_per_sec"}},
+	{"net_sent", []string{"network", "bytes_sent_per_sec"}},
+	{"net_recv", []string{"network", "bytes_recv_per_sec"}},
+}
+
+func hostValue(payload map[string]any, path []string) (float64, bool) {
+	var current any = payload
+	for _, key := range path {
+		object, ok := current.(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		current, ok = object[key]
+		if !ok {
+			return 0, false
+		}
+	}
+	value, ok := current.(float64)
+	return value, ok
+}
+
+type hostSeries struct {
+	Points [][2]float64 `json:"points"`
+	Stats  gpuStat      `json:"stats"`
+}
+
+func (s *Server) handleHostHistory(writer http.ResponseWriter, request *http.Request) {
+	window := request.URL.Query().Get("window")
+	if window == "" {
+		window = "5m"
+	}
+	span, ok := gpuHistoryWindows[window]
+	if !ok {
+		writeError(writer, http.StatusBadRequest, "invalid_window", "window must be one of 60s, 5m, 30m, 6h")
+		return
+	}
+	now := time.Now().UTC()
+	from := now.Add(-span)
+	samples, err := s.database.ListSystemSamples(request.Context(), from, 20000)
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "system_history_failed", err.Error())
+		return
+	}
+	spanMS := float64(now.Sub(from).Milliseconds())
+	if spanMS <= 0 {
+		spanMS = 1
+	}
+	fields := make(map[string]hostSeries, len(hostFields))
+	for _, field := range hostFields {
+		raw := make([][2]float64, 0, len(samples))
+		for _, sample := range samples {
+			if value, ok := hostValue(sample.Payload, field.path); ok {
+				raw = append(raw, [2]float64{float64(sample.CreatedAt.UnixMilli()), value})
+			}
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		stat := gpuStat{Min: raw[0][1], Max: raw[0][1]}
+		sum := 0.0
+		for _, point := range raw {
+			sum += point[1]
+			if point[1] < stat.Min {
+				stat.Min = point[1]
+			}
+			if point[1] > stat.Max {
+				stat.Max = point[1]
+			}
+		}
+		stat.Avg = sum / float64(len(raw))
+		fields[field.name] = hostSeries{Points: downsampleSeries(raw, float64(from.UnixMilli()), spanMS), Stats: stat}
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"window":       window,
+		"from":         from.Format(time.RFC3339Nano),
+		"to":           now.Format(time.RFC3339Nano),
+		"sample_count": len(samples),
+		"fields":       fields,
+	})
+}
+
+// downsampleSeries 把 [t, v] 原始点按时间均分桶取均值, 桶数不超过 gpuHistoryMaxPoints.
+func downsampleSeries(points [][2]float64, fromMS, spanMS float64) [][2]float64 {
+	if len(points) <= gpuHistoryMaxPoints {
+		return points
+	}
+	type bucket struct {
+		sumT, sumV, count float64
+	}
+	buckets := make([]bucket, gpuHistoryMaxPoints)
+	for _, point := range points {
+		slot := int((point[0] - fromMS) / spanMS * gpuHistoryMaxPoints)
+		if slot < 0 {
+			slot = 0
+		}
+		if slot >= gpuHistoryMaxPoints {
+			slot = gpuHistoryMaxPoints - 1
+		}
+		buckets[slot].sumT += point[0]
+		buckets[slot].sumV += point[1]
+		buckets[slot].count++
+	}
+	result := make([][2]float64, 0, gpuHistoryMaxPoints)
+	for _, item := range buckets {
+		if item.count == 0 {
+			continue
+		}
+		result = append(result, [2]float64{item.sumT / item.count, item.sumV / item.count})
+	}
+	return result
+}
+
 // downsampleGPUPoints 把原始点按时间均分桶取均值, 桶数不超过 gpuHistoryMaxPoints.
 func downsampleGPUPoints(points []gpuHistoryPoint, fromMS, spanMS float64) []gpuHistoryPoint {
 	if len(points) <= gpuHistoryMaxPoints {

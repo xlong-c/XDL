@@ -137,6 +137,8 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 		s.handleSSE(writer, request, "")
 	case path == "system/gpu-history" && request.Method == http.MethodGet:
 		s.handleGPUHistory(writer, request)
+	case path == "system/host-history" && request.Method == http.MethodGet:
+		s.handleHostHistory(writer, request)
 	case path == "workflows" && request.Method == http.MethodGet:
 		s.handleListWorkflows(writer, request)
 	case path == "workflows" && request.Method == http.MethodPost:

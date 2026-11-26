@@ -97,6 +97,57 @@ func TestGPUHistoryStatsAndDownsample(t *testing.T) {
 	}
 }
 
+func TestHostHistoryStatsAndDownsample(t *testing.T) {
+	server, _, _ := newTestServer(t, nil)
+	now := time.Now().UTC()
+	for i := 0; i < 600; i++ {
+		at := now.Add(-time.Duration(599-i) * 400 * time.Millisecond)
+		cpu := 30.0
+		if i%2 == 1 {
+			cpu = 50.0
+		}
+		payload := map[string]any{
+			"timestamp":   at.Format(time.RFC3339Nano),
+			"cpu_percent": cpu,
+			"memory":      map[string]any{"percent": 48.0},
+			"disk_io":     map[string]any{"read_bytes_per_sec": 1000.0, "write_bytes_per_sec": 2000.0},
+		}
+		if i%3 == 0 {
+			payload["network"] = map[string]any{"bytes_sent_per_sec": 500.0, "bytes_recv_per_sec": 900.0}
+		}
+		if err := server.database.RecordSystemSample(t.Context(), at, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	response := do(t, server, http.MethodGet, "/api/system/host-history?window=5m", nil)
+	var parsed struct {
+		SampleCount int                   `json:"sample_count"`
+		Fields      map[string]hostSeries `json:"fields"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &parsed) != nil {
+		t.Fatalf("host history: %d %s", response.Code, response.Body.String())
+	}
+	if parsed.SampleCount != 600 {
+		t.Fatalf("sample count: %d", parsed.SampleCount)
+	}
+	cpu := parsed.Fields["cpu_percent"]
+	if cpu.Stats.Min != 30 || cpu.Stats.Max != 50 || cpu.Stats.Avg != 40 {
+		t.Fatalf("cpu stats: %+v", cpu.Stats)
+	}
+	if len(cpu.Points) == 0 || len(cpu.Points) > gpuHistoryMaxPoints {
+		t.Fatalf("downsample size: %d", len(cpu.Points))
+	}
+	if _, ok := parsed.Fields["disk_percent"]; ok {
+		t.Fatalf("absent field should be skipped")
+	}
+	if net := parsed.Fields["net_sent"]; net.Stats.Avg != 500 {
+		t.Fatalf("sparse field stats: %+v", net.Stats)
+	}
+	if bad := do(t, server, http.MethodGet, "/api/system/host-history?window=2h", nil); bad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid window: %d", bad.Code)
+	}
+}
+
 func TestGPUHistorySkipsSamplesWithoutGPUs(t *testing.T) {
 	server, _, _ := newTestServer(t, nil)
 	now := time.Now().UTC()
