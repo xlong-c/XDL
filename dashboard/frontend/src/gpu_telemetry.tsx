@@ -42,7 +42,9 @@ function BlockMeter({ fraction, segments, tone }: { fraction: number; segments: 
   return <span className={`block-meter ${tone}`} aria-hidden="true">{lit.map((on, index) => <span key={index} className={on ? (index >= segments - 3 ? 'on hi' : 'on') : 'off'}>{on ? '█' : '░'}</span>)}</span>
 }
 
-function GpuCard({ gpu, series, compact }: { gpu: LiveGpu; series?: GpuHistorySeries; compact: boolean }) {
+export type GpuOwner = { id: string; name: string; color: string }
+
+function GpuCard({ gpu, series, compact, owner, onSelect }: { gpu: LiveGpu; series?: GpuHistorySeries; compact: boolean; owner?: GpuOwner; onSelect?: (id: string) => void }) {
   const segments = compact ? 12 : 22
   const memoryFraction = gpu.memory_total_mib > 0 ? gpu.memory_used_mib / gpu.memory_total_mib : 0
   const values = (series?.points ?? []).map((point) => point[1])
@@ -51,6 +53,9 @@ function GpuCard({ gpu, series, compact }: { gpu: LiveGpu; series?: GpuHistorySe
   return <div className="gpu-card">
     <div className="gpu-card-head">
       <strong>GPU {gpu.index}</strong>
+      {owner
+        ? <button type="button" className="gpu-owner" style={{ borderColor: owner.color, color: owner.color }} title={`Focus ${owner.name}`} onClick={() => onSelect?.(owner.id)}>{owner.name}</button>
+        : <span className="gpu-owner idle">idle</span>}
       <span className={`gpu-chips ${hot ? 'hot' : ''}`}>{Math.round(gpu.temperature_c)}°C · {Math.round(gpu.power_w)}W</span>
     </div>
     <div className="gpu-meter-row"><span className="meter-key">UTIL</span><BlockMeter fraction={gpu.utilization / 100} segments={segments} tone="util" /><b>{Math.round(gpu.utilization)}%</b></div>
@@ -64,7 +69,7 @@ function GpuCard({ gpu, series, compact }: { gpu: LiveGpu; series?: GpuHistorySe
   </div>
 }
 
-export function GpuTelemetry({ gpus }: { gpus: LiveGpu[] }) {
+export function GpuTelemetry({ gpus, owners, onSelect }: { gpus: LiveGpu[]; owners?: Record<number, GpuOwner>; onSelect?: (id: string) => void }) {
   const [historyWindow, setHistoryWindow] = useState<GpuHistoryWindow>('5m')
   const [history, setHistory] = useState<GpuHistory | null>(null)
 
@@ -92,7 +97,7 @@ export function GpuTelemetry({ gpus }: { gpus: LiveGpu[] }) {
       {GPU_WINDOWS.map((item) => <button key={item.id} type="button" aria-pressed={historyWindow === item.id} onClick={() => setHistoryWindow(item.id)}>{item.id}</button>)}
     </div>
     {gpus.length ? <div className={`gpu-grid ${gpuLayoutClass(gpus.length)}`}>
-      {gpus.map((gpu) => <GpuCard key={gpu.index} gpu={gpu} compact={compact} series={history?.gpus.find((item) => item.index === gpu.index)} />)}
+      {gpus.map((gpu) => <GpuCard key={gpu.index} gpu={gpu} compact={compact} owner={owners?.[gpu.index]} onSelect={onSelect} series={history?.gpus.find((item) => item.index === gpu.index)} />)}
     </div> : <div className="console-empty">no NVIDIA sample</div>}
   </section>
 }

@@ -115,6 +115,14 @@ Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step
 - 卡数自适应: 1-4 卡单列宽行 (22 段电平表), 5-8 卡双列紧凑卡 (12 段), 超过 8 卡双列限高滚动兜底. 无 NVIDIA 样本时显示空态, 不渲染假卡.
 - 历史窗口越长刷新越稀疏 (5s/15s/60s/120s); live 电平表仍随 SSE system 事件实时更新.
 
+## 多任务并行与对比实验
+
+调度层按卡互斥 (`deviceOwner`): 设备集不相交的 run 可并行, 8 卡跑 5 个模型 (2+2+2+1+1) 直接排队即并行; CPU run 全局单槽串行; `max_parallel_runs` (默认 0 = 不限) 可收紧总数. 面板三层呈现:
+
+- **run 矩阵**: 状态条下方全宽矩阵, 每个 active run 一行: 对比勾选 / 状态+名称 (点击聚焦) / 占卡色 chip / step 进度 / 最新 train_loss / best val / mini sparkline. 快照按 `view=recent` 每 5s 轮询.
+- **跨 run 对比**: 勾选 2-5 个 run 后中列切换为 overlay: 每 run 一色, train 实线 / val 点线, x 轴可切 step 或 epoch 对齐 (各 run 关键点并集, 缺失补 null); 下方对比表给出占卡/步数/耗时/latest loss/best val loss/best val acc. `Exit` 回到单 run 面板.
+- **卡归属**: GPU 卡 owner chip 由 `runs[].devices` 推导, 颜色与矩阵/overlay 的 run 色一致 (共享 `run_colors.ts` palette), 点击 chip 聚焦该 run; 无 owner 的卡显示 idle.
+
 ## 日间与夜间主题
 
 顶栏的 Sun/Moon 按钮在日间 (暖纸色) 与夜间 (石墨色) 主题间切换, Overview 与 Workflow editor 共用同一套主题 token, 图表轴色与序列配色随主题重建. 选择保存在浏览器 localStorage (`xdl-dashboard-theme`), 未手动选择时跟随系统 `prefers-color-scheme`; `index.html` 的内联脚本在首帧前应用主题, 避免闪烁.

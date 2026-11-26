@@ -5,18 +5,13 @@ import 'uplot/dist/uPlot.min.css'
 import { api } from './api'
 import type { MetricPoint, MetricSeries, MetricSnapshot, MetricTrend, SampleKind } from './api'
 import { defaultSeries, metricTrends, seriesKey, SERIES_LIMIT, validationStatus } from './run_metrics'
+import { CHART_AXIS, RUN_PALETTE } from './run_colors'
 import type { RunStreamState } from './run_stream'
 import type { Theme } from './theme'
 
 const KIND: Record<SampleKind, string> = { train_step: 'batch', train_epoch: 'epoch mean', validation_epoch: 'validation', legacy: 'historical' }
-const COLORS: Record<Theme, string[]> = {
-  light: ['#ac5031', '#087477', '#4d4a8a', '#507137', '#8b5b15', '#934467', '#39586e', '#696154'],
-  dark: ['#f08a4b', '#4fc3c7', '#a9a3e8', '#9fcf7f', '#e0b45a', '#e88ab0', '#8fc0e8', '#cfc4a8'],
-}
-const AXIS: Record<Theme, { stroke: string; grid: string }> = {
-  light: { stroke: '#756c60', grid: '#ebe7df' },
-  dark: { stroke: '#9aa4b2', grid: '#262d37' },
-}
+const COLORS = RUN_PALETTE
+const AXIS = CHART_AXIS
 const numberFormat = new Intl.NumberFormat('en', { maximumSignificantDigits: 7 })
 
 function scaleFor(name: string): string {

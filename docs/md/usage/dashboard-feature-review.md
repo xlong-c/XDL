@@ -141,6 +141,18 @@ CPU, 内存, 磁盘, 训练进程与 NVIDIA GPU 采样约 2 秒批量刷新, 走
 
 实测: 1/4/8 卡双主题截图无溢出错位; 前端 54 项测试 (含 gpu_telemetry 9 项) 与构建通过; Go 全量测试通过; 浏览器验收夹具在重构后连续通过 (验证 25-59 ms, 预览 ~200 ms, 重连 ~789 ms), 既有类名/testid/aria-label 全部保留.
 
+## 16. 多任务并行: run 矩阵 / 跨 run 对比 / 卡归属
+
+调度层本就按卡互斥支持不相交并行 (CPU 单槽串行, `max_parallel_runs` 默认不限), 缺的是面板呈现. 本轮补三层: 全宽 active run 矩阵 (勾选/占卡 chip/进度/最新 loss/best val/sparkline, 5s 轮询); 勾选 2-5 run 进入跨 run overlay (step/epoch 对齐, 并集补 null, train 实线 val 点线, 对比表); GPU 卡 owner chip 与 run 色同源, 点击聚焦, 空闲卡 idle. 配色单一来源 run_colors.ts (矩阵 chip / owner chip / overlay 序列 / 对比表共用). 默认路径 (未勾选) 渲染不变, 夹具钩子保留 (.run-item 仅在右列队列).
+
+![3 并发 run 矩阵与 8 卡归属 (夜间)](assets/dashboard-review/29-multirun-matrix-dark.png)
+
+![3 run overlay 对比与对比表 (夜间)](assets/dashboard-review/30-multirun-compare-dark.png)
+
+![对比模式日间主题](assets/dashboard-review/30-multirun-compare-light.png)
+
+实测: 8 卡 3 并发 run (2+2+2) 截图核对矩阵/归属/对比同色; 前端 60 项测试 (含 buildOverlay 并集/null/epoch 与 sparkValues 降采样) 与构建通过; 浏览器验收夹具默认路径通过.
+
 ## 已知限制
 
 - 无登录系统, 只允许 loopback/SSH 隧道访问; 公网暴露需外层认证与 TLS.

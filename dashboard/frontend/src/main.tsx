@@ -9,9 +9,12 @@ import { useRunStream } from './run_stream'
 import { applyTheme, initialTheme, Theme } from './theme'
 import { PreviewGallery } from './preview_gallery'
 import { imageArtifacts } from './run_artifacts'
-import { GpuTelemetry } from './gpu_telemetry'
+import { GpuTelemetry, GpuOwner } from './gpu_telemetry'
+import { ACTIVE_STATUSES, COMPARE_LIMIT, RunMatrix } from './run_matrix'
+import { ComparePanel } from './compare_panel'
+import { runColor } from './run_colors'
 
-const ACTIVE = new Set(['queued', 'validating', 'starting', 'running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
+const ACTIVE = ACTIVE_STATUSES
 const LIVE = new Set(['running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
 const STARTUP = ['queued', 'starting', 'validating']
 
@@ -27,6 +30,7 @@ function App() {
   const [notice, setNotice] = useState('')
   const [view, setView] = useState<'overview' | 'workflow'>('overview')
   const [theme, setTheme] = useState<Theme>(initialTheme)
+  const [compareIds, setCompareIds] = useState<string[]>([])
 
   useEffect(() => { applyTheme(theme) }, [theme])
 
@@ -104,6 +108,25 @@ function App() {
   }
 
   const onlineRuns = runs.filter((run) => ACTIVE.has(run.status)).length
+  const activeRuns = runs.filter((run) => ACTIVE.has(run.status))
+  const runColors: Record<string, string> = Object.fromEntries(activeRuns.map((run, index) => [run.id, runColor(index, theme)]))
+  const gpuOwners: Record<number, GpuOwner> = {}
+  for (const run of activeRuns) {
+    for (const device of run.devices ?? []) {
+      gpuOwners[device] = { id: run.id, name: run.config?.name ?? run.template_id, color: runColors[run.id] }
+    }
+  }
+  const compareRuns = activeRuns.filter((run) => compareIds.includes(run.id))
+  const toggleCompare = (id: string) => {
+    setCompareIds((current) => {
+      if (current.includes(id)) return current.filter((item) => item !== id)
+      if (current.length >= COMPARE_LIMIT) {
+        setNotice(`Comparison supports up to ${COMPARE_LIMIT} runs`)
+        return current
+      }
+      return [...current, id]
+    })
+  }
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -127,14 +150,16 @@ function App() {
 
       {view === 'workflow' ? <WorkflowEditor gpus={system.gpus ?? []} onQueued={(run) => { setSelectedId(run.id); refreshRuns() }} onNotice={setNotice} onOpenRuns={() => { setView('overview'); document.getElementById('runs')?.scrollIntoView({ behavior: 'smooth' }) }} onOpenArtifacts={() => { setView('overview'); window.setTimeout(() => document.getElementById('artifacts')?.scrollIntoView({ behavior: 'smooth' }), 0) }} /> : <>
         <ConsoleStatus run={selectedRun} />
+        <RunMatrix runs={runs} compareIds={compareIds} onToggleCompare={toggleCompare} onSelect={setSelectedId} theme={theme} />
         <section className="console-grid">
           <div className="console-col console-left">
-            <GpuTelemetry gpus={system.gpus ?? []} />
+            <GpuTelemetry gpus={system.gpus ?? []} owners={gpuOwners} onSelect={setSelectedId} />
             <HostBox system={system} />
           </div>
           {selectedRun ? <RunPanels key={selectedRun.id} run={selectedRun} template={selectedTemplate}
             applyRunState={applyRunState} refreshRuns={refreshRuns} onAction={runAction}
             runs={runs} selectedId={selectedRun?.id ?? ''} onSelect={setSelectedId} onNew={() => setShowComposer(true)}
+            compareRuns={compareRuns} colors={runColors} onExitCompare={() => setCompareIds([])}
             onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} theme={theme} />
             : <div className="console-col console-center"><EmptyState onNew={() => setShowComposer(true)} /></div>}
         </section>
@@ -196,7 +221,7 @@ function RunHeader({ run, template, onAction, resuming }: { run: Run; template?:
   return <div className="run-header"><div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div><div><div className="eyebrow">{template?.label ?? run.config?.workflow_name ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div><h2>{run.config?.name ?? 'Untitled run'}</h2><div className="run-subline"><span className={`status-word ${run.status}`}>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? ((run.devices ?? []).length > 4 ? `cuda / ${(run.devices ?? []).length} GPUs` : `cuda / ${(run.devices ?? []).map((device) => `GPU ${device}`).join(', ')}`) : 'cpu'}</span><span>epoch {run.last_epoch}</span></div></div></div><div className="run-controls">{run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title="Resume" onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title="Pause at batch boundary" onClick={() => onAction('pause')}><Pause size={16} /></button>}{live && <button className="icon-button control" title="Save checkpoint and pause" onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}{live && <button className="icon-button danger" title="Stop safely" onClick={() => onAction('stop')}><Square size={15} /></button>}{ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title="Kill process" onClick={() => onAction('kill')}><X size={16} /></button>}{['checkpoint_paused', 'stopped'].includes(run.status) && run.checkpoint_path && (!run.total_train_steps || run.last_step < run.total_train_steps) && <button className="button subtle" disabled={resuming} onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> Resume</button>}</div></div>
 }
 
-function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, selectedId, onSelect, onNew, onResume, resuming, theme }: {
+function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, selectedId, onSelect, onNew, compareRuns, colors, onExitCompare, onResume, resuming, theme }: {
   run: Run
   template?: Template
   applyRunState: (event: DashboardEvent) => void
@@ -206,6 +231,9 @@ function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, 
   selectedId: string
   onSelect: (id: string) => void
   onNew: () => void
+  compareRuns: Run[]
+  colors: Record<string, string>
+  onExitCompare: () => void
   onResume: (path: string) => void
   resuming: boolean
   theme: Theme
@@ -216,7 +244,9 @@ function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, 
   return <>
     <div className="console-col console-center">
       <RunHeader run={run} template={template} onAction={onAction} resuming={resuming} />
-      <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} />
+      {compareRuns.length >= 2
+        ? <ComparePanel runs={compareRuns} colors={colors} theme={theme} onExit={onExitCompare} />
+        : <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} />}
     </div>
     <div className="console-col console-right">
       <RunFacts run={run} template={template} />
