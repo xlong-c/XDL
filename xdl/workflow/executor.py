@@ -31,6 +31,7 @@ from xdl.config import (
 )
 from xdl.config.schema import DiagnosticsConfig
 from xdl.config.builder import (
+    build_callbacks,
     build_dataloader,
     build_collate_fn,
     build_dataset,
@@ -41,12 +42,27 @@ from xdl.config.builder import (
     build_scheduler,
     build_transform,
 )
+from xdl.config.errors import CallbackBuildError
 from xdl.config.loss_weighted import WeightedLoss
 from xdl.dataset.split import train_val_split
 
-from .catalog import NodeCatalog, assembly_port_types, load_catalog
+from .callbacks import (
+    callback_nodes,
+    validate_callback_bindings,
+    validate_callback_ports,
+)
+from .catalog import (
+    NodeCatalog,
+    apply_param_defaults,
+    assembly_port_types,
+    check_kind_and_target,
+    load_catalog,
+    validate_params,
+)
 from .errors import (
+    UNKNOWN_TARGET,
     UNSUPPORTED_GRAPH,
+    UNSUPPORTED_PROFILE,
     WorkflowExecutionError,
     WorkflowValidationError,
     error_issue,
@@ -68,6 +84,7 @@ SUPPORTED_KINDS = frozenset(
         "metric",
         "trainer",
         "checkpoint",
+        "callback",
         "identity",
         "compose",
         "merge",
@@ -130,6 +147,7 @@ class WorkflowExecutor:
     ) -> WorkflowRuntimeResult:
         """执行图构建, 返回带拓扑序的结果对象."""
         self._check_supported(snapshot)
+        callback_configs = self._callback_configs(snapshot)
         program = compile_step_graph(snapshot, self.catalog)
         order = snapshot.topological_order()
         port_types = assembly_port_types(snapshot, self.catalog)
@@ -140,10 +158,10 @@ class WorkflowExecutor:
             inputs = _gather_inputs(snapshot, outputs, node_id)
             if node.kind == "trainer":
                 setup = self._build_trainer(
-                    node, inputs, snapshot, system_overrides or {}
+                    node, inputs, snapshot, system_overrides or {}, callback_configs
                 )
                 outputs[node_id] = {"run": setup}
-            elif node.kind == "sink":
+            elif node.kind in {"sink", "callback"}:
                 outputs[node_id] = {}
             else:
                 outputs[node_id] = self._evaluate(snapshot, node, inputs, port_types)
@@ -180,6 +198,59 @@ class WorkflowExecutor:
                     )
                 ]
             )
+
+    def _callback_configs(self, snapshot: WorkflowSnapshot) -> list[dict[str, Any]]:
+        issues = validate_callback_bindings(snapshot) + validate_callback_ports(
+            snapshot
+        )
+        configs: list[dict[str, Any]] = []
+        for node in callback_nodes(snapshot):
+            path = f"nodes/{node.id}/target"
+            kind, target, target_issues = check_kind_and_target(
+                self.catalog,
+                node_id=node.id,
+                kind=node.kind,
+                target=node.target,
+                path=path,
+            )
+            issues.extend(target_issues)
+            if kind is None or target is None:
+                continue
+            if not node.target.startswith("registry:"):
+                issues.append(
+                    error_issue(
+                        UNKNOWN_TARGET,
+                        "训练回调只接受 registry target",
+                        node_id=node.id,
+                        path=path,
+                    )
+                )
+            if snapshot.execution_profile not in kind.profiles:
+                issues.append(
+                    error_issue(
+                        UNSUPPORTED_PROFILE,
+                        "训练回调不支持当前执行 profile",
+                        node_id=node.id,
+                        path=path,
+                    )
+                )
+            issues.extend(
+                validate_params(
+                    target,
+                    node.params,
+                    node_id=node.id,
+                    path_prefix=f"nodes/{node.id}/params",
+                )
+            )
+            configs.append(
+                {
+                    "target": node.target,
+                    "params": apply_param_defaults(target, node.params),
+                }
+            )
+        if issues:
+            raise WorkflowValidationError(issues)
+        return configs
 
     def _evaluate(
         self,
@@ -274,6 +345,7 @@ class WorkflowExecutor:
         inputs: Dict[str, List[Any]],
         snapshot: WorkflowSnapshot,
         system_overrides: Mapping[str, Any],
+        callback_configs: list[dict[str, Any]],
     ) -> TrainSetup:
         params = dict(node.params)
         trainer_params = {
@@ -294,6 +366,13 @@ class WorkflowExecutor:
             checkpoint_params=checkpoint_params,
             system_overrides=system_overrides,
         )
+        try:
+            callbacks = build_callbacks(callback_configs, strict=True)
+        except CallbackBuildError as exc:
+            callback = callback_nodes(snapshot)[exc.index]
+            raise WorkflowExecutionError(
+                f"训练回调节点 {callback.id} ({callback.target}): {exc}"
+            ) from exc
         return TrainSetup(
             model=model,
             train_loader=train_loader,
@@ -302,7 +381,7 @@ class WorkflowExecutor:
             val_loader=_single(inputs, "val_loader"),
             scheduler=_single(inputs, "scheduler"),
             metrics=_build_metrics(snapshot),
-            callbacks=[],
+            callbacks=callbacks,
             trainer=_to_object(merged.trainer, TrainerConfig),
             runtime=_to_object(merged.runtime, RuntimeConfig),
             logging=_to_object(merged.logging, LoggingConfig),

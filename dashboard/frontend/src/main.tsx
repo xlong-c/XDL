@@ -1,8 +1,9 @@
 import { render } from 'preact'
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
-import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, FileText, Gauge, GitBranch, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, Terminal, X } from 'lucide-preact'
+import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, FileText, FolderKanban, FolderOpen, Gauge, GitBranch, GitCompare, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, Terminal, X } from 'lucide-preact'
 import './styles.css'
-import { api, Artifact, DashboardEvent, formatBytes, formatDuration, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
+import { api, Artifact, DashboardEvent, Experiment, formatBytes, formatDuration, Project, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
+import { ScriptInspector } from './script_inspector'
 import { WorkflowEditor } from './workflow_editor'
 import { RunMetricsPanel } from './run_metrics_panel'
 import { useRunStream } from './run_stream'
@@ -15,12 +16,52 @@ import { ComparePanel } from './compare_panel'
 import { runColor } from './run_colors'
 import { RunArchive } from './run_archive'
 import { HostSignals } from './host_signals'
+import { CompareWorkspace, defaultCompareSelection, reconcileCompareSelection, WORKSPACE_LIMIT } from './compare_workspace'
+import { ProjectPicker } from './project_picker'
+import { ProjectWorkbench } from './project_workbench'
+import { I18nContext, initialLanguage, Language, LANGUAGE_STORAGE_KEY, launcherLabel, statusLabel, templateFieldLabel, templateLabel, translate, useI18n } from './i18n'
 
 const ACTIVE = ACTIVE_STATUSES
 const LIVE = new Set(['running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
 const STARTUP = ['queued', 'starting', 'validating']
+const WORKSPACE_STORAGE_PREFIX = 'xdl.dashboard.compare.'
+
+function storedWorkspaceSelection(projectId: string, runs: Run[]): string[] {
+  const raw = window.localStorage.getItem(`${WORKSPACE_STORAGE_PREFIX}${projectId}`)
+  if (raw !== null) {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        const ids = parsed.filter((id): id is string => typeof id === 'string')
+        const valid = reconcileCompareSelection(runs, ids, WORKSPACE_LIMIT)
+        if (valid.length || ids.length === 0) return valid
+      }
+    } catch {
+      // Corrupted or stale storage falls back to a fresh default selection.
+    }
+  }
+  return defaultCompareSelection(runs, WORKSPACE_LIMIT)
+}
 
 function App() {
+  const [language, setLanguage] = useState<Language>(initialLanguage)
+  useEffect(() => {
+    document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en'
+    try {
+      window.localStorage.setItem(LANGUAGE_STORAGE_KEY, language)
+    } catch {
+      // Persistence is best-effort; the visible language still applies.
+    }
+  }, [language])
+  const languageRef = useRef(language)
+  languageRef.current = language
+  const l = useCallback((en: string, zh: string) => translate(languageRef.current, en, zh), [])
+  const value = { language, setLanguage, l }
+  return <I18nContext.Provider value={value}><Dashboard /></I18nContext.Provider>
+}
+
+function Dashboard() {
+  const { l, language, setLanguage } = useI18n()
   const [templates, setTemplates] = useState<Template[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [selectedId, setSelectedId] = useState<string>('')
@@ -28,38 +69,97 @@ function App() {
   const resumeRequest = useRef(false)
   const [system, setSystem] = useState<SystemSnapshot>({})
   const [showComposer, setShowComposer] = useState(false)
+  const composerOpening = useRef(false)
+  const [catalogError, setCatalogError] = useState('')
   const [systemOnline, setSystemOnline] = useState(false)
   const [notice, setNotice] = useState('')
-  const [view, setView] = useState<'overview' | 'workflow' | 'archive' | 'host'>('overview')
+  const [view, setView] = useState<'overview' | 'projects' | 'scripts' | 'workflow' | 'archive' | 'host' | 'compare'>('overview')
+  const [entry, setEntry] = useState('')
   const [theme, setTheme] = useState<Theme>(initialTheme)
   const [compareIds, setCompareIds] = useState<string[]>([])
+  const [workspaceIds, setWorkspaceIds] = useState<string[]>([])
+  const workspaceLoaded = useRef('')
+  const [projects, setProjects] = useState<Project[]>([])
+  const [projectId, setProjectId] = useState<string>(() => window.localStorage.getItem('xdl.current.project') ?? '')
+  const [experiment, setExperiment] = useState<Experiment | null>(null)
+  const [showProjectPicker, setShowProjectPicker] = useState(false)
 
   useEffect(() => { applyTheme(theme) }, [theme])
 
+  const currentProject = projects.find((project) => project.id === projectId) ?? projects[0]
   const selectedRun = runs.find((run) => run.id === selectedId) ?? runs[0]
   const selectedTemplate = templates.find((template) => template.id === selectedRun?.template_id)
 
   const refreshRuns = useCallback(async () => {
+    if (!currentProject?.id) return
     try {
-      const response = await api.runs()
+      const response = await api.runs(currentProject.id)
       setRuns(response.runs)
       setSelectedId((current) => current || response.runs[0]?.id || '')
+      if (workspaceLoaded.current !== currentProject.id) {
+        workspaceLoaded.current = currentProject.id
+        setWorkspaceIds(storedWorkspaceSelection(currentProject.id, response.runs))
+      }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Unable to load runs')
+      setNotice(error instanceof Error ? error.message : l('Unable to load runs', '无法加载运行记录'))
     }
-  }, [])
+  }, [currentProject?.id])
+
+  const openComposer = async () => {
+    if (composerOpening.current) return
+    composerOpening.current = true
+    try {
+      const response = await api.templates()
+      setTemplates(response.templates)
+      setCatalogError(response.reload_error ?? '')
+      setShowComposer(true)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : l('Unable to load templates', '无法加载模板'))
+    } finally {
+      composerOpening.current = false
+    }
+  }
 
   useEffect(() => {
-    Promise.all([api.templates(), api.runs(), api.system()]).then(([templateResponse, runResponse, systemResponse]) => {
-      setTemplates(templateResponse.templates)
-      setRuns(runResponse.runs)
-      setSelectedId(runResponse.runs[0]?.id ?? '')
+    let mounted = true
+    api.templates().then((response) => {
+      if (mounted) setTemplates((current) => current.length ? current : response.templates)
+    }).catch(() => { /* Opening the composer retries and displays any request error. */ })
+    api.system().then((systemResponse) => {
       setSystem(systemResponse.sample)
       setSystemOnline(true)
-    }).catch((error) => setNotice(error instanceof Error ? error.message : 'Unable to connect'))
+    }).catch((error) => setNotice(error instanceof Error ? error.message : l('Unable to connect', '无法连接服务')))
+    api.projects().then((response) => {
+      if (!mounted) return
+      setProjects(response.projects)
+      if (response.projects.length === 1 && response.projects[0].default) {
+        const only = response.projects[0]
+        if (only.experiment_count === 0 && only.run_count === 0 && !window.localStorage.getItem('xdl.current.project')) {
+          setShowProjectPicker(true)
+        }
+      }
+      setProjectId((current) => {
+        if (response.projects.some((project) => project.id === current)) return current
+        const stored = window.localStorage.getItem('xdl.current.project')
+        if (stored && response.projects.some((project) => project.id === stored)) return stored
+        return response.projects.find((project) => project.default)?.id ?? response.projects[0]?.id ?? ''
+      })
+    }).catch((error) => setNotice(error instanceof Error ? error.message : l('Unable to load projects', '无法加载项目列表')))
     const timer = window.setInterval(refreshRuns, 3000)
-    return () => window.clearInterval(timer)
+    return () => { mounted = false; window.clearInterval(timer) }
   }, [refreshRuns])
+
+  useEffect(() => {
+    if (!currentProject?.id) return
+    window.localStorage.setItem('xdl.current.project', currentProject.id)
+    setRuns([])
+    setSelectedId('')
+    setExperiment(null)
+    setCompareIds([])
+    setWorkspaceIds([])
+    workspaceLoaded.current = ''
+    void refreshRuns()
+  }, [currentProject?.id])
 
   useEffect(() => {
     const source = subscribe('/api/system/stream', {
@@ -93,14 +193,14 @@ function App() {
     }
     try {
       const payload = checkpoint ? { resume_checkpoint: checkpoint } : undefined
-      const response = await api.action(selectedRun.id, action, payload) as Partial<Run>
+      const response = await api.action(selectedRun.id, action, payload, currentProject?.id) as Partial<Run>
       if (action === 'resume-from-checkpoint' && typeof response.id === 'string') {
         setRuns((current) => [response as Run, ...current.filter((run) => run.id !== response.id)])
         setSelectedId(response.id)
       }
       await refreshRuns()
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Action rejected')
+      setNotice(error instanceof Error ? error.message : l('Action rejected', '操作被拒绝'))
     } finally {
       if (restoring) {
         resumeRequest.current = false
@@ -123,51 +223,117 @@ function App() {
     setCompareIds((current) => {
       if (current.includes(id)) return current.filter((item) => item !== id)
       if (current.length >= COMPARE_LIMIT) {
-        setNotice(`Comparison supports up to ${COMPARE_LIMIT} runs`)
+        setNotice(l(`Comparison supports up to ${COMPARE_LIMIT} runs`, `最多支持对比 ${COMPARE_LIMIT} 条运行`))
         return current
       }
       return [...current, id]
     })
   }
+  const changeWorkspaceIds = (ids: string[]) => {
+    setWorkspaceIds(ids)
+    if (currentProject?.id) window.localStorage.setItem(`${WORKSPACE_STORAGE_PREFIX}${currentProject.id}`, JSON.stringify(ids))
+  }
+
+  const selectProject = (project: Project) => {
+    window.localStorage.setItem('xdl.current.project', project.id)
+    setProjectId(project.id)
+    setShowProjectPicker(false)
+  }
+
+  const projectCreated = (project: Project) => {
+    setProjects((current) => current.some((item) => item.id === project.id)
+      ? current.map((item) => item.id === project.id ? project : item)
+      : [...current, project])
+    selectProject(project)
+    setView('projects')
+  }
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand-mark"><span className="brand-glyph">X</span><div><strong>XDL</strong><small>training observatory</small></div></div>
+      <div className="brand-mark"><span className="brand-glyph">X</span><div><strong>XDL</strong><small>{l('training observatory', '训练观测台')}</small></div></div>
       <nav className="side-nav">
-        <button className={`nav-item ${view === 'overview' ? 'active' : ''}`} onClick={() => setView('overview')}><Gauge size={16} /> Overview <span className="nav-count">{onlineRuns}</span></button>
-        <button className={`nav-item ${view === 'workflow' ? 'active' : ''}`} onClick={() => setView('workflow')}><GitBranch size={16} /> Workflow editor <span className="nav-count muted">{view === 'workflow' ? 'ON' : ''}</span></button>
-        <button className={`nav-item ${view === 'archive' ? 'active' : ''}`} onClick={() => setView('archive')}><Layers3 size={16} /> Run archive <span className="nav-count muted">{runs.length}</span></button>
-        <button className={`nav-item ${view === 'host' ? 'active' : ''}`} onClick={() => setView('host')}><Activity size={16} /> Host signals <span className={`signal-dot ${systemOnline ? 'online' : ''}`} /></button>
+        <button className={`nav-item ${view === 'overview' ? 'active' : ''}`} onClick={() => setView('overview')}><Gauge size={16} /> {l('Overview', '概览')} <span className="nav-count">{onlineRuns}</span></button>
+        <button className={`nav-item ${view === 'projects' ? 'active' : ''}`} aria-current={view === 'projects' ? 'page' : undefined} onClick={() => setView('projects')}><FolderKanban size={16} /> {l('Projects', '项目')} <span className="nav-count muted">{projects.length || ''}</span></button>
+        <button className={`nav-item ${view === 'scripts' ? 'active' : ''}`} aria-current={view === 'scripts' ? 'page' : undefined} onClick={() => {setEntry(''); setView('scripts')}}><GitBranch size={16} /> {l('Training scripts', '训练脚本')}</button>
+        <button className={`nav-item ${view === 'compare' ? 'active' : ''}`} onClick={() => setView('compare')}><GitCompare size={16} /> {l('Compare', '对比')} <span className="nav-count muted">{workspaceIds.length || ''}</span></button>
+        <button className={`nav-item ${view === 'archive' ? 'active' : ''}`} onClick={() => setView('archive')}><Layers3 size={16} /> {l('Run archive', '运行归档')} <span className="nav-count muted">{runs.length}</span></button>
+        <button className={`nav-item ${view === 'host' ? 'active' : ''}`} onClick={() => setView('host')}><Activity size={16} /> {l('Host signals', '主机信号')} <span className={`signal-dot ${systemOnline ? 'online' : ''}`} /></button>
       </nav>
-      <div className="sidebar-footer"><div className="tiny-label">CONTROL PLANE</div><div className="ssh-line"><span className="signal-dot online" /> loopback / SSH</div><div className="version">dashboard 0.1 / xdl runtime</div></div>
+      <div className="sidebar-footer"><div className="tiny-label">{l('CONTROL PLANE', '控制平面')}</div><div className="ssh-line"><span className="signal-dot online" /> {l('loopback / SSH', '本机回环 / SSH')}</div><div className="version">{l('dashboard 0.1 / xdl runtime', 'dashboard 0.1 / xdl 运行时')}</div></div>
     </aside>
 
-    <main className={`main-content ${view === 'workflow' ? 'workflow-view' : 'console'}`} id={view === 'workflow' ? 'workflow' : view}>
+    <main className="main-content console" id={view}>
       <header className="topbar">
-        <div>{view === 'workflow' ? <><div className="eyebrow">WORKFLOW BUILDER</div><h1>Blank canvas <span className="slash">/</span> training graph</h1></> : view === 'archive' ? <><div className="eyebrow">RUN ARCHIVE</div><h1>All runs <span className="slash">/</span> history</h1></> : view === 'host' ? <><div className="eyebrow">HOST TELEMETRY</div><h1>Host signals <span className="slash">/</span> live + history</h1></> : <><div className="eyebrow">LOCAL TRAINING CONTROL</div><h1>Run room <span className="slash">/</span> overview</h1></>}</div>
-        <div className="top-actions"><button className="icon-button" title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}</button><div className="clock-chip"><span className="signal-dot online" />{systemOnline ? 'LIVE TELEMETRY' : 'CONNECTING'}</div><button className="button subtle mobile-view-toggle" onClick={() => setView(view === 'workflow' ? 'overview' : 'workflow')}>{view === 'workflow' ? <><Gauge size={15} /> Monitor</> : <><GitBranch size={15} /> Workflow</>}</button>{view === 'workflow' ? <button className="button subtle" onClick={() => setView('overview')}><Gauge size={15} /> Open monitor</button> : <button className="button primary" onClick={() => setShowComposer(true)}><Plus size={16} /> New run</button>}</div>
+        <div>{view === 'scripts' ? <><div className="eyebrow">{l('TRAINING INSPECTOR', '训练检查器')}</div><h1>{currentProject?.name} <span className="slash">/</span> {l('Training scripts', '训练脚本')}</h1></> : view === 'projects' ? <><div className="eyebrow">{l('PROJECT WORKBENCH', '项目工作台')}</div><h1>{currentProject?.name ?? l('Projects', '项目')} <span className="slash">/</span> {l('experiments', '实验')}</h1></> : view === 'workflow' ? <><div className="eyebrow">{l('WORKFLOW BUILDER', '工作流构建器')}</div><h1>{experiment?.name ?? l('Blank canvas', '空白画布')} <span className="slash">/</span> {l('training graph', '训练图')}</h1></> : view === 'compare' ? <><div className="eyebrow">{l('EXPERIMENT COMPARISON', '实验对比')}</div><h1>{l('Compare', '对比')} <span className="slash">/</span> {l('recorded metrics', '已记录指标')}</h1></> : view === 'archive' ? <><div className="eyebrow">{l('RUN ARCHIVE', '运行归档')}</div><h1>{l('All runs', '全部运行')} <span className="slash">/</span> {l('history', '历史')}</h1></> : view === 'host' ? <><div className="eyebrow">{l('HOST TELEMETRY', '主机遥测')}</div><h1>{l('Host signals', '主机信号')} <span className="slash">/</span> {l('live + history', '实时 + 历史')}</h1></> : <><div className="eyebrow">{l('LOCAL TRAINING CONTROL', '本地训练控制')}</div><h1>{l('Run room', '运行室')} <span className="slash">/</span> {l('overview', '概览')}</h1></>}</div>
+        <div className="top-actions">
+          <button type="button" className="project-chip" onClick={() => setShowProjectPicker(true)} title={currentProject?.project_root ?? l('Select project', '选择项目')}>
+            <FolderKanban size={15} />
+            <span><strong>{currentProject?.name ?? l('Select project', '选择项目')}</strong><small>{experiment?.name ?? (currentProject ? l('No experiment selected', '未选择实验') : l('Create or open a project', '新建或打开项目'))}</small></span>
+            <ChevronRight size={14} />
+          </button>
+          <button className="icon-button" title={theme === 'dark' ? l('Switch to light theme', '切换到浅色主题') : l('Switch to dark theme', '切换到深色主题')} aria-label={theme === 'dark' ? l('Switch to light theme', '切换到浅色主题') : l('Switch to dark theme', '切换到深色主题')} aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+          <button type="button" className="lang-toggle" title={l('Switch to Chinese', '切换到英文')} aria-label={l('Switch language to Chinese', '切换界面语言为英文')} onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}>
+            <span className={language === 'zh' ? 'active' : ''}>中</span><i>/</i><span className={language === 'en' ? 'active' : ''}>EN</span>
+          </button>
+          <div className="clock-chip"><span className="signal-dot online" />{systemOnline ? l('LIVE TELEMETRY', '实时遥测') : l('CONNECTING', '连接中')}</div>
+          {view === 'workflow' ? <>
+            <button className="button subtle" onClick={() => setView('overview')}><Gauge size={15} /> {l('Open monitor', '打开监控')}</button>
+            {selectedRun && <button className="button subtle" onClick={() => {
+              setView('overview')
+              requestAnimationFrame(() => document.getElementById('artifacts')?.scrollIntoView({ behavior: 'smooth' }))
+            }}>{l('Artifacts', '产物')}</button>}
+          </> : <>
+            <button className="button subtle mobile-view-toggle" onClick={() => {setEntry(''); setView('scripts')}}><GitBranch size={15} /> {l('Training scripts', '训练脚本')}</button>
+            <button className="button primary" onClick={openComposer}><Plus size={16} /> {l('New run', '新建运行')}</button>
+          </>}
+        </div>
       </header>
 
-      {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title="Dismiss" onClick={() => setNotice('')}><X size={15} /></button></div>}
+      {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title={l('Dismiss', '关闭')} onClick={() => setNotice('')}><X size={15} /></button></div>}
 
-      {view === 'workflow' ? <WorkflowEditor gpus={system.gpus ?? []} onQueued={(run) => { setSelectedId(run.id); refreshRuns() }} onNotice={setNotice} onOpenRuns={() => { setView('overview'); document.getElementById('runs')?.scrollIntoView({ behavior: 'smooth' }) }} onOpenArtifacts={() => { setView('overview'); window.setTimeout(() => document.getElementById('artifacts')?.scrollIntoView({ behavior: 'smooth' }), 0) }} /> : view === 'archive' ? <RunArchive runs={runs} onOpen={(id) => { setSelectedId(id); setView('overview') }} /> : view === 'host' ? <HostSignals system={system} online={systemOnline} /> : <>
+      {view === 'projects' ? (currentProject
+        ? <ProjectWorkbench
+          project={currentProject}
+          experiment={experiment}
+          onSelectExperiment={setExperiment}
+          onScript={(path) => {setEntry(path); setView('scripts')}}
+          onOpenGraph={() => setView('workflow')}
+          onOpenRun={(id) => { setSelectedId(id); setView('overview') }}
+          onNotice={setNotice}
+        />
+        : <ProjectOnboarding onOpen={() => setShowProjectPicker(true)} />)
+        : view === 'scripts' ? (currentProject ? <ScriptInspector key={currentProject.id} project={currentProject} initialPath={entry} experiment={experiment} runs={runs} gpus={system.gpus ?? []} onRun={(id) => {setSelectedId(id); void refreshRuns(); setView('overview')}} /> : <ProjectOnboarding onOpen={() => setShowProjectPicker(true)} />)
+        : view === 'workflow' ? <WorkflowEditor
+          gpus={system.gpus ?? []}
+          onQueued={(run) => { setSelectedId(run.id); refreshRuns() }}
+          onNotice={setNotice}
+          scope={currentProject ? { projectId: currentProject.id, experimentId: experiment?.id, revision: experiment?.revision } : undefined}
+          initialSnapshot={experiment?.workflow}
+          onExperimentSaved={setExperiment}
+        /> : view === 'compare' ? <CompareWorkspace key={currentProject?.id ?? 'none'} runs={runs} selectedIds={workspaceIds} onSelectedChange={changeWorkspaceIds} theme={theme} onNotice={setNotice} projectId={currentProject?.id} /> : view === 'archive' ? <RunArchive runs={runs} onOpen={(id) => { setSelectedId(id); setView('overview') }} /> : view === 'host' ? <HostSignals system={system} online={systemOnline} /> : <>
         <ConsoleStatus run={selectedRun} />
-        <RunMatrix runs={runs} compareIds={compareIds} onToggleCompare={toggleCompare} onSelect={setSelectedId} theme={theme} />
+        <RunMatrix runs={runs} compareIds={compareIds} onToggleCompare={toggleCompare} onSelect={setSelectedId} theme={theme} projectId={currentProject?.id} />
         <section className="console-grid">
-          <div className="console-col console-left">
-            <GpuTelemetry gpus={system.gpus ?? []} owners={gpuOwners} onSelect={setSelectedId} />
-            <HostBox system={system} />
-          </div>
           {selectedRun ? <RunPanels key={selectedRun.id} run={selectedRun} template={selectedTemplate}
             applyRunState={applyRunState} refreshRuns={refreshRuns} onAction={runAction}
-            runs={runs} selectedId={selectedRun?.id ?? ''} onSelect={setSelectedId} onNew={() => setShowComposer(true)}
-            compareRuns={compareRuns} colors={runColors} onExitCompare={() => setCompareIds([])}
-            onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} theme={theme} />
-            : <div className="console-col console-center"><EmptyState onNew={() => setShowComposer(true)} /></div>}
+            runs={runs} selectedId={selectedRun?.id ?? ''} onSelect={setSelectedId} onNew={openComposer}
+            compareRuns={compareRuns} colors={runColors} onExitCompare={() => setCompareIds([])} onOpenWorkspace={() => { changeWorkspaceIds(reconcileCompareSelection(runs, compareIds, WORKSPACE_LIMIT)); setView('compare') }}
+            onResume={(path) => runAction('resume-from-checkpoint', path)} resuming={resuming} theme={theme} projectId={currentProject?.id}
+            system={system} gpuOwners={gpuOwners} />
+            : <div className="console-primary">
+              <div className="console-col console-left">
+                <GpuTelemetry gpus={system.gpus ?? []} owners={gpuOwners} onSelect={setSelectedId} />
+                <HostBox system={system} />
+              </div>
+              <div className="console-col console-center"><EmptyState onNew={openComposer} /></div>
+            </div>}
         </section>
       </>}
     </main>
-    {showComposer && <RunComposer templates={templates} gpus={system.gpus ?? []} onClose={() => setShowComposer(false)} onCreated={(run) => { setShowComposer(false); setSelectedId(run.id); refreshRuns() }} onError={setNotice} />}
+    {showProjectPicker && <ProjectPicker projects={projects} onClose={() => setShowProjectPicker(false)} onCreated={projectCreated} onNotice={setNotice} />}
+    {showComposer && <RunComposer templates={templates} catalogError={catalogError} gpus={system.gpus ?? []} projectId={currentProject?.id} experimentId={experiment?.id} onClose={() => setShowComposer(false)} onCreated={(run) => { setShowComposer(false); setSelectedId(run.id); refreshRuns() }} />}
   </div>
 }
 
@@ -178,52 +344,83 @@ function formatEta(seconds: number): string {
 }
 
 function ConsoleStatus({ run }: { run?: Run }) {
-  if (!run) return <div className="console-status"><span className="cs-seg cs-brand">XDL ▸ RUN-ROOM</span><span className="cs-seg">no run selected</span><span className="cs-grow" /></div>
+  const { l, language } = useI18n()
+  const brand = l('XDL ▸ RUN-ROOM', 'XDL ▸ 运行室')
+  if (!run) return <div className="console-status"><span className="cs-seg cs-brand">{brand}</span><span className="cs-seg">{l('no run selected', '未选择运行')}</span><span className="cs-grow" /></div>
   const total = run.total_train_steps ?? 0
   const progress = total > 0 ? Math.min(1, Math.max(0, run.last_step / total)) : run.status === 'succeeded' ? 1 : 0
+  const stepText = `${run.last_step.toLocaleString()}${total > 0 ? `/${total.toLocaleString()}` : ''}`
   let eta = ''
   if (run.status === 'running' && total > 0 && run.started_at && progress > 0.005) {
     const elapsed = (Date.now() - Date.parse(run.started_at)) / 1000
     eta = formatEta(elapsed * (1 - progress) / progress)
   }
   return <div className="console-status">
-    <span className="cs-seg cs-brand">XDL ▸ RUN-ROOM</span>
+    <span className="cs-seg cs-brand">{brand}</span>
     <span className="cs-seg cs-run">{run.config?.name ?? run.config?.workflow_name ?? run.template_id}</span>
-    <span className={`cs-seg cs-state ${run.status}`}>[{run.status.replaceAll('_', ' ')}]</span>
-    <span className="cs-seg">epoch {run.last_epoch} · step {run.last_step.toLocaleString()}{total > 0 ? `/${total.toLocaleString()}` : ''}</span>
+    <span className={`cs-seg cs-state ${run.status}`}>[{statusLabel(run.status, language)}]</span>
+    <span className="cs-seg">{l(`epoch ${run.last_epoch} · step ${stepText}`, `轮次 ${run.last_epoch} · 步数 ${stepText}`)}</span>
     {total > 0 && <span className="cs-seg cs-progress" title={`${(progress * 100).toFixed(1)}%`}><i style={{ width: `${progress * 100}%` }} /></span>}
-    <span className="cs-seg">{(run.devices ?? []).length ? `${(run.devices ?? []).length}×GPU` : 'cpu'}</span>
-    {eta && <span className="cs-seg">ETA {eta}</span>}
+    <span className="cs-seg">{(run.devices ?? []).length ? `${(run.devices ?? []).length}×GPU` : l('cpu', 'CPU')}</span>
+    {eta && <span className="cs-seg">{l(`ETA ${eta}`, `预计 ${eta}`)}</span>}
     <span className="cs-grow" />
-    <span className="cs-seg">{run.launcher}</span>
+    <span className="cs-seg">{launcherLabel(run.launcher, language)}</span>
   </div>
 }
 
 function HostBox({ system }: { system: SystemSnapshot }) {
+  const { l } = useI18n()
   return <section className="console-box host-box" id="system" aria-label="Host signals">
-    <div className="box-title"><span>HOST</span><span className="box-aux">live</span></div>
+    <div className="box-title"><span>{l('HOST', '主机')}</span><span className="box-aux">{l('live', '实时')}</span></div>
     <div className="host-kv"><span>CPU</span><b>{Math.round(system.cpu_percent ?? 0)}%</b></div>
-    <div className="host-kv"><span>RAM</span><b>{system.memory ? `${formatBytes(system.memory.used)} / ${formatBytes(system.memory.total)}` : '—'}</b></div>
-    <div className="host-kv"><span>DISK</span><b>{system.disk ? `${formatBytes(system.disk.free)} free` : '—'}</b></div>
-    <div className="host-kv"><span>PROC</span><b>{system.processes ? `${system.processes.count} · ${Math.round(system.processes.cpu_percent)}% cpu` : '—'}</b></div>
+    <div className="host-kv"><span>{l('RAM', '内存')}</span><b>{system.memory ? `${formatBytes(system.memory.used)} / ${formatBytes(system.memory.total)}` : '—'}</b></div>
+    <div className="host-kv"><span>{l('DISK', '磁盘')}</span><b>{system.disk ? l(`${formatBytes(system.disk.free)} free`, `${formatBytes(system.disk.free)} 可用`) : '—'}</b></div>
+    <div className="host-kv"><span>{l('PROC', '进程')}</span><b>{system.processes ? `${system.processes.count} · ${Math.round(system.processes.cpu_percent)}% CPU` : '—'}</b></div>
   </section>
 }
 
 function RunRail({ runs, selectedId, onSelect, onNew }: { runs: Run[]; selectedId: string; onSelect: (id: string) => void; onNew: () => void }) {
+  const { l, language } = useI18n()
   const progress = (run: Run) => {
     const total = run.total_train_steps
     if (total && total > 0) return Math.min(100, Math.max(0, run.last_step / total * 100))
     return run.status === 'succeeded' ? 100 : 0
   }
-  return <aside className="run-rail" id="runs"><div className="rail-head"><div><div className="eyebrow">WORK QUEUE</div><h2>Runs</h2></div><button className="icon-button accent" title="Create a new run" onClick={onNew}><ListPlus size={17} /></button></div><div className="run-filter"><span>ALL RUNS</span><span>{runs.length.toString().padStart(2, '0')}</span></div><div className="run-list">{runs.length ? runs.map((run) => <button className={`run-item ${run.id === selectedId ? 'selected' : ''}`} key={run.id} onClick={() => onSelect(run.id)}><div className="run-item-top"><span className={`status-marker ${run.status}`} /><strong>{run.config?.workflow_name ?? run.config?.name ?? run.template_id}{run.parent_run_id ? ` · resume ${run.parent_run_id.slice(0, 6)}` : ''}</strong><ChevronRight size={14} /></div><div className="run-item-meta"><span>{run.status.replaceAll('_', ' ')}</span><span>{run.last_step} steps / epoch {run.last_epoch}</span></div><div className="run-progress"><span style={{ width: `${progress(run)}%` }} /></div></button>) : <div className="empty-list">No runs yet</div>}</div><button className="rail-new" onClick={onNew}><Plus size={15} /> queue a run</button></aside>
+  return <aside className="run-rail" id="runs">
+    <div className="rail-head"><div><div className="eyebrow">{l('WORK QUEUE', '工作队列')}</div><h2>{l('Runs', '运行')}</h2></div><button className="icon-button accent" title={l('Create a new run', '新建运行')} onClick={onNew}><ListPlus size={17} /></button></div>
+    <div className="run-filter"><span>{l('ALL RUNS', '全部运行')}</span><span>{runs.length.toString().padStart(2, '0')}</span></div>
+    <div className="run-list">{runs.length ? runs.map((run) => <button className={`run-item ${run.id === selectedId ? 'selected' : ''}`} key={run.id} onClick={() => onSelect(run.id)}>
+      <div className="run-item-top"><span className={`status-marker ${run.status}`} /><strong>{run.config?.workflow_name ?? run.config?.name ?? run.template_id}{run.parent_run_id ? l(` · resume ${run.parent_run_id.slice(0, 6)}`, ` · 续训 ${run.parent_run_id.slice(0, 6)}`) : ''}</strong><ChevronRight size={14} /></div>
+      <div className="run-item-meta"><span>{statusLabel(run.status, language)}</span><span>{l(`${run.last_step} steps / epoch ${run.last_epoch}`, `${run.last_step} 步 / 第 ${run.last_epoch} 轮`)}</span></div>
+      <div className="run-progress"><span style={{ width: `${progress(run)}%` }} /></div>
+    </button>) : <div className="empty-list">{l('No runs yet', '暂无运行记录')}</div>}</div>
+    <button className="rail-new" onClick={onNew}><Plus size={15} /> {l('queue a run', '排队新运行')}</button>
+  </aside>
 }
 
 function RunHeader({ run, template, onAction, resuming }: { run: Run; template?: Template; onAction: (action: string) => void; resuming: boolean }) {
+  const { l, language } = useI18n()
   const live = LIVE.has(run.status)
-  return <div className="run-header"><div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div><div><div className="eyebrow">{template?.label ?? run.config?.workflow_name ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div><h2>{run.config?.name ?? 'Untitled run'}</h2><div className="run-subline"><span className={`status-word ${run.status}`}>{run.status.replaceAll('_', ' ')}</span><span>{(run.devices ?? []).length ? ((run.devices ?? []).length > 4 ? `cuda / ${(run.devices ?? []).length} GPUs` : `cuda / ${(run.devices ?? []).map((device) => `GPU ${device}`).join(', ')}`) : 'cpu'}</span><span>epoch {run.last_epoch}</span></div></div></div><div className="run-controls">{run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title="Resume" onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title="Pause at batch boundary" onClick={() => onAction('pause')}><Pause size={16} /></button>}{live && <button className="icon-button control" title="Save checkpoint and pause" onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}{live && <button className="icon-button danger" title="Stop safely" onClick={() => onAction('stop')}><Square size={15} /></button>}{ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title="Kill process" onClick={() => onAction('kill')}><X size={16} /></button>}{['checkpoint_paused', 'stopped'].includes(run.status) && run.checkpoint_path && (!run.total_train_steps || run.last_step < run.total_train_steps) && <button className="button subtle" disabled={resuming} onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> Resume</button>}</div></div>
+  const devices = run.devices ?? []
+  const deviceText = devices.length ? (devices.length > 4 ? `cuda / ${devices.length} GPUs` : `cuda / ${devices.map((device) => `GPU ${device}`).join(', ')}`) : l('cpu', 'CPU')
+  return <div className="run-header">
+    <div className="run-title"><div className={`large-status ${run.status}`}><span className="status-marker" /></div>
+      <div><div className="eyebrow">{(template ? templateLabel(template.id, template.label, language) : undefined) ?? run.config?.workflow_name ?? run.config?.script_path ?? run.template_id} <span className="bullet">•</span> {run.id.slice(0, 12)}</div>
+        <h2>{run.config?.name ?? l('Untitled run', '未命名运行')}</h2>
+        <div className="run-subline"><span className={`status-word ${run.status}`}>{statusLabel(run.status, language)}</span><span>{deviceText}</span><span>{l(`epoch ${run.last_epoch}`, `第 ${run.last_epoch} 轮`)}</span></div>
+      </div>
+    </div>
+    <div className="run-controls">
+      {run.status === 'paused' || run.status === 'pause_requested' ? <button className="icon-button control" title={l('Resume', '继续训练')} onClick={() => onAction('resume')}><Play size={16} /></button> : live && <button className="icon-button control" title={l('Pause at batch boundary', '在批次边界暂停')} onClick={() => onAction('pause')}><Pause size={16} /></button>}
+      {live && !run.config?.script_path && <button className="icon-button control" title={l('Save checkpoint and pause', '保存检查点并暂停')} onClick={() => onAction('checkpoint-pause')}><Save size={16} /></button>}
+      {live && <button className="icon-button danger" title={l('Stop safely', '安全停止')} onClick={() => onAction('stop')}><Square size={15} /></button>}
+      {ACTIVE.has(run.status) && run.status !== 'queued' && <button className="icon-button danger" title={l('Kill process', '强制终止进程')} onClick={() => onAction('kill')}><X size={16} /></button>}
+      {!run.config?.script_path && ['checkpoint_paused', 'stopped'].includes(run.status) && run.checkpoint_path && (!run.total_train_steps || run.last_step < run.total_train_steps) && <button className="button subtle" disabled={resuming} onClick={() => onAction('resume-from-checkpoint')}><RotateCcw size={15} /> {l('Resume', '恢复训练')}</button>}
+    </div>
+  </div>
 }
 
-function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, selectedId, onSelect, onNew, compareRuns, colors, onExitCompare, onResume, resuming, theme }: {
+function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, selectedId, onSelect, onNew, compareRuns, colors, onExitCompare, onOpenWorkspace, onResume, resuming, theme, projectId, system, gpuOwners }: {
   run: Run
   template?: Template
   applyRunState: (event: DashboardEvent) => void
@@ -236,43 +433,72 @@ function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, 
   compareRuns: Run[]
   colors: Record<string, string>
   onExitCompare: () => void
+  onOpenWorkspace: () => void
   onResume: (path: string) => void
   resuming: boolean
   theme: Theme
+  projectId?: string
+  system: SystemSnapshot
+  gpuOwners: Record<number, GpuOwner>
 }) {
   const [revision, setRevision] = useState(0)
   const refreshArtifacts = useCallback(() => setRevision((current) => current + 1), [])
-  const stream = useRunStream(run.id, applyRunState, refreshRuns, refreshArtifacts)
+  const stream = useRunStream(run.id, applyRunState, refreshRuns, refreshArtifacts, projectId)
   return <>
-    <div className="console-col console-center">
-      <RunHeader run={run} template={template} onAction={onAction} resuming={resuming} />
-      {compareRuns.length >= 2
-        ? <ComparePanel runs={compareRuns} colors={colors} theme={theme} onExit={onExitCompare} />
-        : <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} />}
+    <div className="console-primary">
+      <div className="console-col console-left">
+        <GpuTelemetry gpus={system.gpus ?? []} owners={gpuOwners} onSelect={onSelect} />
+        <HostBox system={system} />
+      </div>
+      <div className="console-col console-center">
+        <RunHeader run={run} template={template} onAction={onAction} resuming={resuming} />
+        {compareRuns.length >= 2
+          ? <ComparePanel runs={compareRuns} colors={colors} theme={theme} onExit={onExitCompare} onOpenWorkspace={onOpenWorkspace} projectId={projectId} />
+          : <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} projectId={projectId} />}
+      </div>
+      <LogPanel logs={stream.logs} />
     </div>
     <div className="console-col console-right">
       <RunFacts run={run} template={template} />
-      <ArtifactPanel run={run} revision={revision} onResume={onResume} resuming={resuming} />
       <RunRail runs={runs} selectedId={selectedId} onSelect={onSelect} onNew={onNew} />
+      <ArtifactPanel run={run} revision={revision} onResume={onResume} resuming={resuming} projectId={projectId} />
     </div>
-    <LogPanel logs={stream.logs} />
   </>
 }
 
 function LogPanel({ logs }: { logs: DashboardEvent[] }) {
-  return <section className="log-panel console-log"><div className="panel-head compact"><div><div className="eyebrow">STREAM / STDOUT + STDERR</div><h3>Worker log</h3></div><Terminal size={16} /></div><div className="log-body">{logs.length ? logs.map((log) => <div className="log-line" key={`${log.id}-${log.created_at}`}><time>{new Date(log.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span className={log.payload.stream === 'stderr' ? 'stderr' : ''}>{String(log.payload.message ?? '')}</span></div>) : <div className="log-empty">No worker output</div>}</div></section>
+  const { l } = useI18n()
+  return <section className="log-panel console-log">
+    <div className="panel-head compact"><div><div className="eyebrow">{l('STREAM / STDOUT + STDERR', '输出流 / STDOUT + STDERR')}</div><h3>{l('Worker log', '工作进程日志')}</h3></div><Terminal size={16} /></div>
+    <div className="log-body">{logs.length ? logs.map((log) => <div className="log-line" key={`${log.id}-${log.created_at}`}><time>{new Date(log.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span className={log.payload.stream === 'stderr' ? 'stderr' : ''}>{String(log.payload.message ?? '')}</span></div>) : <div className="log-empty">{l('No worker output', '暂无工作进程输出')}</div>}</div>
+  </section>
 }
 
 function RunFacts({ run, template }: { run: Run; template?: Template }) {
-  return <section className="facts-panel"><div className="panel-head compact"><div><div className="eyebrow">RUN RECORD</div><h3>Facts</h3></div><Archive size={16} /></div><dl>{run.workflow_id ? <><div><dt>Workflow</dt><dd title={run.workflow_id}>{run.config?.workflow_name ?? run.workflow_id}</dd></div><div><dt>Snapshot</dt><dd title={run.workflow_snapshot_hash ?? ''}>{(run.workflow_snapshot_hash ?? '').slice(0, 12) || '—'}</dd></div><div><dt>Profile</dt><dd>{run.config?.execution_profile ?? '—'}</dd></div><div><dt>Compiler</dt><dd>{run.compiler_version ?? '—'}</dd></div></> : <div><dt>Template</dt><dd>{template?.label ?? run.template_id}</dd></div>}<div><dt>Duration</dt><dd>{formatDuration(run.started_at, run.finished_at)}</dd></div><div><dt>Launcher</dt><dd>{run.launcher}</dd></div><div><dt>Process</dt><dd>{run.process_id ?? '—'}</dd></div><div><dt>Output</dt><dd title={run.output_dir}>{run.output_dir.split('/').pop()}</dd></div></dl>{run.error_message && <div className="fact-error"><CircleAlert size={14} />{run.error_message}</div>}</section>
+  const { l, language } = useI18n()
+  return <section className="facts-panel">
+    <div className="panel-head compact"><div><div className="eyebrow">{l('RUN RECORD', '运行记录')}</div><h3>{l('Facts', '详情')}</h3></div><Archive size={16} /></div>
+    <dl>
+      {run.config?.script_path ? <><div><dt>{l('Script', '脚本')}</dt><dd title={run.config.script_path}>{run.config.script_path.split('/').pop()}</dd></div><div><dt>SHA256</dt><dd title={run.config.script_sha256}>{run.config.script_sha256?.slice(0, 12)}</dd></div></>
+        : run.workflow_id ? <><div><dt>{l('Workflow', '工作流')}</dt><dd title={run.workflow_id}>{run.config?.workflow_name ?? run.workflow_id}</dd></div><div><dt>{l('Snapshot', '快照')}</dt><dd title={run.workflow_snapshot_hash ?? ''}>{(run.workflow_snapshot_hash ?? '').slice(0, 12) || '—'}</dd></div><div><dt>{l('Profile', '执行配置')}</dt><dd>{run.config?.execution_profile ?? '—'}</dd></div><div><dt>{l('Compiler', '编译器')}</dt><dd>{run.compiler_version ?? '—'}</dd></div></>
+          : <div><dt>{l('Template', '模板')}</dt><dd>{template ? templateLabel(template.id, template.label, language) : run.template_id}</dd></div>}
+      <div><dt>{l('Duration', '耗时')}</dt><dd>{formatDuration(run.started_at, run.finished_at)}</dd></div>
+      <div><dt>{l('Launcher', '启动方式')}</dt><dd>{launcherLabel(run.launcher, language)}</dd></div>
+      <div><dt>{l('Process', '进程')}</dt><dd>{run.process_id ?? '—'}</dd></div>
+      <div><dt>{l('Output', '输出目录')}</dt><dd title={run.output_dir}>{run.output_dir.split('/').pop()}</dd></div>
+    </dl>
+    {run.error_message && <div className="fact-error"><CircleAlert size={14} />{run.error_message}</div>}
+  </section>
 }
 
-function ArtifactPanel({ run, revision, onResume, resuming }: {
+function ArtifactPanel({ run, revision, onResume, resuming, projectId }: {
   run: Run
   revision: number
   onResume: (path: string) => void
   resuming: boolean
+  projectId?: string
 }) {
+  const { l } = useI18n()
   const [artifacts, setArtifacts] = useState<Artifact[] | null>(null)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
@@ -292,13 +518,13 @@ function ArtifactPanel({ run, revision, onResume, resuming }: {
       inFlight = true
       const version = requested.current
       try {
-        const result = await api.artifacts(run.id, controller.signal)
+        const result = await api.artifacts(run.id, controller.signal, projectId)
         if (!controller.signal.aborted) {
           setArtifacts(result.artifacts)
           setError('')
         }
       } catch (error) {
-        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : 'Request failed')
+        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : l('Request failed', '请求失败'))
       } finally {
         inFlight = false
         if (requested.current > version) schedule()
@@ -306,7 +532,7 @@ function ArtifactPanel({ run, revision, onResume, resuming }: {
     }
     refresh.current = schedule
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [run.id])
+  }, [run.id, projectId])
   useEffect(() => {
     requested.current += 1
     refresh.current()
@@ -316,23 +542,23 @@ function ArtifactPanel({ run, revision, onResume, resuming }: {
     const path = `${run.output_dir.replace(/\/$/, '')}/${relativePath}`
     try {
       await navigator.clipboard.writeText(path)
-      setCopyMessage('Path copied')
+      setCopyMessage(l('Path copied', '路径已复制'))
     } catch {
-      setCopyMessage(`Could not copy. Path: ${path}`)
+      setCopyMessage(l(`Could not copy. Path: ${path}`, `复制失败。路径：${path}`))
     }
   }
 
   const checkpoints = artifacts?.filter((item) => item.kind === 'checkpoint') ?? []
   const totalBytes = checkpoints.reduce((total, item) => total + (item.size_bytes ?? 0), 0)
   return <section className="facts-panel artifact-panel" id="artifacts">
-    <div className="panel-head compact"><div><div className="eyebrow">OUTPUT / CHECKPOINTS</div><h3>Artifacts</h3></div><button className="button subtle artifact-button" type="button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> Refresh</button></div>
-    {!artifacts && !error && <div className="artifact-feedback" role="status">Loading artifacts…</div>}
+    <div className="panel-head compact"><div><div className="eyebrow">{l('OUTPUT / CHECKPOINTS', '输出 / 检查点')}</div><h3>{l('Artifacts', '产物')}</h3></div><button className="button subtle artifact-button" type="button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> {l('Refresh', '刷新')}</button></div>
+    {!artifacts && !error && <div className="artifact-feedback" role="status">{l('Loading artifacts…', '正在加载产物…')}</div>}
     {error && <div className="artifact-feedback">
-      <div className="fact-error" role="alert"><CircleAlert size={14} /><span>Unable to load artifacts. {error}</span></div>
-      <button className="button subtle artifact-button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> Retry</button>
+      <div className="fact-error" role="alert"><CircleAlert size={14} /><span>{l('Unable to load artifacts.', '产物加载失败。')} {error}</span></div>
+      <button className="button subtle artifact-button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> {l('Retry', '重试')}</button>
     </div>}
     {artifacts && <>
-      <div className="artifact-summary">{checkpoints.length} checkpoints <span>{formatBytes(totalBytes)}</span></div>
+      <div className="artifact-summary">{l(`${checkpoints.length} checkpoints`, `${checkpoints.length} 个检查点`)} <span>{formatBytes(totalBytes)}</span></div>
       {checkpoints.length ? <ul className="artifact-list">{checkpoints.map((item) => {
         const name = item.path.split('/').pop()
         return <li key={`${item.kind}:${item.path}`}>
@@ -340,11 +566,11 @@ function ArtifactPanel({ run, revision, onResume, resuming }: {
           <span title={item.path}>{name}</span>
           <small>{item.kind === 'checkpoint' ? formatBytes(item.size_bytes) : item.kind}</small>
           <div className="artifact-actions">
-            <button className="button subtle artifact-button" aria-label={`Copy path for ${name}`} onClick={() => copyPath(item.path)}><Copy size={13} /> Copy path</button>
-            {item.kind === 'checkpoint' && item.resume_allowed && !ACTIVE.has(run.status) && <button className="button subtle artifact-button" aria-label={`Resume from ${name}`} disabled={resuming} onClick={() => onResume(item.path)}><RotateCcw size={13} /> Resume</button>}
+            <button className="button subtle artifact-button" aria-label={l(`Copy path for ${name}`, `复制 ${name} 的路径`)} onClick={() => copyPath(item.path)}><Copy size={13} /> {l('Copy path', '复制路径')}</button>
+            {item.kind === 'checkpoint' && item.resume_allowed && !run.config?.script_path && !ACTIVE.has(run.status) && <button className="button subtle artifact-button" aria-label={l(`Resume from ${name}`, `从 ${name} 恢复`)} disabled={resuming} onClick={() => onResume(item.path)}><RotateCcw size={13} /> {l('Resume', '恢复')}</button>}
           </div>
         </li>
-      })}</ul> : <div className="artifact-feedback">No indexed checkpoints</div>}
+      })}</ul> : <div className="artifact-feedback">{l('No indexed checkpoints', '暂无已索引的检查点')}</div>}
       <PreviewGallery images={imageArtifacts(artifacts)} copyPath={copyPath} />
     </>}
     {copyMessage && <div className="artifact-feedback" role="status">{copyMessage}</div>}
@@ -352,10 +578,23 @@ function ArtifactPanel({ run, revision, onResume, resuming }: {
 }
 
 function EmptyState({ onNew }: { onNew: () => void }) {
-  return <div className="empty-state"><div className="empty-orbit"><Activity size={28} /></div><div className="eyebrow">NO ACTIVE SELECTION</div><h2>Queue the first run</h2><button className="button primary" onClick={onNew}><Plus size={16} /> New run</button></div>
+  const { l } = useI18n()
+  return <div className="empty-state"><div className="empty-orbit"><Activity size={28} /></div><div className="eyebrow">{l('NO ACTIVE SELECTION', '暂无活动选择')}</div><h2>{l('Queue the first run', '创建并排队第一条运行')}</h2><button className="button primary" onClick={onNew}><Plus size={16} /> {l('New run', '新建运行')}</button></div>
 }
 
-function RunComposer({ templates, gpus, onClose, onCreated, onError }: { templates: Template[]; gpus: NonNullable<SystemSnapshot['gpus']>; onClose: () => void; onCreated: (run: Run) => void; onError: (message: string) => void }) {
+function ProjectOnboarding({ onOpen }: { onOpen: () => void }) {
+  const { l } = useI18n()
+  return <div className="project-onboarding">
+    <div className="empty-orbit"><FolderOpen size={28} /></div>
+    <div className="eyebrow">{l('PROJECT WORKBENCH', '项目工作台')}</div>
+    <h2>{l('Open an existing training project or create your first one', '打开已有训练项目, 或创建第一个项目')}</h2>
+    <p>{l('Project folders hold scripts, graphs, configs and experiment notes. Output folders separately store weights, logs and run snapshots.', '项目目录保存脚本、图、配置与实验笔记; 产物目录独立保存权重、日志和运行快照。')}</p>
+    <button className="button primary" onClick={onOpen}><FolderKanban size={16} /> {l('Create or open project', '新建或打开项目')}</button>
+  </div>
+}
+
+function RunComposer({ templates, catalogError, gpus, projectId, experimentId, onClose, onCreated }: { templates: Template[]; catalogError: string; gpus: NonNullable<SystemSnapshot['gpus']>; projectId?: string; experimentId?: string; onClose: () => void; onCreated: (run: Run) => void }) {
+  const { l, language } = useI18n()
   const [templateId, setTemplateId] = useState(templates[0]?.id ?? '')
   const template = templates.find((item) => item.id === templateId)
   const [values, setValues] = useState<Record<string, unknown>>(() => defaultsFor(templates[0]))
@@ -363,24 +602,68 @@ function RunComposer({ templates, gpus, onClose, onCreated, onError }: { templat
   const [devices, setDevices] = useState<number[]>([])
   const [name, setName] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState('')
+  const closeButton = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    const trigger = document.activeElement
+    closeButton.current?.focus()
+    return () => { if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus() }
+  }, [])
+  useEffect(() => {
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.target instanceof HTMLSelectElement) return
+      event.preventDefault()
+      onClose()
+    }
+    window.addEventListener('keydown', dismiss)
+    return () => window.removeEventListener('keydown', dismiss)
+  }, [onClose])
   useEffect(() => { setValues(defaultsFor(template)) }, [templateId])
   const setValue = (field: TemplateField, value: unknown) => setValues((current) => ({ ...current, [field.path]: field.type === 'integer' ? Number(value) : field.type === 'number' ? Number(value) : value }))
   const submit = async (event: Event) => {
     event.preventDefault()
     setSubmitting(true)
+    setSubmitError('')
     try {
-      const run = await api.submit({ template_id: templateId, name: name || undefined, parameters: values, launcher, devices })
+      const run = await api.submit({ template_id: templateId, template_revision: template?.revision, name: name || undefined, parameters: values, launcher, devices }, projectId, experimentId)
       onCreated(run)
     } catch (error) {
-      onError(error instanceof Error ? error.message : 'Submission rejected')
+      setSubmitError(error instanceof Error ? error.message : l('Submission rejected', '提交被拒绝'))
     } finally { setSubmitting(false) }
   }
-  return <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="composer"><div className="composer-head"><div><div className="eyebrow">QUEUE / CONFIGURE</div><h2>New training run</h2></div><button className="icon-button" title="Close" onClick={onClose}><X size={17} /></button></div><form onSubmit={submit}><label className="field"><span>Template</span><select value={templateId} onChange={(event) => setTemplateId((event.target as HTMLSelectElement).value)}>{templates.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}</select></label><label className="field"><span>Run name</span><input value={name} onInput={(event) => setName((event.target as HTMLInputElement).value)} placeholder={template?.fields.find((field) => field.path === 'runtime.experiment_name')?.default?.toString() ?? 'optional'} /></label><div className="form-grid">{template?.fields.filter((field) => field.path !== 'runtime.experiment_name').map((field) => <TemplateInput key={field.path} field={field} value={values[field.path]} onChange={(value) => setValue(field, value)} />)}</div><div className="form-rule"><span>EXECUTION</span></div><div className="form-grid two"><label className="field"><span>Launcher</span><select value={launcher} onChange={(event) => setLauncher((event.target as HTMLSelectElement).value)}><option value="none">Single process</option><option value="torchrun">Torchrun</option><option value="accelerate">Accelerate</option></select></label><div className="field"><span>GPU IDs <small>(select manually)</small></span><div className="gpu-select">{gpus.length ? gpus.map((gpu) => <button type="button" key={gpu.index} className={`gpu-choice ${devices.includes(gpu.index) ? 'selected' : ''}`} aria-pressed={devices.includes(gpu.index)} onClick={() => setDevices((current) => current.includes(gpu.index) ? current.filter((item) => item !== gpu.index) : [...current, gpu.index].sort((a, b) => a - b))}><span>GPU {gpu.index}</span><b>{Math.round(gpu.utilization)}%</b></button>) : <span className="no-gpu">No NVIDIA devices reported</span>}</div></div></div><div className="composer-foot"><span className="composer-note"><Settings2 size={14} /> Validated against XDL schema on start</span><button className="button primary" disabled={submitting || !templateId}>{submitting ? <LoaderCircle className="spin" size={16} /> : <Play size={16} />} Queue run</button></div></form></section></div>
+  return <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onClose() }}>
+    <section className="composer" role="dialog" aria-labelledby="composer-title">
+      <div className="composer-head">
+        <div><div className="eyebrow">{l('QUEUE / CONFIGURE', '排队 / 配置')}</div><h2 id="composer-title">{l('New training run', '新建训练运行')}</h2></div>
+        <button ref={closeButton} className="icon-button" title={l('Close', '关闭')} onClick={onClose}><X size={17} /></button>
+      </div>
+      <form onSubmit={submit}>
+        {catalogError && <div className="fact-error" role="status">{l('Using previous templates.', '沿用上一版模板。')} {catalogError}</div>}
+        {submitError && <div className="fact-error" role="alert">{submitError}</div>}
+        <label className="field"><span>{l('Template', '模板')}</span><select value={templateId} onChange={(event) => setTemplateId((event.target as HTMLSelectElement).value)}>{templates.map((item) => <option value={item.id} key={item.id}>{templateLabel(item.id, item.label, language)}</option>)}</select></label>
+        <label className="field"><span>{l('Run name', '运行名称')}</span><input value={name} onInput={(event) => setName((event.target as HTMLInputElement).value)} placeholder={template?.fields.find((field) => field.path === 'runtime.experiment_name')?.default?.toString() ?? l('optional', '可选')} /></label>
+        <div className="form-grid">{template?.fields.filter((field) => field.path !== 'runtime.experiment_name').map((field) => <TemplateInput key={field.path} field={field} value={values[field.path]} onChange={(value) => setValue(field, value)} />)}</div>
+        <div className="form-rule"><span>{l('EXECUTION', '执行方式')}</span></div>
+        <div className="form-grid two">
+          <label className="field"><span>{l('Launcher', '启动器')}</span><select value={launcher} onChange={(event) => setLauncher((event.target as HTMLSelectElement).value)}><option value="none">{l('Single process', '单进程')}</option><option value="torchrun">Torchrun</option><option value="accelerate">Accelerate</option></select></label>
+          <div className="field"><span>{l('GPU IDs', 'GPU 编号')} <small>({l('select manually', '手动选择')})</small></span>
+            <div className="gpu-select">{gpus.length ? gpus.map((gpu) => <button type="button" key={gpu.index} className={`gpu-choice ${devices.includes(gpu.index) ? 'selected' : ''}`} aria-pressed={devices.includes(gpu.index)} onClick={() => setDevices((current) => current.includes(gpu.index) ? current.filter((item) => item !== gpu.index) : [...current, gpu.index].sort((a, b) => a - b))}><span>GPU {gpu.index}</span><b>{Math.round(gpu.utilization)}%</b></button>) : <span className="no-gpu">{l('No NVIDIA devices reported', '未检测到 NVIDIA 设备')}</span>}</div>
+          </div>
+        </div>
+        <div className="composer-foot">
+          <span className="composer-note"><Settings2 size={14} /> {l('Validated against XDL schema on start', '启动时按 XDL schema 校验')}</span>
+          <button className="button primary" disabled={submitting || !templateId}>{submitting ? <LoaderCircle className="spin" size={16} /> : <Play size={16} />} {l('Queue run', '排队运行')}</button>
+        </div>
+      </form>
+    </section>
+  </div>
 }
 
 function TemplateInput({ field, value, onChange }: { field: TemplateField; value: unknown; onChange: (value: unknown) => void }) {
-  if (field.type === 'boolean') return <label className="field check-field"><span>{field.label}</span><button type="button" className={`toggle ${value ? 'on' : ''}`} aria-pressed={Boolean(value)} onClick={() => onChange(!value)}><i /></button></label>
-  return <label className="field"><span>{field.label}{field.required && <em>*</em>}</span><input type={field.type === 'integer' || field.type === 'number' ? 'number' : 'text'} value={String(value ?? '')} min={field.min} max={field.max} step={field.type === 'number' ? 'any' : 1} required={field.required} onInput={(event) => onChange((event.target as HTMLInputElement).value)} placeholder={field.type === 'data_directory' ? 'relative to data/' : undefined} /></label>
+  const { l, language } = useI18n()
+  const label = templateFieldLabel(field.label, language)
+  if (field.type === 'boolean') return <label className="field check-field"><span>{label}</span><button type="button" className={`toggle ${value ? 'on' : ''}`} aria-pressed={Boolean(value)} onClick={() => onChange(!value)}><i /></button></label>
+  return <label className="field"><span>{label}{field.required && <em>*</em>}</span><input type={field.type === 'integer' || field.type === 'number' ? 'number' : 'text'} value={String(value ?? '')} min={field.min} max={field.max} step={field.type === 'number' ? 'any' : 1} required={field.required} onInput={(event) => onChange((event.target as HTMLInputElement).value)} placeholder={field.type === 'data_directory' ? l('relative to data_root', '相对 data_root 的路径') : undefined} /></label>
 }
 
 function defaultsFor(template?: Template): Record<string, unknown> {

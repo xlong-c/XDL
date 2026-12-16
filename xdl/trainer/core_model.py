@@ -17,6 +17,7 @@ from xdl.utils.checkpoint import (
     save_checkpoint as save_checkpoint_to_dir,
 )
 from xdl.utils.tools import print_model_parameters
+from xdl.trainer.records import Record, RecordBus
 
 MetricValue = Union[float, int, torch.Tensor]
 
@@ -194,6 +195,12 @@ class CoreModel(Module):
         # 指标存储系统(简化版本)
         # 会在验证/训练周期开始的时候被清空
         self._step_metrics = ValueDictData()  # 统一管理所有指标
+
+        # 记录总线: log() 只入队, Tensor 延迟到 batch 边界一次物化 (一次 GPU sync)
+        self.record_bus = RecordBus()
+        self._pending_tensor_logs: List[Tuple[str, "torch.Tensor"]] = []
+        self._pending_scalar_logs: List[Tuple[str, float]] = []
+        self.record_phase = "train"
 
         # 优化器存储(由 configure_optimizers 自动填充)
         self._optimizers: List[Optimizer] = []
@@ -689,18 +696,49 @@ class CoreModel(Module):
                 # ... 计算验证指标 ...
                 self.log('accuracy', val_accuracy.item(), prefix='val')
         """
-        # 确保值是数值类型
+        metric_name = _format_metric_name(name, prefix)
+        # Tensor 不立即 .item() (逐指标 sync 是多卡训练吞吐杀手),
+        # 挂入 pending, 由 materialize_logs 在 batch 边界一次 stack→tolist.
         if isinstance(value, torch.Tensor):
             diag_counters = getattr(self, "_diag_counters", None)
             if diag_counters is not None:
                 diag_counters.log_item += 1
-            value = value.item()
+            self._pending_tensor_logs.append((metric_name, value.detach()))
+        else:
+            self._pending_scalar_logs.append((metric_name, float(value)))
+            self._step_metrics.log(metric_name, float(value))
+        if len(self._pending_tensor_logs) + len(self._pending_scalar_logs) >= 4096:
+            self.materialize_logs()
 
-        value = float(value)
-        metric_name = _format_metric_name(name, prefix)
-
-        # 使用统一的指标存储系统记录指标
-        self._step_metrics.log(metric_name, value)
+    def materialize_logs(self) -> None:
+        """batch 边界统一物化: Tensor 一次 stack→tolist (单次 GPU sync), 记录按当前 step 入总线."""
+        tensors = self._pending_tensor_logs
+        scalars = self._pending_scalar_logs
+        if not tensors and not scalars:
+            return
+        self._pending_tensor_logs = []
+        self._pending_scalar_logs = []
+        pairs = list(scalars)
+        if tensors:
+            values = torch.stack([tensor for _, tensor in tensors]).tolist()
+            for (name, _), value in zip(tensors, values):
+                self._step_metrics.log(name, float(value))
+                pairs.append((name, float(value)))
+        trainer = self.trainer
+        main = True
+        if trainer is not None:
+            is_main = getattr(trainer, "is_main_process", None)
+            main = bool(is_main() if callable(is_main) else True)
+        step = int(getattr(trainer, "global_step", 0) or 0)
+        epoch = int(getattr(trainer, "current_epoch", 0) or 0)
+        kind = f"{self.record_phase}_step"
+        for metric_name, value in pairs:
+            if main:
+                self.record_bus.publish(
+                    Record(
+                        kind=kind, tag=metric_name, value=value, step=step, epoch=epoch
+                    )
+                )
 
     def log_metrics(
         self, metrics: Mapping[str, MetricValue], prefix: Optional[str] = None

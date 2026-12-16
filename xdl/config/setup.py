@@ -156,6 +156,8 @@ def _merge_dataloader_params(
 def setup_from_yaml(
     config_path: Union[str, Path],
     device: Optional[str] = None,
+    *,
+    _strict_callbacks: bool = False,
 ) -> TrainSetup:
     """
     从 YAML 配置文件构建完整的训练配置.
@@ -268,7 +270,9 @@ def setup_from_yaml(
 
     metrics_config = resolved_config.get("metrics", [])
     metrics = build_metrics(metrics_config)
-    callbacks = build_callbacks(resolved_config.get("callbacks", []))
+    callbacks = build_callbacks(
+        resolved_config.get("callbacks", []), strict=_strict_callbacks
+    )
 
     runtime_cfg = _to_structured(merged_config.runtime, RuntimeConfig)
     if device is not None:

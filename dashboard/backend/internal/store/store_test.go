@@ -122,7 +122,7 @@ func TestMigrateLegacyMetricSamples(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "legacy.sqlite")
 	checkpoint := filepath.Join(directory, "checkpoints", "epoch_1")
-	legacy, err := sql.Open("sqlite", path)
+	legacy, err := sql.Open("sqlite3", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,5 +275,49 @@ func TestSystemSamplesListAndPrune(t *testing.T) {
 	samples, err = database.ListSystemSamples(ctx, now.Add(-9*24*time.Hour), 100)
 	if err != nil || len(samples) != 2 {
 		t.Fatalf("after prune: %d %v", len(samples), err)
+	}
+}
+
+func BenchmarkRecordEventSingle(b *testing.B) {
+	database, err := Open(filepath.Join(b.TempDir(), "bench.sqlite"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	run := Run{ID: "bench", TemplateID: "fixture", Status: StatusRunning, SubmittedAt: now, UpdatedAt: now, ConfigJSON: map[string]any{}, OutputDir: b.TempDir(), Launcher: "none", Devices: []int{}}
+	if err := database.InsertRun(ctx, run); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := database.RecordEvent(ctx, Event{RunID: "bench", Type: "metrics", CreatedAt: now, Payload: map[string]any{"global_step": i, "epoch": 1, "metrics": map[string]float64{"train_loss": 0.5}}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRecordEventsBatch(b *testing.B) {
+	database, err := Open(filepath.Join(b.TempDir(), "bench.sqlite"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	run := Run{ID: "bench", TemplateID: "fixture", Status: StatusRunning, SubmittedAt: now, UpdatedAt: now, ConfigJSON: map[string]any{}, OutputDir: b.TempDir(), Launcher: "none", Devices: []int{}}
+	if err := database.InsertRun(ctx, run); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i += 64 {
+		batch := make([]Event, 0, 64)
+		for k := 0; k < 64 && i+k < b.N; k++ {
+			batch = append(batch, Event{RunID: "bench", Type: "metrics", CreatedAt: now, Payload: map[string]any{"global_step": i + k, "epoch": 1, "metrics": map[string]float64{"train_loss": 0.5}}})
+		}
+		if _, err := database.RecordEventsBatch(ctx, batch, map[string]ProgressUpdate{"bench": {Step: i + 63, Epoch: 1}}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

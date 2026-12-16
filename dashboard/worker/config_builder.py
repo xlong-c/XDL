@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import InterpolationKeyError
 
 from xdl.config import load_config_with_schema
 
@@ -29,9 +30,9 @@ def build_template_config(
     for path, value in overrides.items():
         if path not in allowed:
             raise ValueError(f"Override path is not allowed: {path}")
-        if not OmegaConf.select(merged, path, default=None) and not _path_exists(
-            merged, path
-        ):
+        if not OmegaConf.select(
+            merged, path, default=None, throw_on_resolution_failure=False
+        ) and not _path_exists(merged, path):
             raise ValueError(f"Template does not define override path: {path}")
         OmegaConf.update(merged, path, value, merge=False)
 
@@ -55,7 +56,11 @@ def _path_exists(config: DictConfig, path: str) -> bool:
     for part in path.split("."):
         if not isinstance(current, Mapping) or part not in current:
             return False
-        current = current[part]
+        try:
+            current = current[part]
+        except InterpolationKeyError:
+            # 节点存在但插值暂不可解析 (xdl context 尚未注入), 不算缺路径.
+            return True
     return True
 
 

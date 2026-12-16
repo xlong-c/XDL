@@ -211,6 +211,9 @@ function validateEdges(state: EditorState, index: CatalogIndex): WorkflowIssue[]
         ),
       )
     }
+    if (target.kind === 'callback' && (source.kind !== 'trainer' || edge.from.port !== 'run')) {
+      issues.push(issue('unsupported_graph', '训练回调必须直接连接唯一训练循环的 run 输出', `edges/${edge.id}/from`, target.id, edge.id))
+    }
   }
   return issues
 }
@@ -250,6 +253,14 @@ function validateRoles(state: EditorState, index: CatalogIndex): WorkflowIssue[]
     if (list.length > 1) {
       issues.push(issue('duplicate_role', `图中有 ${list.length} 个 ${kind} 节点, 最多允许 1 个`, 'nodes'))
     }
+  }
+  const callbackTargets = new Set<string>()
+  const callbacks = [...(byKind.get('callback') ?? [])].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  for (const node of callbacks) {
+    if (callbackTargets.has(node.target)) {
+      issues.push(issue('duplicate_role', `训练回调 ${node.target} 最多允许一个`, `nodes/${node.id}/target`, node.id))
+    }
+    callbackTargets.add(node.target)
   }
   const trainers = byKind.get('trainer') ?? []
   if (trainers.length === 1) {

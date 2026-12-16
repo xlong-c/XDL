@@ -1,7 +1,14 @@
+from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 from xdl.callbacks import Timer
-from xdl.config import load_config_with_schema, setup_from_yaml
+from xdl.config import (
+    ComponentResolutionError,
+    load_config_with_schema,
+    setup_from_yaml,
+)
 from xdl.config.builder import build_model
 from xdl.config.errors import ConfigValidationError
 from xdl.trainer import CoreModel
@@ -208,7 +215,19 @@ def test_setup_from_yaml_injects_config_relative_context(tmp_path, monkeypatch) 
     )
 
 
-def test_setup_from_yaml_builds_callbacks_and_trainer_consumes_them(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "target",
+    ["xdl.callbacks:Timer", "registry:TestTimerFactory", "registry:MissingTimer"],
+)
+def test_setup_from_yaml_builds_callbacks_and_trainer_consumes_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    from xdl.utils.registry import CALLBACK_REGISTRY
+
+    def create_timer() -> Timer:
+        return Timer(verbose=False)
+
+    monkeypatch.setitem(CALLBACK_REGISTRY._registry, "TestTimerFactory", create_timer)
     config_path = tmp_path / "callbacks_schema.yaml"
     config_path.write_text(
         dedent(
@@ -244,16 +263,20 @@ def test_setup_from_yaml_builds_callbacks_and_trainer_consumes_them(tmp_path) ->
               - target: torch.nn:MSELoss
                 params: {}
             callbacks:
-              - target: xdl.callbacks:Timer
+              - target: CALLBACK_TARGET
                 params: {}
             logging:
               enable_tensorboard: false
               enable_console: false
             """
-        ),
+        ).replace("CALLBACK_TARGET", target),
         encoding="utf-8",
     )
 
+    if target == "registry:MissingTimer":
+        with pytest.raises(ComponentResolutionError, match="MissingTimer"):
+            setup_from_yaml(config_path, device="cpu")
+        return
     setup = setup_from_yaml(config_path, device="cpu")
     trainer = Trainer.from_setup(setup)
 

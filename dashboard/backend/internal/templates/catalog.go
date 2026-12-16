@@ -1,12 +1,16 @@
 package templates
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -28,6 +32,7 @@ type Definition struct {
 	ID           string  `yaml:"id" json:"id"`
 	Label        string  `yaml:"label" json:"label"`
 	Summary      string  `yaml:"summary" json:"summary"`
+	Revision     string  `yaml:"-" json:"revision"`
 	RequiresGPU  bool    `yaml:"-" json:"requires_gpu"`
 	SourceConfig string  `yaml:"source_config" json:"-"`
 	Fields       []Field `yaml:"fields" json:"fields"`
@@ -42,8 +47,9 @@ type CatalogItem struct {
 }
 
 type Catalog struct {
-	projectRoot string
 	dataRoot    string
+	dataRoots   []string
+	sources     map[string][]byte
 	definitions map[string]Definition
 	items       map[string]CatalogItem
 }
@@ -53,7 +59,7 @@ type catalogFile struct {
 	Templates []CatalogItem `json:"templates"`
 }
 
-func Load(catalogPath, projectRoot, dataRoot string) (*Catalog, error) {
+func load(catalogPath, projectRoot, dataRoot string, dataRoots []string) (*Catalog, error) {
 	data, err := os.ReadFile(catalogPath)
 	if err != nil {
 		return nil, fmt.Errorf("read template catalog: %w", err)
@@ -62,8 +68,12 @@ func Load(catalogPath, projectRoot, dataRoot string) (*Catalog, error) {
 	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("decode template catalog: %w", err)
 	}
+	if file.Version < 1 || file.Templates == nil {
+		return nil, errors.New("template catalog requires a positive version and a templates array")
+	}
 	catalog := &Catalog{
-		projectRoot: projectRoot,
+		dataRoots:   append([]string(nil), dataRoots...),
+		sources:     make(map[string][]byte),
 		dataRoot:    dataRoot,
 		definitions: make(map[string]Definition),
 		items:       make(map[string]CatalogItem),
@@ -84,7 +94,7 @@ func Load(catalogPath, projectRoot, dataRoot string) (*Catalog, error) {
 			return nil, fmt.Errorf("read template %s definition: %w", item.ID, err)
 		}
 		var definition Definition
-		if err := yaml.Unmarshal(definitionData, &definition); err != nil {
+		if err := decodeYAML(definitionData, &definition); err != nil {
 			return nil, fmt.Errorf("decode template %s definition: %w", item.ID, err)
 		}
 		if definition.ID != item.ID || definition.Version != file.Version {
@@ -92,16 +102,54 @@ func Load(catalogPath, projectRoot, dataRoot string) (*Catalog, error) {
 		}
 		definition.SourceConfig = item.SourceConfig
 		definition.RequiresGPU = item.RequiresGPU
-		if _, err := safeProjectPath(projectRoot, item.SourceConfig); err != nil {
+		sourcePath, err := safeProjectPath(projectRoot, item.SourceConfig)
+		if err != nil {
 			return nil, fmt.Errorf("template %s source config: %w", item.ID, err)
+		}
+		sourceData, err := os.ReadFile(sourcePath)
+		if err != nil {
+			return nil, fmt.Errorf("read template %s source config: %w", item.ID, err)
+		}
+		var source map[string]any
+		if err := decodeYAML(sourceData, &source); err != nil {
+			return nil, fmt.Errorf("decode template %s source config: %w", item.ID, err)
+		}
+		if source == nil {
+			return nil, fmt.Errorf("template %s source config must be a YAML mapping", item.ID)
 		}
 		if err := validateDefinition(definition, item); err != nil {
 			return nil, err
 		}
+		itemData, err := json.Marshal(item)
+		if err != nil {
+			return nil, err
+		}
+		revision := sha256.New()
+		for _, data := range [][]byte{itemData, definitionData, sourceData} {
+			digest := sha256.Sum256(data)
+			revision.Write(digest[:])
+		}
+		definition.Revision = fmt.Sprintf("%x", revision.Sum(nil))
+		catalog.sources[item.ID] = sourceData
 		catalog.items[item.ID] = item
 		catalog.definitions[item.ID] = definition
 	}
 	return catalog, nil
+}
+
+func decodeYAML(data []byte, destination any) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("expected a single YAML document")
+	}
+	return nil
 }
 
 func (c *Catalog) List() []Definition {
@@ -109,6 +157,7 @@ func (c *Catalog) List() []Definition {
 	for _, definition := range c.definitions {
 		result = append(result, definition)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	return result
 }
 
@@ -117,12 +166,12 @@ func (c *Catalog) Get(id string) (Definition, CatalogItem, bool) {
 	return definition, c.items[id], ok
 }
 
-func (c *Catalog) SourcePath(id string) (string, error) {
-	_, item, ok := c.Get(id)
+func (c *Catalog) WriteSourceSnapshot(id, destination string) error {
+	data, ok := c.sources[id]
 	if !ok {
-		return "", fmt.Errorf("unknown template %q", id)
+		return fmt.Errorf("unknown template %q", id)
 	}
-	return safeProjectPath(c.projectRoot, item.SourceConfig)
+	return os.WriteFile(destination, data, 0o600)
 }
 
 func (c *Catalog) ValidateParameters(id string, submitted map[string]any) (map[string]any, error) {
@@ -174,29 +223,67 @@ func (c *Catalog) ValidateParameters(id string, submitted map[string]any) (map[s
 }
 
 func (c *Catalog) resolveDataDirectory(value string) (string, error) {
-	if filepath.IsAbs(value) {
-		return "", errors.New("absolute paths are not allowed")
-	}
-	clean := filepath.Clean(value)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", errors.New("path must stay inside the configured data root")
+	if !filepath.IsLocal(value) {
+		return "", errors.New("path must be relative to the configured data root")
 	}
 	root, err := filepath.Abs(c.dataRoot)
 	if err != nil {
 		return "", err
 	}
-	target := filepath.Join(root, clean)
-	relative, err := filepath.Rel(root, target)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return "", errors.New("path must stay inside the configured data root")
+	resolvedRoot, err := resolveDirectory(root)
+	if err != nil {
+		return "", errors.New("cannot resolve the configured data root")
 	}
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
-		resolvedRel, relErr := filepath.Rel(root, resolved)
-		if relErr != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) {
-			return "", errors.New("symlink path escapes the configured data root")
+	target, err := resolveDirectory(filepath.Join(resolvedRoot, value))
+	if err != nil {
+		return "", errors.New("cannot resolve the data directory")
+	}
+	if strings.Contains(target, "${") {
+		return "", errors.New("interpolation is not allowed in data directory paths")
+	}
+	if inside(resolvedRoot, target) {
+		return target, nil
+	}
+	for _, allowed := range c.dataRoots {
+		resolved, err := filepath.EvalSymlinks(allowed)
+		if err == nil && inside(resolved, target) {
+			return target, nil
 		}
 	}
-	return target, nil
+	return "", errors.New("symlink path escapes the configured data roots")
+}
+
+// Resolve an existing directory or a missing suffix under an existing directory.
+// A dangling symlink exists according to Lstat and must still resolve successfully.
+func resolveDirectory(path string) (string, error) {
+	_, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && filepath.Dir(path) != path {
+		parent, err := resolveDirectory(filepath.Dir(path))
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(parent, filepath.Base(path)), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("path is not a directory")
+	}
+	return resolved, nil
+}
+
+func inside(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && filepath.IsLocal(rel)
 }
 
 func safeProjectPath(root, path string) (string, error) {
@@ -229,6 +316,16 @@ func validateDefinition(definition Definition, item CatalogItem) error {
 			return fmt.Errorf("template %s repeats field %q", item.ID, field.Path)
 		}
 		seen[field.Path] = true
+		switch field.Type {
+		case "string", "data_directory", "boolean", "integer", "number":
+		default:
+			return fmt.Errorf("template %s field %s has unsupported type %q", item.ID, field.Path, field.Type)
+		}
+		if field.Default != nil {
+			if err := validateField(field, field.Default); err != nil {
+				return fmt.Errorf("template %s field %s default: %w", item.ID, field.Path, err)
+			}
+		}
 	}
 	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,18 +20,28 @@ type SemanticChecker interface {
 	Validate(ctx context.Context, snapshot []byte) ([]Issue, error)
 }
 
+// WorkerCaller 允许项目工作台调用同一个 Python worker 的导入/导出/脚本分析动作.
+type WorkerCaller interface {
+	Call(ctx context.Context, request map[string]any) (json.RawMessage, error)
+}
+
 // CompilerConfig 是调用 Python compiler 的配置.
 type CompilerConfig struct {
 	PythonExecutable string
 	ProjectRoot      string
 	DataRoot         string
+	CatalogPath      string
 	Module           string
 	Timeout          time.Duration
 }
 
 // CompilerChecker 通过子进程调用 dashboard.worker.workflow_cli 做语义预检.
 type CompilerChecker struct {
-	cfg CompilerConfig
+	cfg             CompilerConfig
+	metadataMu      sync.Mutex
+	metadata        json.RawMessage
+	metadataErr     error
+	retryMetadataAt time.Time
 }
 
 // NewCompilerChecker 构造一个 Python compiler 预检器.
@@ -54,36 +65,105 @@ type compileOptions struct {
 	DataRoot      string `json:"data_root,omitempty"`
 	ProjectRoot   string `json:"project_root,omitempty"`
 	CheckRegistry bool   `json:"check_registry"`
+	CatalogPath   string `json:"catalog_path,omitempty"`
 }
 
 type compileResponse struct {
-	OK               bool    `json:"ok"`
-	Action           string  `json:"action"`
-	CompilerVersion  string  `json:"compiler_version"`
-	ExecutionProfile string  `json:"execution_profile"`
-	Issues           []Issue `json:"issues"`
-	Warnings         []Issue `json:"warnings"`
+	OK               bool            `json:"ok"`
+	Action           string          `json:"action"`
+	CompilerVersion  string          `json:"compiler_version"`
+	ExecutionProfile string          `json:"execution_profile"`
+	Issues           []Issue         `json:"issues"`
+	Warnings         []Issue         `json:"warnings"`
+	Components       json.RawMessage `json:"components"`
 }
 
 // Validate 调用 Python compiler 校验快照.
 //
 // 子进程不可用或超时都会返回 compiler_unavailable 错误问题, 而不是静默放行.
 func (c *CompilerChecker) Validate(ctx context.Context, snapshot []byte) ([]Issue, error) {
-	if strings.TrimSpace(c.cfg.PythonExecutable) == "" {
-		return nil, errors.New("python_executable is not configured")
-	}
-	request := compileRequest{
+	response, err := c.call(ctx, compileRequest{
 		Action:   "validate",
 		Snapshot: json.RawMessage(snapshot),
 		Options: compileOptions{
 			DataRoot:      c.cfg.DataRoot,
 			ProjectRoot:   c.cfg.ProjectRoot,
 			CheckRegistry: true,
+			CatalogPath:   c.cfg.CatalogPath,
 		},
+	})
+	if err != nil {
+		return []Issue{ErrorIssue(CodeCompilerUnavailable, err.Error(), "")}, nil
 	}
+	issues := make([]Issue, 0, len(response.Issues)+len(response.Warnings))
+	issues = append(issues, response.Issues...)
+	issues = append(issues, response.Warnings...)
+	if !response.OK && !HasErrors(issues) {
+		issues = append(issues, ErrorIssue(
+			CodeInvalidSnapshot,
+			"workflow compiler 拒绝该快照但没有给出具体问题",
+			"",
+		))
+	}
+	return issues, nil
+}
+
+// DescribeComponents caches metadata for the lifetime of the Dashboard process.
+func (c *CompilerChecker) DescribeComponents(ctx context.Context) (json.RawMessage, error) {
+	c.metadataMu.Lock()
+	defer c.metadataMu.Unlock()
+	if c.metadata != nil || time.Now().Before(c.retryMetadataAt) {
+		return c.metadata, c.metadataErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	response, err := c.call(ctx, compileRequest{
+		Action:  "describe_components",
+		Options: compileOptions{CatalogPath: c.cfg.CatalogPath},
+	})
+	if err == nil && (!response.OK || len(response.Components) == 0 || response.Action != "describe_components" || response.Components[0] != '[') {
+		err = errors.New("workflow compiler did not return component metadata")
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			c.retryMetadataAt = time.Now().Add(10 * time.Second)
+			c.metadataErr = err
+		}
+		return nil, err
+	}
+	c.metadata, c.metadataErr = response.Components, nil
+	return c.metadata, nil
+}
+
+func (c *CompilerChecker) call(ctx context.Context, request compileRequest) (compileResponse, error) {
 	payload, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("encode compiler request: %w", err)
+		return compileResponse{}, fmt.Errorf("encode compiler request: %w", err)
+	}
+	raw, err := c.run(ctx, payload)
+	if err != nil {
+		return compileResponse{}, err
+	}
+	var response compileResponse
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return compileResponse{}, fmt.Errorf("workflow compiler 返回了不可解析的结果: %w", err)
+	}
+	return response, nil
+}
+
+// Call 发送一个自定义 worker 请求并返回原始 JSON 响应.
+func (c *CompilerChecker) Call(ctx context.Context, request map[string]any) (json.RawMessage, error) {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, fmt.Errorf("encode worker request: %w", err)
+	}
+	return c.run(ctx, payload)
+}
+
+func (c *CompilerChecker) run(ctx context.Context, payload []byte) (json.RawMessage, error) {
+	if strings.TrimSpace(c.cfg.PythonExecutable) == "" {
+		return nil, errors.New("python_executable is not configured")
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
@@ -103,31 +183,13 @@ func (c *CompilerChecker) Validate(ctx context.Context, snapshot []byte) ([]Issu
 		if message == "" {
 			message = err.Error()
 		}
-		return []Issue{ErrorIssue(
-			CodeCompilerUnavailable,
-			"无法运行 workflow compiler: "+message,
-			"",
-		)}, nil
+		return nil, fmt.Errorf("无法运行 workflow compiler: %s", message)
 	}
-	var response compileResponse
-	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
-		return []Issue{ErrorIssue(
-			CodeCompilerUnavailable,
-			"workflow compiler 返回了不可解析的结果: "+err.Error(),
-			"",
-		)}, nil
+	body := append([]byte(nil), stdout.Bytes()...)
+	if !json.Valid(body) {
+		return nil, fmt.Errorf("workflow compiler 返回了不可解析的结果")
 	}
-	issues := make([]Issue, 0, len(response.Issues)+len(response.Warnings))
-	issues = append(issues, response.Issues...)
-	issues = append(issues, response.Warnings...)
-	if !response.OK && !HasErrors(issues) {
-		issues = append(issues, ErrorIssue(
-			CodeInvalidSnapshot,
-			"workflow compiler 拒绝该快照但没有给出具体问题",
-			"",
-		))
-	}
-	return issues, nil
+	return body, nil
 }
 
 func prependPathList(root, existing string) string {

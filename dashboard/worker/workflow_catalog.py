@@ -26,6 +26,7 @@ _REGISTRY_BY_KIND = {
     "optimizer": "OPTIMIZER_REGISTRY",
     "scheduler": "SCHEDULER_REGISTRY",
     "metric": "METRIC_REGISTRY",
+    "callback": "CALLBACK_REGISTRY",
     "transform": "TRANSFORM_REGISTRY",
     "collate": "COLLATE_REGISTRY",
 }
@@ -55,6 +56,8 @@ def resolve_target_component(kind: str, target: str) -> Any:
 
     ``builtin:`` 由 compiler / executor 处理, 这里返回 ``None``.
     """
+    if kind == "callback" and not target.startswith(REGISTRY_PREFIX):
+        raise TargetResolutionError("训练回调只接受 registry target")
     if is_builtin_target(target):
         return None
     if ":" not in target:
@@ -65,7 +68,15 @@ def resolve_target_component(kind: str, target: str) -> Any:
     if source == "registry":
         registry = _registry_for_kind(kind)
         try:
-            return registry.get(name)
+            component = registry.get(name)
+            if kind == "callback":
+                from xdl.callbacks import Callback
+
+                if not isinstance(component, type) or not issubclass(
+                    component, Callback
+                ):
+                    raise TypeError(f"{target!r} 必须是 Callback 子类")
+            return component
         except Exception as exc:  # noqa: BLE001 - registry 抛出多种错误类型
             raise TargetResolutionError(
                 f"{kind} registry 中没有 {name!r}: {exc}"
@@ -84,8 +95,6 @@ def check_target_available(
     node_id: str, kind: str, target: str, *, path: str = ""
 ) -> Optional[Issue]:
     """校验 target 能在当前环境解析; 成功返回 ``None``."""
-    if is_builtin_target(target):
-        return None
     try:
         resolve_target_component(kind, target)
     except TargetResolutionError as exc:

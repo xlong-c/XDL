@@ -257,6 +257,35 @@ def test_history(page: Page) -> None:
     expect(loss.locator("b").last).to_have_text("0.33")
 
 
+def test_composer_and_compare(page: Page) -> None:
+    trigger = page.get_by_role("button", name="New run", exact=True).first
+    trigger.click()
+    dialog = page.get_by_role("dialog", name="New training run")
+    expect(dialog).to_be_visible()
+    dialog.get_by_label("Template").press("Escape")
+    expect(dialog).to_be_visible()
+    dialog.get_by_label("Run name").press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(trigger).to_be_focused()
+    page.get_by_role("navigation").get_by_role("button", name="Compare").click()
+    page.get_by_role("button", name="Select visible").click()
+    chart = page.locator(".cw-chart").filter(
+        has=page.get_by_label("train_loss comparison chart")
+    )
+    expect(chart.locator(".u-legend")).to_have_count(0)
+    legend = chart.locator(".cw-legend")
+    history = legend.get_by_role("button", name=re.compile(HISTORY))
+    expect(history).to_have_attribute("aria-pressed", "true")
+    history.click()
+    expect(history).to_have_attribute("aria-pressed", "false")
+    history.click()
+    chart.locator(".u-over").hover()
+    expect(history).to_contain_text("EMA")
+    page.get_by_role("navigation").get_by_role(
+        "button", name=re.compile("Overview")
+    ).click()
+
+
 def main() -> None:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
@@ -268,6 +297,7 @@ def main() -> None:
         test_live(page)
         test_typed_snapshot(page)
         test_history(page)
+        test_composer_and_compare(page)
         browser.close()
 
 

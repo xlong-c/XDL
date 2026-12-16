@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict
 
-from dashboard.worker.conftest import load_workflow
+import pytest
+
+from dashboard.worker.conftest import add_workflow_callbacks, load_workflow
 from dashboard.worker.workflow_validator import validate_workflow
 
 
@@ -325,3 +327,59 @@ def test_registry_check_reports_unknown_component() -> None:
     }
     report = validate_workflow(payload, check_registry=True)
     assert "unknown_target" in {issue.code for issue in report.issues}
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("missing", "missing_port"),
+        ("type", "type_mismatch"),
+        ("identity", "unsupported_graph"),
+        ("duplicate", "duplicate_role"),
+        ("target", "unknown_target"),
+        ("params", "invalid_param"),
+        ("step", "unknown_node_kind"),
+    ],
+)
+def test_callback_validation(case: str, code: str) -> None:
+    from xdl.workflow import WorkflowValidationError, parse_snapshot
+    from xdl.workflow.executor import WorkflowExecutor
+
+    payload = load_workflow("step-graph-cpu-demo")
+    add_workflow_callbacks(payload)
+    assert validate_workflow(payload).ok
+    timer = _node(payload, "z-timer")
+    binding = payload["edges"][-2]
+    if case == "missing":
+        payload["edges"].remove(binding)
+    elif case == "type":
+        binding["from"] = {"node": "model", "port": "module"}
+    elif case == "identity":
+        payload["nodes"].append(
+            {"id": "relay", "kind": "identity", "target": "builtin:Identity"}
+        )
+        payload["edges"].append(
+            {
+                "id": "relay-in",
+                "from": binding["from"],
+                "to": {"node": "relay", "port": "in"},
+            }
+        )
+        binding["from"] = {"node": "relay", "port": "out"}
+    elif case == "duplicate":
+        timer["target"] = "registry:LearningRateMonitor"
+    elif case == "target":
+        timer["target"] = "xdl.callbacks:EarlyStopping"
+    elif case == "params":
+        timer["params"] = {"verbose": "true"}
+    else:
+        payload["nodes"].remove(timer)
+        payload["edges"].remove(binding)
+        payload["step_graph"]["nodes"].append(timer)
+    report = validate_workflow(payload)
+    assert any(
+        issue.code == code and issue.node_id == "z-timer" for issue in report.issues
+    ), report.issues
+    with pytest.raises(WorkflowValidationError) as exc:
+        WorkflowExecutor().build_setup(parse_snapshot(payload))
+    assert any(issue.node_id == "z-timer" for issue in exc.value.issues)

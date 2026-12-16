@@ -47,6 +47,7 @@ from .generate import (
     TwinFlow,
 )
 from .segment.fatt import FATT
+from .segment.unet import UNet
 from .lowlevel import (
     RGT,
     ATD,
@@ -102,6 +103,7 @@ def _register_models():
     register_model("SimpleMLP")(SimpleMLP)
     register_model("simple_mlp")(simple_mlp)
     register_model("FATT")(FATT)
+    register_model("UNet")(UNet)
 
     # 注册 RGT 超分辨率模型
     register_model("RGT")(RGT)
@@ -191,6 +193,7 @@ __all__ = [
     "RepresentationScattering",
     # Segment
     "FATT",
+    "UNet",
     # Lowlevel SR
     "RGT",
     "ATD",

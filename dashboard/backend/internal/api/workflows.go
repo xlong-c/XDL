@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,6 +28,23 @@ func (s *Server) handleWorkflowCatalog(writer http.ResponseWriter) {
 	_, _ = writer.Write([]byte("}\n"))
 }
 
+func (s *Server) handleWorkflowComponents(writer http.ResponseWriter, request *http.Request) {
+	writer.Header().Set("Cache-Control", "no-store")
+	provider, ok := s.checker.(interface {
+		DescribeComponents(context.Context) (json.RawMessage, error)
+	})
+	if !ok || s.workflows == nil {
+		writeError(writer, http.StatusServiceUnavailable, "components_unavailable", "workflow component metadata is unavailable")
+		return
+	}
+	components, err := provider.DescribeComponents(request.Context())
+	if err != nil {
+		writeError(writer, http.StatusServiceUnavailable, "components_unavailable", "workflow component metadata is unavailable")
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]json.RawMessage{"components": components})
+}
+
 func (s *Server) handleListWorkflows(writer http.ResponseWriter, request *http.Request) {
 	limit := 100
 	if raw := request.URL.Query().Get("limit"); raw != "" {
@@ -37,7 +55,12 @@ func (s *Server) handleListWorkflows(writer http.ResponseWriter, request *http.R
 		}
 		limit = parsed
 	}
-	items, err := s.database.ListWorkflows(request.Context(), limit)
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
+	items, err := s.database.ListWorkflowsByProject(request.Context(), scope.ProjectID, limit)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "list_failed", err.Error())
 		return
@@ -50,6 +73,11 @@ func (s *Server) handleListWorkflows(writer http.ResponseWriter, request *http.R
 }
 
 func (s *Server) handleCreateWorkflow(writer http.ResponseWriter, request *http.Request) {
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
 	raw, err := io.ReadAll(io.LimitReader(request.Body, maxSnapshotBody))
 	if err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_request", err.Error())
@@ -82,6 +110,8 @@ func (s *Server) handleCreateWorkflow(writer http.ResponseWriter, request *http.
 	now := time.Now().UTC()
 	item := store.Workflow{
 		ID:               snapshot.ID,
+		ProjectID:        scope.ProjectID,
+		ExperimentID:     scope.ExperimentID,
 		Version:          snapshot.Version,
 		Name:             snapshot.Name,
 		ExecutionProfile: snapshot.ExecutionProfile,
@@ -133,12 +163,25 @@ func (s *Server) handleWorkflowPath(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	workflowID := parts[0]
-	if len(parts) == 1 && request.Method == http.MethodGet {
-		item, err := s.database.GetWorkflow(request.Context(), workflowID)
-		if err != nil {
-			writeError(writer, http.StatusNotFound, "workflow_not_found", err.Error())
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
+	item, err := s.database.GetWorkflow(request.Context(), workflowID)
+	if err != nil {
+		if len(parts) == 2 && parts[1] == "runs" && request.Method == http.MethodPost {
+			writeError(writer, http.StatusBadRequest, "submission_rejected", err.Error())
 			return
 		}
+		writeError(writer, http.StatusNotFound, "workflow_not_found", "workflow not found")
+		return
+	}
+	if !scope.includesWorkflow(item) {
+		writeError(writer, http.StatusNotFound, "workflow_not_found", "workflow not found in the selected project")
+		return
+	}
+	if len(parts) == 1 && request.Method == http.MethodGet {
 		writeJSON(writer, http.StatusOK, toWorkflowResponse(item, true))
 		return
 	}
@@ -150,6 +193,8 @@ func (s *Server) handleWorkflowPath(writer http.ResponseWriter, request *http.Re
 				return
 			}
 		}
+		input.ExpectedProject = scope.ProjectID
+		input.ExpectedExperiment = scope.ExperimentID
 		run, err := s.manager.SubmitWorkflow(request.Context(), workflowID, input)
 		if err != nil {
 			writeError(writer, http.StatusBadRequest, "submission_rejected", err.Error())
@@ -195,6 +240,8 @@ func hasCompilerUnavailable(issues []workflow.Issue) bool {
 func toWorkflowResponse(item store.Workflow, includeSnapshot bool) workflowResponse {
 	response := workflowResponse{
 		ID:               item.ID,
+		ProjectID:        item.ProjectID,
+		ExperimentID:     item.ExperimentID,
 		Version:          item.Version,
 		Name:             item.Name,
 		ExecutionProfile: item.ExecutionProfile,

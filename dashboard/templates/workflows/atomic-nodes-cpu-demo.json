@@ -1,0 +1,714 @@
+{
+  "version": 1,
+  "name": "Atomic 节点 CPU 训练 E2E",
+  "execution_profile": "dag-runtime",
+  "nodes": [
+    {
+      "id": "ds",
+      "position": {
+        "x": 40,
+        "y": 40
+      },
+      "metadata": {
+        "label": "合成数据"
+      },
+      "type": "data.source",
+      "version": 1,
+      "implementation": {
+        "kind": "registered_component",
+        "target": "registry:SyntheticClassificationDataset"
+      },
+      "fields": {
+        "num_samples": {
+          "source": "literal",
+          "value": 64
+        },
+        "input_shape": {
+          "source": "literal",
+          "value": [
+            4
+          ]
+        },
+        "num_classes": {
+          "source": "literal",
+          "value": 2
+        },
+        "seed": {
+          "source": "literal",
+          "value": 7
+        },
+        "sample_format": {
+          "source": "literal",
+          "value": "dict"
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "dl",
+      "position": {
+        "x": 540,
+        "y": 40
+      },
+      "metadata": {
+        "label": "批次"
+      },
+      "type": "data.batch",
+      "version": 1,
+      "implementation": {
+        "kind": "builtin",
+        "target": "builtin:DataLoader"
+      },
+      "fields": {
+        "num_workers": {
+          "source": "literal",
+          "value": 0
+        },
+        "shuffle": {
+          "source": "literal",
+          "value": true
+        },
+        "drop_last": {
+          "source": "literal",
+          "value": false
+        },
+        "pin_memory": {
+          "source": "literal",
+          "value": false
+        },
+        "batch_size": {
+          "source": "literal",
+          "value": 8
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "loss",
+      "position": {
+        "x": 40,
+        "y": 180
+      },
+      "metadata": {
+        "label": "交叉熵"
+      },
+      "type": "loss.construct",
+      "version": 1,
+      "implementation": {
+        "kind": "module",
+        "target": "torch.nn:CrossEntropyLoss"
+      },
+      "fields": {},
+      "mode": "active"
+    },
+    {
+      "id": "model",
+      "position": {
+        "x": 40,
+        "y": 300
+      },
+      "metadata": {
+        "label": "MLP"
+      },
+      "type": "model.construct",
+      "version": 1,
+      "implementation": {
+        "kind": "registered_component",
+        "target": "registry:simple_mlp"
+      },
+      "fields": {
+        "input_size": {
+          "source": "literal",
+          "value": 4
+        },
+        "hidden_size": {
+          "source": "literal",
+          "value": 32
+        },
+        "num_classes": {
+          "source": "literal",
+          "value": 2
+        },
+        "dropout_rate": {
+          "source": "literal",
+          "value": 0.0
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "opt",
+      "position": {
+        "x": 260,
+        "y": 300
+      },
+      "metadata": {
+        "label": "Adam"
+      },
+      "type": "optim.construct",
+      "version": 1,
+      "implementation": {
+        "kind": "module",
+        "target": "torch.optim:Adam"
+      },
+      "fields": {
+        "lr": {
+          "source": "literal",
+          "value": 0.01
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "trainer",
+      "position": {
+        "x": 840,
+        "y": 160
+      },
+      "metadata": {
+        "label": "训练循环"
+      },
+      "type": "train.loop",
+      "version": 1,
+      "implementation": {
+        "kind": "builtin",
+        "target": "builtin:Trainer"
+      },
+      "fields": {
+        "max_epochs": {
+          "source": "literal",
+          "value": 1
+        },
+        "batch_size": {
+          "source": "literal",
+          "value": 16
+        },
+        "gradient_accumulation_steps": {
+          "source": "literal",
+          "value": 2
+        },
+        "precision": {
+          "source": "literal",
+          "value": "32"
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "split",
+      "position": {
+        "x": 280,
+        "y": 40
+      },
+      "type": "data.split",
+      "version": 1,
+      "implementation": {
+        "kind": "builtin",
+        "target": "builtin:DatasetSplit"
+      },
+      "fields": {
+        "val_ratio": {
+          "source": "literal",
+          "value": 0.25
+        },
+        "seed": {
+          "source": "literal",
+          "value": 7
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "collate",
+      "position": {
+        "x": 280,
+        "y": 230
+      },
+      "type": "data.collate",
+      "version": 1,
+      "implementation": {
+        "kind": "registered_component",
+        "target": "registry:DictCollate"
+      },
+      "fields": {},
+      "mode": "active"
+    },
+    {
+      "id": "val",
+      "position": {
+        "x": 540,
+        "y": 230
+      },
+      "type": "data.batch",
+      "version": 1,
+      "implementation": {
+        "kind": "builtin",
+        "target": "builtin:DataLoader"
+      },
+      "fields": {
+        "batch_size": {
+          "source": "literal",
+          "value": 8
+        },
+        "shuffle": {
+          "source": "literal",
+          "value": false
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "metric",
+      "position": {
+        "x": 1120,
+        "y": 240
+      },
+      "type": "metric.construct",
+      "version": 1,
+      "implementation": {
+        "kind": "registered_component",
+        "target": "registry:Accuracy"
+      },
+      "fields": {
+        "num_classes": {
+          "source": "literal",
+          "value": 2
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "ckpt",
+      "position": {
+        "x": 1120,
+        "y": 360
+      },
+      "type": "artifact.checkpoint",
+      "version": 1,
+      "implementation": {
+        "kind": "builtin",
+        "target": "builtin:ModelCheckpoint"
+      },
+      "fields": {
+        "save_top_k": {
+          "source": "literal",
+          "value": 1
+        }
+      },
+      "mode": "active"
+    },
+    {
+      "id": "metric-sink",
+      "type": "graph.sink",
+      "version": 1,
+      "implementation": {
+        "kind": "builtin",
+        "target": "builtin:Sink"
+      },
+      "fields": {},
+      "mode": "active",
+      "position": {
+        "x": 1360,
+        "y": 240
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-dl",
+      "from": {
+        "node": "dl",
+        "port": "batches"
+      },
+      "to": {
+        "node": "trainer",
+        "port": "train_loader"
+      }
+    },
+    {
+      "id": "e-loss",
+      "from": {
+        "node": "loss",
+        "port": "loss"
+      },
+      "to": {
+        "node": "trainer",
+        "port": "loss"
+      }
+    },
+    {
+      "id": "e-model",
+      "from": {
+        "node": "model",
+        "port": "module"
+      },
+      "to": {
+        "node": "trainer",
+        "port": "model"
+      }
+    },
+    {
+      "id": "e-opt",
+      "from": {
+        "node": "opt",
+        "port": "optimizer"
+      },
+      "to": {
+        "node": "trainer",
+        "port": "optimizer"
+      }
+    },
+    {
+      "id": "e-opt-model",
+      "from": {
+        "node": "model",
+        "port": "module"
+      },
+      "to": {
+        "node": "opt",
+        "port": "model"
+      }
+    },
+    {
+      "id": "e-split",
+      "from": {
+        "node": "ds",
+        "port": "samples"
+      },
+      "to": {
+        "node": "split",
+        "port": "dataset"
+      }
+    },
+    {
+      "id": "e-train",
+      "from": {
+        "node": "split",
+        "port": "train"
+      },
+      "to": {
+        "node": "dl",
+        "port": "dataset"
+      }
+    },
+    {
+      "id": "e-val",
+      "from": {
+        "node": "split",
+        "port": "val"
+      },
+      "to": {
+        "node": "val",
+        "port": "dataset"
+      }
+    },
+    {
+      "id": "e-train-collate",
+      "from": {
+        "node": "collate",
+        "port": "collate"
+      },
+      "to": {
+        "node": "dl",
+        "port": "collate"
+      }
+    },
+    {
+      "id": "e-val-collate",
+      "from": {
+        "node": "collate",
+        "port": "collate"
+      },
+      "to": {
+        "node": "val",
+        "port": "collate"
+      }
+    },
+    {
+      "id": "e-val-batches",
+      "from": {
+        "node": "val",
+        "port": "batches"
+      },
+      "to": {
+        "node": "trainer",
+        "port": "val_loader"
+      }
+    },
+    {
+      "id": "e-metric",
+      "from": {
+        "node": "trainer",
+        "port": "run"
+      },
+      "to": {
+        "node": "metric",
+        "port": "run"
+      }
+    },
+    {
+      "id": "e-checkpoint",
+      "from": {
+        "node": "trainer",
+        "port": "run"
+      },
+      "to": {
+        "node": "ckpt",
+        "port": "run"
+      }
+    },
+    {
+      "id": "e-metric-sink",
+      "from": {
+        "node": "metric",
+        "port": "metrics"
+      },
+      "to": {
+        "node": "metric-sink",
+        "port": "in"
+      }
+    }
+  ],
+  "settings": {
+    "launcher": "none",
+    "devices": [],
+    "runtime": {
+      "seed": 42
+    }
+  },
+  "step_graph": {
+    "nodes": [
+      {
+        "id": "batch",
+        "position": {
+          "x": 28,
+          "y": 40
+        },
+        "type": "batch.input",
+        "version": 1,
+        "implementation": {
+          "kind": "builtin",
+          "target": "builtin:BatchInput"
+        },
+        "fields": {},
+        "mode": "active"
+      },
+      {
+        "id": "x",
+        "position": {
+          "x": 260,
+          "y": 40
+        },
+        "type": "batch.select",
+        "version": 1,
+        "implementation": {
+          "kind": "builtin",
+          "target": "builtin:Select"
+        },
+        "fields": {
+          "key": {
+            "source": "literal",
+            "value": "features"
+          }
+        },
+        "mode": "active"
+      },
+      {
+        "id": "y",
+        "position": {
+          "x": 260,
+          "y": 210
+        },
+        "type": "batch.select",
+        "version": 1,
+        "implementation": {
+          "kind": "builtin",
+          "target": "builtin:Select"
+        },
+        "fields": {
+          "key": {
+            "source": "literal",
+            "value": "labels"
+          }
+        },
+        "mode": "active"
+      },
+      {
+        "id": "forward",
+        "position": {
+          "x": 500,
+          "y": 40
+        },
+        "type": "model.forward",
+        "version": 1,
+        "implementation": {
+          "kind": "builtin",
+          "target": "builtin:Forward"
+        },
+        "fields": {},
+        "mode": "active"
+      },
+      {
+        "id": "loss",
+        "position": {
+          "x": 740,
+          "y": 40
+        },
+        "type": "loss.evaluate",
+        "version": 1,
+        "implementation": {
+          "kind": "builtin",
+          "target": "builtin:LossCall"
+        },
+        "fields": {
+          "component": {
+            "source": "literal",
+            "value": "loss"
+          }
+        },
+        "mode": "active"
+      },
+      {
+        "id": "output",
+        "position": {
+          "x": 980,
+          "y": 40
+        },
+        "type": "train.output",
+        "version": 1,
+        "implementation": {
+          "kind": "builtin",
+          "target": "builtin:StepOutput"
+        },
+        "fields": {},
+        "mode": "active"
+      },
+      {
+        "id": "metric",
+        "position": {
+          "x": 740,
+          "y": 220
+        },
+        "type": "metric.evaluate",
+        "version": 1,
+        "implementation": {
+          "kind": "builtin",
+          "target": "builtin:MetricCall"
+        },
+        "fields": {
+          "component": {
+            "source": "literal",
+            "value": "metric"
+          },
+          "name": {
+            "source": "literal",
+            "value": "train/accuracy"
+          }
+        },
+        "mode": "active"
+      }
+    ],
+    "edges": [
+      {
+        "id": "s1",
+        "from": {
+          "node": "batch",
+          "port": "batch"
+        },
+        "to": {
+          "node": "x",
+          "port": "batch"
+        }
+      },
+      {
+        "id": "s2",
+        "from": {
+          "node": "batch",
+          "port": "batch"
+        },
+        "to": {
+          "node": "y",
+          "port": "batch"
+        }
+      },
+      {
+        "id": "s3",
+        "from": {
+          "node": "x",
+          "port": "value"
+        },
+        "to": {
+          "node": "forward",
+          "port": "features"
+        }
+      },
+      {
+        "id": "s4",
+        "from": {
+          "node": "forward",
+          "port": "predictions"
+        },
+        "to": {
+          "node": "loss",
+          "port": "predictions"
+        }
+      },
+      {
+        "id": "s5",
+        "from": {
+          "node": "y",
+          "port": "value"
+        },
+        "to": {
+          "node": "loss",
+          "port": "labels"
+        }
+      },
+      {
+        "id": "s6",
+        "from": {
+          "node": "loss",
+          "port": "loss"
+        },
+        "to": {
+          "node": "output",
+          "port": "loss"
+        }
+      },
+      {
+        "id": "s7",
+        "from": {
+          "node": "forward",
+          "port": "predictions"
+        },
+        "to": {
+          "node": "metric",
+          "port": "predictions"
+        }
+      },
+      {
+        "id": "s8",
+        "from": {
+          "node": "y",
+          "port": "value"
+        },
+        "to": {
+          "node": "metric",
+          "port": "labels"
+        }
+      },
+      {
+        "id": "s9",
+        "from": {
+          "node": "metric",
+          "port": "value"
+        },
+        "to": {
+          "node": "output",
+          "port": "metrics"
+        }
+      }
+    ]
+  },
+  "node_graph_version": 2
+}

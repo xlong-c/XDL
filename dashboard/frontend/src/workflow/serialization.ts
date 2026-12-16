@@ -7,9 +7,11 @@
  */
 
 import type { CatalogIndex } from './catalog'
-import { buildStarterGraph, defaultParams, indexStepCatalog, kindOf, targetOf } from './catalog'
+import { buildStarterGraph, canonicalType, defaultParams, indexStepCatalog, kindFromCanonicalType, kindOf, targetOf } from './catalog'
 import type {
   EditorState,
+  AtomicWorkflowGraph,
+  AtomicWorkflowNode,
   ExecutionProfile,
   Graph,
   JsonValue,
@@ -44,26 +46,37 @@ export function starterState(index: CatalogIndex): EditorState {
 }
 
 /** 把编辑器状态转换为待提交快照 (不含服务端 id). */
-export function toSnapshot(state: EditorState): WorkflowSnapshot {
+export function toSnapshot(state: EditorState, index: CatalogIndex): WorkflowSnapshot {
   return {
     version: SNAPSHOT_VERSION,
+    node_graph_version: 2,
     name: state.name.trim() || DEFAULT_WORKFLOW_NAME,
     execution_profile: state.executionProfile,
-    ...snapshotGraph(state),
-    ...(state.stepGraph ? { step_graph: snapshotGraph(state.stepGraph) } : {}),
+    ...snapshotGraph(state, index),
+    ...(state.stepGraph ? { step_graph: snapshotGraph(state.stepGraph, indexStepCatalog(index)) } : {}),
     settings: normalizeSettings(state.settings),
   }
 }
 
-function snapshotGraph(state: Graph): Graph {
+function snapshotGraph(state: Graph, index: CatalogIndex): AtomicWorkflowGraph {
   return {
-    nodes: state.nodes.map((node) => ({
+    nodes: state.nodes.map((node): AtomicWorkflowNode => ({
       id: node.id,
-      kind: node.kind,
-      target: node.target,
-      params: node.params,
+      type: canonicalType(node.kind, index),
+      version: node.version ?? 1,
+      implementation: {
+        kind: node.target.startsWith('registry:')
+          ? 'registered_component'
+          : node.target.startsWith('builtin:') ? 'builtin' : 'module',
+        target: node.target,
+      },
+      fields: node.fields ?? Object.fromEntries(
+        Object.entries(node.params).map(([name, value]) => [name, { source: 'literal', value }]),
+      ),
+      mode: node.mode ?? 'active',
       position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
       ...(node.metadata ? { metadata: node.metadata } : {}),
+      ...(node.pins ? { pins: node.pins } : {}),
     })),
     edges: state.edges.map((edge) => ({ id: edge.id, from: edge.from, to: edge.to })),
   }
@@ -152,6 +165,19 @@ export function parseDraft(raw: string | null, index: CatalogIndex): EditorState
   }
 }
 
+export function restoreSnapshot(snapshot: WorkflowSnapshot, index: CatalogIndex): EditorState {
+  const stepGraph = snapshot.step_graph
+    ? parseGraph(snapshot.step_graph as unknown as Record<string, unknown>, indexStepCatalog(index))
+    : undefined
+  return {
+    name: snapshot.name,
+    executionProfile: snapshot.execution_profile,
+    ...parseGraph(snapshot as unknown as Record<string, unknown>, index),
+    stepGraph,
+    settings: asSettings(snapshot.settings),
+  }
+}
+
 function parseGraph(record: Record<string, unknown>, index: CatalogIndex): Graph {
   const nodes: WorkflowNode[] = []
   const seen = new Set<string>()
@@ -176,16 +202,29 @@ function asNode(candidate: unknown, index: CatalogIndex): WorkflowNode | null {
   if (!candidate || typeof candidate !== 'object') return null
   const record = candidate as Record<string, unknown>
   const id = typeof record.id === 'string' ? record.id : ''
-  const kind = typeof record.kind === 'string' ? record.kind : ''
-  const target = typeof record.target === 'string' ? record.target : ''
+  const kind = typeof record.kind === 'string'
+    ? record.kind
+    : typeof record.type === 'string' ? kindFromCanonicalType(record.type, index) ?? '' : ''
+  const implementation = record.implementation && typeof record.implementation === 'object'
+    ? record.implementation as Record<string, unknown> : undefined
+  const target = typeof record.target === 'string'
+    ? record.target
+    : typeof implementation?.target === 'string' ? implementation.target : ''
   if (!id || !kind || !target) return null
   const kindSpec = kindOf(index, kind)
   if (!kindSpec) return null
   const targetSpec = targetOf(index, kind, target)
   if (!targetSpec) return null
-  const params = mergeParams(record.params, targetSpec.params, defaultParams(targetSpec))
+  const rawFields = record.fields && typeof record.fields === 'object' && !Array.isArray(record.fields)
+    ? record.fields as WorkflowNode['fields'] : undefined
+  const fieldParams = Object.fromEntries(Object.entries(rawFields ?? {}).flatMap(([name, field]) =>
+    field.source === 'literal' ? [[name, field.value]] : [],
+  ))
+  const params = mergeParams(record.params ?? fieldParams, targetSpec.params, defaultParams(targetSpec))
   const position = asPosition(record.position)
   const metadata = asMetadata(record.metadata)
+  const fields = rawFields
+  const mode = record.mode === 'disabled' || record.mode === 'bypassed' ? record.mode : 'active'
   return {
     id,
     kind,
@@ -193,6 +232,10 @@ function asNode(candidate: unknown, index: CatalogIndex): WorkflowNode | null {
     params,
     position,
     ...(metadata ? { metadata } : {}),
+    ...(typeof record.type === 'string' ? { type: record.type } : {}),
+    ...(typeof record.version === 'number' ? { version: record.version } : {}),
+    ...(fields ? { fields } : {}),
+    ...(record.mode === 'active' || record.mode === 'disabled' || record.mode === 'bypassed' ? { mode } : {}),
   }
 }
 

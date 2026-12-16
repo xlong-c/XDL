@@ -10,6 +10,7 @@ export function useRunStream(
   onState: (event: DashboardEvent) => void,
   refreshRuns: () => void,
   refreshArtifacts: () => void,
+  projectId?: string,
 ) {
   const [snapshot, setSnapshot] = useState<MetricSnapshot | null>(null)
   const [logs, setLogs] = useState<DashboardEvent[]>([])
@@ -54,13 +55,14 @@ export function useRunStream(
     }
     const load = async () => {
       try {
-        const next = await api.metrics(runId, { view: 'recent' }, controller.signal)
+        const next = await api.metrics(runId, { view: 'recent' }, controller.signal, projectId)
         if (controller.signal.aborted) return
         // Events committed during the fetch replay from this exact watermark.
         setSnapshot(next)
-        void api.events(runId, controller.signal).then(({ events }) => mergeLogs(events)).catch(() => undefined)
+        void api.events(runId, controller.signal, projectId).then(({ events }) => mergeLogs(events)).catch(() => undefined)
         let opened = false
-        const connection = subscribe(`/api/runs/${encodeURIComponent(runId)}/stream?after=${next.snapshot_event_id}`, {
+        const scope = projectId ? `&project_id=${encodeURIComponent(projectId)}` : ''
+        const connection = subscribe(`/api/runs/${encodeURIComponent(runId)}/stream?after=${next.snapshot_event_id}${scope}`, {
           metrics: metric,
           train_epoch_end: metric,
           validation_epoch_end: metric,
@@ -104,7 +106,7 @@ export function useRunStream(
       window.clearTimeout(timer)
       cancelAnimationFrame(metricFrame)
     }
-  }, [runId, onState, refreshRuns, refreshArtifacts, retry])
+  }, [runId, onState, refreshRuns, refreshArtifacts, projectId, retry])
 
   return { snapshot, logs, state, retry: () => setRetry((value) => value + 1) }
 }

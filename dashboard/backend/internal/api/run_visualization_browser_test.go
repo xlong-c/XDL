@@ -77,7 +77,10 @@ func TestRunVisualizationBrowserFixture(t *testing.T) {
 	hub := events.NewHub(64)
 	workers := runner.New(cfg, db, hub)
 	manager := queue.New(cfg, db, server.catalog, server.workflows, workers, hub, nil)
-	server = NewServer(cfg, db, manager, server.catalog, server.workflows, nil, hub)
+	server, err = NewServer(cfg, db, manager, server.catalog, server.workflows, nil, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
 	history := fixtureRun(t, db, "browser-history-20001")
 	typed := fixtureRun(t, db, "browser-typed")
 	putEvent(t, db, typed.ID, "run_state", map[string]any{"state": "running", "validation_configured": true})

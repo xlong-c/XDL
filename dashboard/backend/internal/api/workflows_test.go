@@ -84,7 +84,7 @@ func newTestServer(t *testing.T, checker workflow.SemanticChecker) (*Server, *st
 	workflowCatalogPath := filepath.Join(root, "xdl", "workflow", "node_catalog.json")
 	writeFile(t, workflowCatalogPath, testWorkflowCatalog)
 
-	catalog, err := templates.Load(catalogPath, root, filepath.Join(root, "data"))
+	catalog, err := templates.Open(catalogPath, root, filepath.Join(root, "data"))
 	if err != nil {
 		t.Fatalf("load templates: %v", err)
 	}
@@ -106,7 +106,11 @@ func newTestServer(t *testing.T, checker workflow.SemanticChecker) (*Server, *st
 	hub := events.NewHub(64)
 	jobRunner := runner.New(cfg, database, hub)
 	manager := queue.New(cfg, database, catalog, workflowCatalog, jobRunner, hub, nil)
-	return NewServer(cfg, database, manager, catalog, workflowCatalog, checker, hub), database, cfg
+	server, err := NewServer(cfg, database, manager, catalog, workflowCatalog, checker, hub)
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	return server, database, cfg
 }
 
 func fixtureSnapshot(t *testing.T, name string) []byte {

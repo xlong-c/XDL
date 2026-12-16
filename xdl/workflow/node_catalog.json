@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "catalog_version": "1",
+  "catalog_version": "2",
   "limits": {
     "max_nodes": 64,
     "max_edges": 256,
@@ -32,6 +32,29 @@
     "scalar": "0 维浮点张量",
     "metric_value": "名称与指标值"
   },
+  "atomic_types": [
+    {"type":"data.source","runtime_kind":"dataset","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"data.transform","runtime_kind":"transform","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"data.split","runtime_kind":"dataset_split","version":1,"implementation_kinds":["builtin","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"data.collate","runtime_kind":"collate","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"data.batch","runtime_kind":"dataloader","version":1,"implementation_kinds":["builtin","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"model.construct","runtime_kind":"model","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"loss.construct","runtime_kind":"loss","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"optim.construct","runtime_kind":"optimizer","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"schedule.construct","runtime_kind":"scheduler","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"metric.construct","runtime_kind":"metric","version":1,"implementation_kinds":["registered_component","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"train.loop","runtime_kind":"trainer","version":1,"implementation_kinds":["builtin","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"artifact.checkpoint","runtime_kind":"checkpoint","version":1,"implementation_kinds":["builtin","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"observe.callback","runtime_kind":"callback","version":1,"implementation_kinds":["builtin","module"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"graph.sink","runtime_kind":"sink","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"batch.input","runtime_kind":"BatchInput","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"batch.select","runtime_kind":"Select","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"model.forward","runtime_kind":"Forward","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"loss.evaluate","runtime_kind":"LossCall","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"metric.evaluate","runtime_kind":"MetricCall","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"loss.combine","runtime_kind":"WeightedSum","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]},
+    {"type":"train.output","runtime_kind":"StepOutput","version":1,"implementation_kinds":["builtin"],"field_sources":["literal"],"modes":["active"]}
+  ],
   "kinds": [
     {
       "kind": "transform",
@@ -1057,6 +1080,65 @@
               "default": 1,
               "min": 1,
               "max": 1000
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "callback",
+      "label": "训练回调",
+      "group": "运行",
+      "summary": "附加到训练循环, 在 Trainer 生命周期内运行",
+      "profiles": [
+        "schema-v1",
+        "dag-runtime"
+      ],
+      "inputs": [
+        {
+          "name": "run",
+          "type": "run",
+          "required": true
+        }
+      ],
+      "outputs": [],
+      "targets": [
+        {
+          "target": "registry:Timer",
+          "label": "Timer",
+          "summary": "记录训练与验证耗时",
+          "params": [
+            {
+              "name": "verbose",
+              "type": "boolean",
+              "label": "详细日志",
+              "required": false,
+              "default": false
+            }
+          ]
+        },
+        {
+          "target": "registry:LearningRateMonitor",
+          "label": "LearningRateMonitor",
+          "summary": "记录优化器学习率",
+          "params": [
+            {
+              "name": "logging_interval",
+              "type": "enum",
+              "label": "记录间隔",
+              "required": false,
+              "default": "epoch",
+              "options": [
+                "epoch",
+                "step"
+              ]
+            },
+            {
+              "name": "verbose",
+              "type": "boolean",
+              "label": "详细日志",
+              "required": false,
+              "default": false
             }
           ]
         }

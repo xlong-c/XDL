@@ -126,6 +126,7 @@ func Validate(snapshot Snapshot, catalog *Catalog) []Issue {
 		))
 	}
 	issues = append(issues, validateEnvelope(snapshot, limits, catalog)...)
+	issues = append(issues, validateNodeGraphVersion(snapshot)...)
 	issues = append(issues, validateNodes(snapshot.Nodes, limits)...)
 	issues = append(issues, validateEdges(snapshot, limits)...)
 	if _, err := snapshot.TopologicalOrder(); err != nil {
@@ -140,6 +141,55 @@ func Validate(snapshot Snapshot, catalog *Catalog) []Issue {
 		for _, issue := range stepIssues {
 			issue.Path = "step_graph/" + issue.Path
 			issues = append(issues, issue)
+		}
+	}
+	return issues
+}
+
+func validateNodeGraphVersion(snapshot Snapshot) []Issue {
+	issues := make([]Issue, 0)
+	containsAtomic := func(nodes []Node) bool {
+		for _, node := range nodes {
+			if node.Type != "" {
+				return true
+			}
+		}
+		return false
+	}
+	if snapshot.NodeGraphVersion != 0 && snapshot.NodeGraphVersion != 2 {
+		issues = append(issues, ErrorIssue(CodeUnsupportedVersion,
+			fmt.Sprintf("不支持的 node_graph_version %d, 只接受 2", snapshot.NodeGraphVersion), "node_graph_version"))
+	}
+	if snapshot.NodeGraphVersion != 2 && (containsAtomic(snapshot.Nodes) || (snapshot.StepGraph != nil && containsAtomic(snapshot.StepGraph.Nodes))) {
+		issues = append(issues, ErrorIssue(CodeInvalidSnapshot, "包含 atomic 节点时必须声明 node_graph_version=2", "node_graph_version"))
+	}
+	if snapshot.NodeGraphVersion == 2 {
+		issues = append(issues, validateAtomicNodes(snapshot.Nodes, "nodes")...)
+		if snapshot.StepGraph != nil {
+			issues = append(issues, validateAtomicNodes(snapshot.StepGraph.Nodes, "step_graph/nodes")...)
+		}
+	}
+	return issues
+}
+
+func validateAtomicNodes(nodes []Node, path string) []Issue {
+	issues := make([]Issue, 0)
+	for index, node := range nodes {
+		nodePath := fmt.Sprintf("%s/%d", path, index)
+		if node.Type == "" {
+			issues = append(issues, ErrorIssue(CodeInvalidSnapshot, "原子节点必须声明 type", nodePath+"/type"))
+			continue
+		}
+		implementationKind, hasKind := node.Implementation["kind"].(string)
+		target, hasTarget := node.Implementation["target"].(string)
+		if !hasKind || (implementationKind != "registered_component" && implementationKind != "builtin" && implementationKind != "module") || !hasTarget || strings.TrimSpace(target) == "" {
+			issues = append(issues, ErrorIssue(CodeInvalidSnapshot, "原子节点 implementation 必须声明受支持的 kind 和非空 target", nodePath+"/implementation"))
+		}
+		if node.Version < 1 {
+			issues = append(issues, ErrorIssue(CodeInvalidSnapshot, "原子节点 version 必须是正整数", nodePath+"/version"))
+		}
+		if node.Mode != "active" && node.Mode != "disabled" && node.Mode != "bypassed" {
+			issues = append(issues, ErrorIssue(CodeInvalidSnapshot, "原子节点 mode 不受支持", nodePath+"/mode"))
 		}
 	}
 	return issues
@@ -231,6 +281,9 @@ func validateNodes(nodes []Node, limits Limits) []Issue {
 			continue
 		}
 		seen[node.ID] = index
+		if node.Type != "" {
+			continue
+		}
 		if strings.TrimSpace(node.Kind) == "" {
 			issues = append(issues, Issue{
 				Code:    CodeInvalidSnapshot,

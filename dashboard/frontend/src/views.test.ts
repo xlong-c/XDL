@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { filterRuns, sortRuns } from './run_archive'
+import { devicesLabel, filterRuns, outcomeLabel, sortRuns } from './run_archive'
 import { formatRate, pathFor } from './host_signals'
 import type { Run } from './api'
 
@@ -34,6 +34,26 @@ describe('sortRuns', () => {
   it('sorts by name without mutating input', () => {
     expect(sortRuns(runs, { key: 'name', dir: 1 }).map((r) => r.id)).toEqual(['a', 'b', 'c'])
     expect(runs.map((r) => r.id)).toEqual(['b', 'a', 'c'])
+  })
+})
+
+describe('devicesLabel', () => {
+  it('distinguishes CPU from GPU index zero', () => {
+    expect(devicesLabel(undefined)).toBe('cpu')
+    expect(devicesLabel([])).toBe('cpu')
+    expect(devicesLabel([0])).toBe('GPU 0')
+    expect(devicesLabel([0, 2])).toBe('GPU 0, 2')
+  })
+})
+
+describe('outcomeLabel', () => {
+  it('collapses multiline errors into a one-line archive summary', () => {
+    expect(outcomeLabel(run('bad', { status: 'failed', error_message: 'line one\n  line two' }))).toBe('line one line two')
+  })
+  it('summarizes checkpoints and successful runs without errors', () => {
+    expect(outcomeLabel(run('ckpt', { checkpoint_path: '/runs/a/checkpoints/epoch_2_last_checkpoint' }))).toBe('checkpoint · epoch_2_last_checkpoint')
+    expect(outcomeLabel(run('done'))).toBe('completed')
+    expect(outcomeLabel(run('silent', { status: 'failed' }))).toBe('—')
   })
 })
 

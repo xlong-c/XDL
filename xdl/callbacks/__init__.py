@@ -1,3 +1,5 @@
+from xdl.utils.registry import register_callback
+
 from .base import Callback
 from .attention_rollout import AttentionRolloutCallback
 from .console_callback import ConsoleCallback
@@ -21,6 +23,9 @@ from .timer import Timer
 from .torch_profiler import TorchProfilerCallback
 from .tqdm_callback import TqdmCallback
 from .wandb_callback import WandbCallback
+
+register_callback("Timer")(Timer)
+register_callback("LearningRateMonitor")(LearningRateMonitor)
 
 __all__ = [
     "Callback",

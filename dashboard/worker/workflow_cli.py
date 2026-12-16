@@ -14,10 +14,23 @@ import sys
 import traceback
 from typing import Any, Dict, Mapping, Optional
 
+from .workflow_catalog import load_workflow_catalog
+from .workflow_component_metadata import describe_components
 from .workflow_compiler import CompileOptions, compile_workflow, validate_only
+from .workflow_export import ExportOptions, export_workflow
+from .workflow_import import import_workflow
 from .workflow_model import COMPILER_VERSION, payload_for_exception
+from .script_analysis import analyze_script
 
-VALID_ACTIONS = ("validate", "compile")
+VALID_ACTIONS = (
+    "validate",
+    "compile",
+    "describe_components",
+    "import",
+    "export",
+    "analyze_script",
+    "inspect_script",
+)
 
 
 def handle_request(request: Mapping[str, Any]) -> Dict[str, Any]:
@@ -44,6 +57,82 @@ def handle_request(request: Mapping[str, Any]) -> Dict[str, Any]:
         return payload_for_exception(
             ValueError("options 必须是 JSON 对象"), action=str(action)
         )
+    if action == "inspect_script":
+        from .script_inspector import inspect_source, yaml_fields
+
+        try:
+            info = inspect_source(request["source"], request.get("overrides"))
+            if request.get("yaml_source") is not None:
+                info["yaml_fields"], _ = yaml_fields(
+                    request["yaml_source"], request.get("yaml_overrides")
+                )
+            return {"ok": True, "action": action, **info}
+        except (ValueError, SyntaxError, OverflowError, RecursionError) as exc:
+            return {"ok": False, "action": action, "message": str(exc)}
+    if action == "describe_components":
+        catalog = load_workflow_catalog(_optional_text(raw_options.get("catalog_path")))
+        return {
+            "ok": True,
+            "action": action,
+            "components": describe_components(catalog),
+        }
+    if action == "import":
+        source_format = str(request.get("source_format") or "json")
+        source: Any = request.get("snapshot")
+        if source_format == "yaml":
+            source = request.get("yaml")
+            if isinstance(source, Mapping):
+                source = dict(source)
+        imported = import_workflow(
+            source_format,
+            source,
+            catalog_path=_optional_text(raw_options.get("catalog_path")),
+        )
+        payload = imported.as_dict()
+        payload["action"] = action
+        payload["compiler_version"] = COMPILER_VERSION
+        return payload
+    if action == "export":
+        export_options = request.get("export_options") or request.get("options") or {}
+        if not isinstance(export_options, Mapping):
+            raise ValueError("export_options 必须是 JSON 对象")
+        exported = export_workflow(
+            request.get("snapshot"),
+            ExportOptions(
+                output_dir=str(export_options.get("output_dir") or "."),
+                mode=str(export_options.get("mode") or "standard"),
+                overwrite=bool(export_options.get("overwrite", False)),
+                dry_run=bool(export_options.get("dry_run", False)),
+                data_root=_optional_text(export_options.get("data_root")),
+                project_root=_optional_text(export_options.get("project_root")),
+                catalog_path=_optional_text(export_options.get("catalog_path")),
+                system_overrides=_system_overrides(
+                    export_options.get("system_overrides")
+                ),
+            ),
+        )
+        payload = exported.as_dict()
+        payload["action"] = action
+        payload["compiler_version"] = COMPILER_VERSION
+        return payload
+    if action == "analyze_script":
+        path = _optional_text(request.get("path"))
+        if not path:
+            raise ValueError("analyze_script 需要 path")
+        analyzed = analyze_script(
+            path,
+            source=request.get("source")
+            if isinstance(request.get("source"), str)
+            else None,
+            bindings=request.get("bindings")
+            if isinstance(request.get("bindings"), list)
+            else None,
+            catalog_path=_optional_text(raw_options.get("catalog_path")),
+        )
+        payload = analyzed.as_dict()
+        payload["action"] = action
+        payload["compiler_version"] = COMPILER_VERSION
+        return payload
     options = CompileOptions(
         data_root=_optional_text(raw_options.get("data_root")),
         project_root=_optional_text(raw_options.get("project_root")),

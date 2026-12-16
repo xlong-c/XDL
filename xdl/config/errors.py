@@ -52,6 +52,14 @@ class ComponentResolutionError(ConfigError):
         super().__init__(message)
 
 
+class CallbackBuildError(ConfigError):
+    """回调列表中的组件构造失败, 保留位置供调用方定位."""
+
+    def __init__(self, index: int, target: object, cause: Exception) -> None:
+        self.index = index
+        super().__init__(f"callbacks[{index}] {target!r}: {cause}")
+
+
 class UnusedConfigWarning(UserWarning):
     """配置中存在未消费字段。"""
 

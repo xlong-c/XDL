@@ -1,0 +1,41 @@
+version: 1
+id: polyp-seg-unet
+label: Polyp 分割 (U-Net, Kvasir-SEG)
+summary: "CPU 可跑的息肉分割试用模板: U-Net + CE, IoU/Dice 验证, 预览图与 checkpoint, 原生 tfevents 导出."
+fields:
+  - path: runtime.experiment_name
+    type: string
+    label: 实验名
+    default: polyp_seg
+  - path: runtime.data_dir
+    type: data_directory
+    label: 数据集目录 (相对 data_root)
+    default: polyp
+  - path: trainer.max_epochs
+    type: integer
+    label: epochs
+    default: 3
+    min: 1
+    max: 20
+  - path: trainer.batch_size
+    type: integer
+    label: batch size
+    default: 8
+    min: 1
+    max: 32
+  - path: task.params.lr
+    type: number
+    label: 学习率
+    default: 0.001
+  - path: task.params.base_dim
+    type: integer
+    label: U-Net base dim
+    default: 16
+    min: 8
+    max: 64
+  - path: dataloader_defaults.num_workers
+    type: integer
+    label: num workers
+    default: 2
+    min: 0
+    max: 8

@@ -41,7 +41,7 @@ func TestWorkflowTrainingE2E(t *testing.T) {
 	cfg.OutputRoot = t.TempDir()
 	cfg.PythonExecutable = python
 	cfg.MetricsInterval = time.Second
-	catalog, err := templates.Load(filepath.Join(root, "dashboard/templates/catalog.json"), root, cfg.DataRoot)
+	catalog, err := templates.Open(filepath.Join(root, "dashboard/templates/catalog.json"), root, cfg.DataRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,46 +60,76 @@ func TestWorkflowTrainingE2E(t *testing.T) {
 	checker := workflow.NewCompilerChecker(workflow.CompilerConfig{
 		PythonExecutable: python, ProjectRoot: root, DataRoot: cfg.DataRoot,
 	})
-	server := NewServer(cfg, database, manager, catalog, nodes, checker, hub)
+	server, err := NewServer(cfg, database, manager, catalog, nodes, checker, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		profile, fixture string
 		steps, epochs    int
-		gpu              bool
+		gpu, callbacks   bool
 	}{
-		{workflow.ProfileSchemaV1, "synthetic-cpu-demo.json", 8, 1, false},
-		{workflow.ProfileDagRuntime, "dag-runtime-demo.json", 6, 1, false},
-		{workflow.ProfileDagRuntime, "step-graph-cpu-demo.json", 64, 4, false},
-		{workflow.ProfileDagRuntime, "step-graph-cpu-demo.json", 64, 4, true},
+		{workflow.ProfileSchemaV1, "synthetic-cpu-demo.json", 8, 1, false, false},
+		{workflow.ProfileDagRuntime, "dag-runtime-demo.json", 6, 1, false, false},
+		{workflow.ProfileDagRuntime, "step-graph-cpu-demo.json", 64, 4, false, false},
+		{workflow.ProfileDagRuntime, "atomic-nodes-cpu-demo.json", 64, 4, false, false},
+		{workflow.ProfileDagRuntime, "step-graph-cpu-demo.json", 64, 4, true, false},
+		{workflow.ProfileSchemaV1, "synthetic-cpu-demo.json", 8, 1, false, true},
+		{workflow.ProfileDagRuntime, "dag-runtime-demo.json", 6, 1, false, true},
+		{workflow.ProfileSchemaV1, "synthetic-cpu-demo.json", 8, 1, true, true},
+		{workflow.ProfileDagRuntime, "dag-runtime-demo.json", 6, 1, true, true},
 	} {
 		name := tc.fixture
+		if tc.callbacks {
+			name += "/callbacks"
+		}
 		if tc.gpu {
 			name += "/cuda"
 		}
 		t.Run(name, func(t *testing.T) {
 			if tc.gpu && os.Getenv("XDL_DASHBOARD_E2E_CUDA") != "1" {
-				t.Skip("set XDL_DASHBOARD_E2E_CUDA=1 to exercise checkpoint recovery on GPU 0")
+				t.Skip("set XDL_DASHBOARD_E2E_CUDA=1 to exercise workflow training on GPU 0")
 			}
 			snapshot, err := workflow.DecodeSnapshot(fixtureSnapshot(t, tc.fixture))
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, node := range snapshot.Nodes {
+			for index := range snapshot.Nodes {
+				node := &snapshot.Nodes[index]
 				switch node.ID {
 				case "trainer":
-					node.Params["batch_size"] = 8
-					node.Params["max_epochs"] = tc.epochs
+					setWorkflowNodeField(node, "batch_size", 8)
+					setWorkflowNodeField(node, "max_epochs", tc.epochs)
 				case "ds":
 					if snapshot.StepGraph != nil {
-						node.Params["num_samples"] = 168
+						setWorkflowNodeField(node, "num_samples", 168)
 					}
 				case "ds-b":
-					node.Params["num_samples"] = 16
+					setWorkflowNodeField(node, "num_samples", 16)
+				case "ckpt":
+					setWorkflowNodeField(node, "save_top_k", tc.epochs)
 				}
 			}
-			if snapshot.StepGraph != nil {
+			hasCheckpoint := false
+			for _, node := range snapshot.Nodes {
+				if node.ID == "ckpt" {
+					hasCheckpoint = true
+					break
+				}
+			}
+			if (snapshot.StepGraph != nil || tc.callbacks) && !hasCheckpoint {
 				snapshot.Nodes = append(snapshot.Nodes, workflow.Node{ID: "ckpt", Kind: "checkpoint", Target: "builtin:ModelCheckpoint", Params: map[string]any{"save_top_k": tc.epochs}})
 				snapshot.Edges = append(snapshot.Edges, workflow.Edge{ID: "e-checkpoint", From: workflow.PortRef{Node: "trainer", Port: "run"}, To: workflow.PortRef{Node: "ckpt", Port: "run"}})
+			}
+			if tc.callbacks {
+				for _, callback := range []workflow.Node{
+					{ID: "z-timer", Kind: "callback", Target: "registry:Timer", Params: map[string]any{"verbose": true}},
+					{ID: "a-lr", Kind: "callback", Target: "registry:LearningRateMonitor", Params: map[string]any{"verbose": true}},
+				} {
+					snapshot.Nodes = append(snapshot.Nodes, callback)
+					snapshot.Edges = append(snapshot.Edges, workflow.Edge{ID: "e-" + callback.ID, From: workflow.PortRef{Node: "trainer", Port: "run"}, To: workflow.PortRef{Node: callback.ID, Port: "run"}})
+				}
 			}
 			raw, err := json.Marshal(snapshot)
 			if err != nil {
@@ -149,7 +179,24 @@ func TestWorkflowTrainingE2E(t *testing.T) {
 			}
 			runPath := "/api/runs/" + decodeBody(t, response)["id"].(string)
 			assertWorkflowFinished(t, server, runPath, saved, tc.epochs, tc.steps, 0)
+			if snapshot.NodeGraphVersion == 2 {
+				metrics := metricSnapshot(t, server, filepath.Base(runPath), "view=recent")
+				found := false
+				for _, sample := range metrics.Metrics {
+					if _, ok := sample.Metrics["train/accuracy"]; ok {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("atomic MetricCall did not produce train/accuracy: %+v", metrics.Metrics)
+				}
+			}
+			if tc.callbacks {
+				assertWorkflowCallbackEvidence(t, server, runPath)
+			}
 			if snapshot.StepGraph == nil {
+				assertWorkflowCheckpoint(t, server, runPath)
 				return
 			}
 
@@ -228,6 +275,20 @@ func TestWorkflowTrainingE2E(t *testing.T) {
 			}
 		})
 	}
+}
+
+func setWorkflowNodeField(node *workflow.Node, name string, value any) {
+	if node.Type == "" {
+		if node.Params == nil {
+			node.Params = make(map[string]any)
+		}
+		node.Params[name] = value
+		return
+	}
+	if node.Fields == nil {
+		node.Fields = make(map[string]any)
+	}
+	node.Fields[name] = map[string]any{"source": "literal", "value": value}
 }
 
 // Each paused fixture uses the checkpoint emitted by the real CPU worker at step 16.
@@ -314,7 +375,8 @@ func assertWorkflowFinished(t *testing.T, server *Server, runPath string, saved 
 				}
 				config := run["config"].(map[string]any)
 				if run["status"] != store.StatusSucceeded || run["last_step"] != float64(steps) ||
-					run["total_train_steps"] != float64(steps) || run["last_epoch"] != float64(epochs) || config["max_epochs"] != float64(epochs) ||
+					run["total_train_steps"] != float64(steps) || run["last_epoch"] != float64(epochs) ||
+					(saved["execution_profile"] == workflow.ProfileSchemaV1 && config["max_epochs"] != float64(epochs)) ||
 					run["compiler_version"] == nil || run["workflow_id"] != saved["id"] ||
 					run["workflow_snapshot_hash"] != saved["snapshot_hash"] {
 					t.Fatalf("unexpected run metadata (want %d epochs, %d steps): %+v", epochs, steps, run)
@@ -339,4 +401,46 @@ func assertWorkflowFinished(t *testing.T, server *Server, runPath string, saved 
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for training: %+v", history)
+}
+
+func assertWorkflowCallbackEvidence(t *testing.T, server *Server, runPath string) {
+	t.Helper()
+	response := do(t, server, http.MethodGet, runPath+"/events", nil)
+	var payload struct{ Events []eventResponse }
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &payload) != nil {
+		t.Fatalf("read callback evidence: %d %s", response.Code, response.Body.String())
+	}
+	var timer, learningRate int
+	for _, event := range payload.Events {
+		if event.Type != "log" {
+			continue
+		}
+		message, _ := event.Payload["message"].(string)
+		if strings.Contains(message, "Training completed in") {
+			timer++
+		}
+		if strings.Contains(message, "LearningRateMonitor -") && strings.Contains(message, "lr=1.000000e-02") {
+			learningRate++
+		}
+	}
+	if timer != 1 || learningRate != 1 {
+		t.Fatalf("want one completion summary and one LR observation, got timer=%d lr=%d: %+v", timer, learningRate, payload.Events)
+	}
+	t.Logf("worker logs contain %d Timer completion and %d LR observation at lr=1.000000e-02", timer, learningRate)
+}
+
+func assertWorkflowCheckpoint(t *testing.T, server *Server, runPath string) {
+	t.Helper()
+	response := do(t, server, http.MethodGet, runPath+"/artifacts", nil)
+	var indexed struct{ Artifacts []artifactResponse }
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &indexed) != nil {
+		t.Fatalf("read workflow artifacts: %d %s", response.Code, response.Body.String())
+	}
+	for _, item := range indexed.Artifacts {
+		if item.Kind == "checkpoint" && item.SizeBytes > 0 {
+			t.Logf("checkpoint %s (%d bytes)", item.Path, item.SizeBytes)
+			return
+		}
+	}
+	t.Fatalf("no checkpoint after workflow training: %+v", indexed.Artifacts)
 }

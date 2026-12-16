@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks'
 import { api, MetricSnapshot, Run } from './api'
 import { runColor } from './run_colors'
 import type { Theme } from './theme'
+import { useI18n } from './i18n'
 
 /** 与调度层 ACTIVE 语义一致: 这些状态的 run 占用卡或 CPU 槽, 进入矩阵. */
 export const ACTIVE_STATUSES = new Set(['queued', 'validating', 'starting', 'running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
@@ -46,7 +47,7 @@ function bestValidation(snapshot?: MetricSnapshot): string {
   return '—'
 }
 
-function useRunMatrix(ids: string[]): Record<string, MetricSnapshot> {
+function useRunMatrix(ids: string[], projectId?: string): Record<string, MetricSnapshot> {
   const [snapshots, setSnapshots] = useState<Record<string, MetricSnapshot>>({})
   const key = ids.join(',')
   useEffect(() => {
@@ -56,7 +57,7 @@ function useRunMatrix(ids: string[]): Record<string, MetricSnapshot> {
     const load = async () => {
       const results = await Promise.all(ids.map(async (id) => {
         try {
-          return [id, await api.metrics(id, { view: 'recent' }, controller.signal)] as const
+          return [id, await api.metrics(id, { view: 'recent' }, controller.signal, projectId)] as const
         } catch {
           return null
         }
@@ -76,17 +77,19 @@ function useRunMatrix(ids: string[]): Record<string, MetricSnapshot> {
   return snapshots
 }
 
-export function RunMatrix({ runs, compareIds, onToggleCompare, onSelect, theme }: {
+export function RunMatrix({ runs, compareIds, onToggleCompare, onSelect, theme, projectId }: {
   runs: Run[]
   compareIds: string[]
   onToggleCompare: (id: string) => void
   onSelect: (id: string) => void
   theme: Theme
+  projectId?: string
 }) {
+  const { l } = useI18n()
   const active = runs.filter((run) => ACTIVE_STATUSES.has(run.status))
-  const snapshots = useRunMatrix(active.map((run) => run.id))
-  return <section className="run-matrix" aria-label="Active runs">
-    <div className="matrix-head"><span>ACTIVE RUNS · {active.length}</span><span>tick to compare (max {COMPARE_LIMIT}) · click name to focus</span></div>
+  const snapshots = useRunMatrix(active.map((run) => run.id), projectId)
+  return <section className={`run-matrix ${active.length ? '' : 'is-empty'}`} aria-label="Active runs">
+    <div className="matrix-head"><span>{l(`ACTIVE RUNS · ${active.length}`, `活跃运行 · ${active.length}`)}</span><span>{l(`tick to compare (max ${COMPARE_LIMIT}) · click name to focus`, `勾选对比 (最多 ${COMPARE_LIMIT} 条) · 点击名称聚焦`)}</span></div>
     {active.length ? active.map((run, index) => {
       const snapshot = snapshots[run.id]
       const name = run.config?.name ?? run.config?.workflow_name ?? run.template_id
@@ -98,16 +101,16 @@ export function RunMatrix({ runs, compareIds, onToggleCompare, onSelect, theme }
       const path = values.length > 1 ? values.map((value, k) => `${k ? 'L' : 'M'}${(k / (values.length - 1) * 80).toFixed(1)},${(20 - Math.min(1, Math.max(0, value / 3)) * 18).toFixed(1)}`).join('') : ''
       const checked = compareIds.includes(run.id)
       return <div className="matrix-row" key={run.id}>
-        <input type="checkbox" className="matrix-check" checked={checked} disabled={!checked && compareIds.length >= COMPARE_LIMIT} aria-label={`Compare ${name}`} onChange={() => onToggleCompare(run.id)} />
-        <button type="button" className="matrix-name" onClick={() => onSelect(run.id)} title={`Focus ${name}`}>
+        <input type="checkbox" className="matrix-check" checked={checked} disabled={!checked && compareIds.length >= COMPARE_LIMIT} aria-label={l(`Compare ${name}`, `对比 ${name}`)} onChange={() => onToggleCompare(run.id)} />
+        <button type="button" className="matrix-name" onClick={() => onSelect(run.id)} title={l(`Focus ${name}`, `聚焦 ${name}`)}>
           <span className={`status-marker ${run.status}`} /><strong>{name}</strong>
         </button>
-        <span className="matrix-devices">{(run.devices ?? []).length ? (run.devices ?? []).map((device) => <i key={device} style={{ background: color }} title={`GPU ${device}`}>{device}</i>) : <em>cpu</em>}</span>
+        <span className="matrix-devices">{(run.devices ?? []).length ? (run.devices ?? []).map((device) => <i key={device} style={{ background: color }} title={`GPU ${device}`}>{device}</i>) : <em>{l('cpu', 'CPU')}</em>}</span>
         <span className="matrix-progress"><span className="bar"><i style={{ width: `${progress}%`, background: color }} /></span><small>{run.last_step.toLocaleString()}{total > 0 ? `/${total.toLocaleString()}` : ''}</small></span>
         <span className="matrix-loss">{loss == null ? '—' : loss.toFixed(3)}</span>
         <span className="matrix-best">{bestValidation(snapshot)}</span>
-        <svg className="matrix-spark" viewBox="0 0 80 20" preserveAspectRatio="none" aria-label={`${name} loss trend`}>{path && <path d={path} fill="none" stroke={color} stroke-width="1.3" />}</svg>
+        <svg className="matrix-spark" viewBox="0 0 80 20" preserveAspectRatio="none" aria-label={l(`${name} loss trend`, `${name} loss 趋势`)}>{path && <path d={path} fill="none" stroke={color} stroke-width="1.3" />}</svg>
       </div>
-    }) : <div className="console-empty">no active runs</div>}
+    }) : <div className="matrix-empty">{l('No active runs · showing the latest recorded run below', '当前没有活跃运行 · 下方显示最近一条历史记录')}</div>}
   </section>
 }

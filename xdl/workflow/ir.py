@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from .catalog import WorkflowLimits, load_catalog
+from .catalog import AtomicNodeSpec, WorkflowLimits, load_catalog
 from .errors import (
     CYCLE_DETECTED,
     DUPLICATE_EDGE,
@@ -55,6 +56,11 @@ class WorkflowNode:
     params: Mapping[str, Any] = field(default_factory=dict)
     position: Optional[Mapping[str, float]] = None
     metadata: Optional[Mapping[str, Any]] = None
+    type: Optional[str] = None
+    version: int = 1
+    fields: Mapping[str, Any] = field(default_factory=dict)
+    mode: str = "active"
+    pins: Mapping[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -63,6 +69,17 @@ class WorkflowNode:
             "target": self.target,
             "params": dict(self.params),
         }
+        if self.type is not None:
+            payload.update(
+                {
+                    "type": self.type,
+                    "version": self.version,
+                    "fields": dict(self.fields),
+                    "mode": self.mode,
+                }
+            )
+        if self.pins:
+            payload["pins"] = dict(self.pins)
         if self.position is not None:
             payload["position"] = dict(self.position)
         if self.metadata is not None:
@@ -114,6 +131,7 @@ class WorkflowSnapshot:
     edges: Tuple[WorkflowEdge, ...]
     settings: Mapping[str, Any] = field(default_factory=dict)
     step_graph: Optional[StepGraph] = None
+    node_graph_version: int = 1
 
     def node_map(self) -> Dict[str, WorkflowNode]:
         """返回节点 ID 到节点的映射."""
@@ -166,6 +184,7 @@ class WorkflowSnapshot:
         payload: Dict[str, Any] = {
             "kind": SNAPSHOT_KIND,
             "version": self.version,
+            "node_graph_version": self.node_graph_version,
             "name": self.name,
             "execution_profile": self.execution_profile,
             "nodes": [
@@ -203,10 +222,13 @@ def validate_structure(
     catalog_path: Optional[str] = None,
 ) -> List[Issue]:
     """校验快照的结构与规模, 返回全部问题."""
-    resolved_limits = limits or load_catalog(catalog_path).limits
+    catalog = load_catalog(catalog_path)
+    resolved_limits = limits or catalog.limits
     issues: List[Issue] = []
     if not isinstance(payload, Mapping):
         return [error_issue(INVALID_SNAPSHOT, "workflow snapshot 必须是 JSON 对象")]
+
+    payload = _normalize_node_graph_payload(payload, catalog.atomic_types)
 
     version = payload.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
@@ -227,6 +249,7 @@ def validate_structure(
         ]
 
     issues.extend(_validate_envelope(payload, resolved_limits))
+    issues.extend(_validate_node_graph_schema(payload, catalog.atomic_types))
     issues.extend(_validate_size(payload, resolved_limits))
     nodes, node_issues = _validate_nodes(payload.get("nodes"), resolved_limits)
     issues.extend(node_issues)
@@ -237,13 +260,234 @@ def validate_structure(
     issues.extend(edge_issues)
     issues.extend(_validate_cycles(nodes, edges))
     if "step_graph" in payload:
-        _, step_issues = _parse_step_graph(payload["step_graph"], resolved_limits)
+        _, step_issues = _parse_step_graph(
+            payload["step_graph"], resolved_limits, catalog.atomic_types
+        )
         issues.extend(step_issues)
     return issues
 
 
+def _normalize_node_graph_payload(
+    payload: Mapping[str, Any],
+    atomic_types: Optional[Mapping[str, AtomicNodeSpec]] = None,
+) -> Mapping[str, Any]:
+    """Explicitly lower declared atomic node types to the existing runtime IR.
+
+    This boundary is deterministic and table-driven. It never infers a node type
+    from target strings. The original atomic metadata remains attached to nodes.
+    """
+    if payload.get("node_graph_version") != 2:
+        return payload
+    if atomic_types is None:
+        atomic_types = load_catalog().atomic_types
+    result = copy.deepcopy(dict(payload))
+    normalized_nodes: List[Dict[str, Any]] = []
+    for raw_node in result.get("nodes") or []:
+        if not isinstance(raw_node, Mapping):
+            normalized_nodes.append(raw_node)
+            continue
+        node = dict(raw_node)
+        node_type = node.get("type")
+        if not isinstance(node_type, str):
+            normalized_nodes.append(node)
+            continue
+        spec = atomic_types.get(node_type)
+        if spec is None:
+            normalized_nodes.append(node)
+            continue
+        implementation = node.get("implementation")
+        if isinstance(implementation, Mapping):
+            target = implementation.get("target")
+        else:
+            target = node.get("target")
+        if not isinstance(target, str):
+            target = ""
+        params = (
+            dict(node.get("params") or {})
+            if isinstance(node.get("params"), Mapping)
+            else {}
+        )
+        fields = node.get("fields")
+        if isinstance(fields, Mapping):
+            for name, declaration in fields.items():
+                if (
+                    isinstance(declaration, Mapping)
+                    and declaration.get("source") == "literal"
+                ):
+                    params[str(name)] = declaration.get("value")
+        node["kind"] = spec.runtime_kind
+        node["target"] = target
+        node["params"] = params
+        normalized_nodes.append(node)
+    result["nodes"] = normalized_nodes
+    if isinstance(result.get("step_graph"), Mapping):
+        step = dict(result["step_graph"])
+        step_nodes = []
+        for raw_node in step.get("nodes") or []:
+            if not isinstance(raw_node, Mapping):
+                step_nodes.append(raw_node)
+                continue
+            node = dict(raw_node)
+            node_type = node.get("type")
+            spec = atomic_types.get(node_type) if isinstance(node_type, str) else None
+            if spec is not None:
+                implementation = node.get("implementation")
+                target = (
+                    implementation.get("target", "")
+                    if isinstance(implementation, Mapping)
+                    else ""
+                )
+                fields = node.get("fields")
+                params = (
+                    dict(node.get("params") or {})
+                    if isinstance(node.get("params"), Mapping)
+                    else {}
+                )
+                if isinstance(fields, Mapping):
+                    for name, declaration in fields.items():
+                        if (
+                            isinstance(declaration, Mapping)
+                            and declaration.get("source") == "literal"
+                        ):
+                            params[str(name)] = declaration.get("value")
+                node["kind"] = spec.runtime_kind
+                node["target"] = target if isinstance(target, str) else ""
+                node["params"] = params
+            step_nodes.append(node)
+        step["nodes"] = step_nodes
+        result["step_graph"] = step
+    return result
+
+
+def _validate_node_graph_schema(
+    payload: Mapping[str, Any], atomic_types: Mapping[str, AtomicNodeSpec]
+) -> List[Issue]:
+    graph_version = payload.get("node_graph_version", 1)
+    if (
+        not isinstance(graph_version, int)
+        or isinstance(graph_version, bool)
+        or graph_version not in {1, 2}
+    ):
+        return [
+            error_issue(
+                UNSUPPORTED_VERSION,
+                f"不支持的 node_graph_version {graph_version}, 只接受 1 或 2",
+                path="node_graph_version",
+            )
+        ]
+    issues: List[Issue] = []
+    graphs = [("nodes", payload.get("nodes"))]
+    step_graph = payload.get("step_graph")
+    if isinstance(step_graph, Mapping):
+        graphs.append(("step_graph/nodes", step_graph.get("nodes")))
+    for graph_path, raw_nodes in graphs:
+        if not isinstance(raw_nodes, list):
+            continue
+        for index, node in enumerate(raw_nodes):
+            path = f"{graph_path}/{index}"
+            if not isinstance(node, Mapping):
+                continue
+            node_type = node.get("type")
+            if graph_version != 2 and node_type is not None:
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "atomic 节点必须声明 node_graph_version=2",
+                        path="node_graph_version",
+                    )
+                )
+                continue
+            if graph_version != 2:
+                continue
+            if not isinstance(node_type, str) or not node_type.strip():
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "原子节点必须声明非空 type",
+                        path=path + "/type",
+                    )
+                )
+                continue
+            spec = atomic_types.get(node_type)
+            if spec is None:
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        f"atomic type {node_type!r} 不在节点目录中",
+                        path=path + "/type",
+                    )
+                )
+                continue
+            if (
+                not isinstance(node.get("version"), int)
+                or isinstance(node.get("version"), bool)
+                or node.get("version", 0) < 1
+            ):
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "原子节点 version 必须是正整数",
+                        path=path + "/version",
+                    )
+                )
+            if node.get("version") != spec.version:
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        f"atomic type {node_type!r} 当前只支持 version={spec.version}",
+                        path=path + "/version",
+                    )
+                )
+            if node.get("mode") not in spec.modes:
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "原子节点必须声明有效 mode",
+                        path=path + "/mode",
+                    )
+                )
+            implementation = node.get("implementation")
+            if (
+                not isinstance(implementation, Mapping)
+                or not isinstance(implementation.get("target"), str)
+                or not implementation.get("target", "").strip()
+            ):
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "原子节点必须显式声明 implementation.target",
+                        path=path + "/implementation/target",
+                    )
+                )
+            elif implementation.get("kind") not in spec.implementation_kinds:
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "implementation.kind 不受支持",
+                        path=path + "/implementation/kind",
+                    )
+                )
+            fields = node.get("fields", {})
+            if isinstance(fields, Mapping):
+                for field_name, declaration in fields.items():
+                    if (
+                        not isinstance(declaration, Mapping)
+                        or declaration.get("source") not in spec.field_sources
+                    ):
+                        issues.append(
+                            error_issue(
+                                INVALID_SNAPSHOT,
+                                "atomic 字段声明的来源不受支持",
+                                path=f"{path}/fields/{field_name}/source",
+                            )
+                        )
+    return issues
+
+
 def _parse_step_graph(
-    raw: Any, limits: WorkflowLimits
+    raw: Any,
+    limits: WorkflowLimits,
+    atomic_types: Optional[Mapping[str, AtomicNodeSpec]] = None,
 ) -> Tuple[Optional[StepGraph], List[Issue]]:
     if not isinstance(raw, Mapping) or set(raw) != {"nodes", "edges"}:
         return None, [
@@ -253,7 +497,10 @@ def _parse_step_graph(
                 path="step_graph",
             )
         ]
-    nodes, issues = _validate_nodes(raw["nodes"], limits)
+    normalized = _normalize_node_graph_payload(
+        {"node_graph_version": 2, "nodes": raw["nodes"]}, atomic_types
+    )
+    nodes, issues = _validate_nodes(normalized["nodes"], limits)
     edges, edge_issues = _validate_edges(
         raw["edges"], {node.id for node in nodes}, limits
     )
@@ -269,13 +516,20 @@ def _parse_step_graph(
 
 
 def parse_snapshot(
-    payload: Any, *, catalog_path: Optional[str] = None
+    payload: Any,
+    *,
+    limits: Optional[WorkflowLimits] = None,
+    catalog_path: Optional[str] = None,
 ) -> WorkflowSnapshot:
     """解析并返回不可变快照; 结构不合法时抛 WorkflowValidationError."""
-    issues = validate_structure(payload, catalog_path=catalog_path)
+    catalog = load_catalog(catalog_path)
+    resolved_limits = limits or catalog.limits
+    issues = validate_structure(
+        payload, limits=resolved_limits, catalog_path=catalog_path
+    )
     if has_errors(issues):
         raise WorkflowValidationError(issues)
-    return _build_snapshot(payload, load_catalog(catalog_path).limits)
+    return _build_snapshot(payload, resolved_limits, catalog.atomic_types)
 
 
 def load_snapshot_file(path: str | Any) -> Tuple[WorkflowSnapshot, str]:
@@ -298,14 +552,26 @@ def hash_snapshot_bytes(raw: bytes) -> str:
 
 
 def _build_snapshot(
-    payload: Mapping[str, Any], limits: WorkflowLimits
+    payload: Mapping[str, Any],
+    limits: WorkflowLimits,
+    atomic_types: Optional[Mapping[str, AtomicNodeSpec]] = None,
 ) -> WorkflowSnapshot:
+    payload = _normalize_node_graph_payload(payload, atomic_types)
     nodes = tuple(
         WorkflowNode(
             id=str(raw["id"]),
             kind=str(raw["kind"]),
             target=str(raw["target"]),
             params=dict(raw.get("params") or {}),
+            type=str(raw["type"]) if isinstance(raw.get("type"), str) else None,
+            version=int(raw.get("version", 1)),
+            fields=dict(raw.get("fields") or {})
+            if isinstance(raw.get("fields"), Mapping)
+            else {},
+            mode=str(raw.get("mode", "active")),
+            pins=dict(raw.get("pins") or {})
+            if isinstance(raw.get("pins"), Mapping)
+            else {},
             position=_position_of(raw.get("position")),
             metadata=dict(raw["metadata"])
             if isinstance(raw.get("metadata"), Mapping)
@@ -324,7 +590,7 @@ def _build_snapshot(
     settings = payload.get("settings")
     step_graph = None
     if "step_graph" in payload:
-        step_graph, _ = _parse_step_graph(payload["step_graph"], limits)
+        step_graph, _ = _parse_step_graph(payload["step_graph"], limits, atomic_types)
     return WorkflowSnapshot(
         version=int(payload["version"]),
         id=str(payload.get("id") or ""),
@@ -334,6 +600,7 @@ def _build_snapshot(
         edges=edges,
         settings=dict(settings) if isinstance(settings, Mapping) else {},
         step_graph=step_graph,
+        node_graph_version=int(payload.get("node_graph_version", 1)),
     )
 
 
@@ -358,6 +625,19 @@ def _validate_envelope(
     payload: Mapping[str, Any], limits: WorkflowLimits
 ) -> List[Issue]:
     issues: List[Issue] = []
+    node_graph_version = payload.get("node_graph_version")
+    if node_graph_version is not None and (
+        not isinstance(node_graph_version, int)
+        or isinstance(node_graph_version, bool)
+        or node_graph_version < 1
+    ):
+        issues.append(
+            error_issue(
+                INVALID_SNAPSHOT,
+                "node_graph_version 必须是正整数",
+                path="node_graph_version",
+            )
+        )
     name = payload.get("name")
     if not isinstance(name, str) or not name.strip():
         issues.append(
@@ -511,12 +791,72 @@ def _validate_nodes(
                 params, limits, path=f"{path}/params", node_id=node_id
             )
         )
+        node_type = raw.get("type")
+        if node_type is not None and (
+            not isinstance(node_type, str) or not node_type.strip()
+        ):
+            issues.append(
+                error_issue(
+                    INVALID_SNAPSHOT,
+                    "节点 type 必须是非空字符串",
+                    path=f"{path}/type",
+                    node_id=node_id,
+                )
+            )
+        node_version = raw.get("version", 1)
+        if (
+            not isinstance(node_version, int)
+            or isinstance(node_version, bool)
+            or node_version < 1
+        ):
+            issues.append(
+                error_issue(
+                    INVALID_SNAPSHOT,
+                    "节点 version 必须是正整数",
+                    path=f"{path}/version",
+                    node_id=node_id,
+                )
+            )
+        fields = raw.get("fields", {})
+        if not isinstance(fields, Mapping):
+            issues.append(
+                error_issue(
+                    INVALID_SNAPSHOT,
+                    "节点 fields 必须是 JSON 对象",
+                    path=f"{path}/fields",
+                    node_id=node_id,
+                )
+            )
+            fields = {}
+        else:
+            issues.extend(
+                _validate_field_sources(fields, path=f"{path}/fields", node_id=node_id)
+            )
+        mode = raw.get("mode", "active")
+        if mode not in {"active", "disabled", "bypassed"}:
+            issues.append(
+                error_issue(
+                    INVALID_SNAPSHOT,
+                    "节点 mode 不受支持",
+                    path=f"{path}/mode",
+                    node_id=node_id,
+                )
+            )
         nodes.append(
             WorkflowNode(
                 id=node_id,
                 kind=kind,
                 target=target,
                 params=dict(params),
+                type=node_type if isinstance(node_type, str) else None,
+                version=int(node_version)
+                if isinstance(node_version, int) and not isinstance(node_version, bool)
+                else 1,
+                fields=dict(fields),
+                mode=str(mode),
+                pins=dict(raw.get("pins") or {})
+                if isinstance(raw.get("pins"), Mapping)
+                else {},
                 position=_position_of(raw.get("position")),
                 metadata=dict(raw["metadata"])
                 if isinstance(raw.get("metadata"), Mapping)
@@ -524,6 +864,71 @@ def _validate_nodes(
             )
         )
     return nodes, issues
+
+
+def _validate_field_sources(
+    fields: Mapping[str, Any], *, path: str, node_id: str
+) -> List[Issue]:
+    """Validate explicit v2 field source envelopes without guessing values."""
+    issues: List[Issue] = []
+    for name, value in fields.items():
+        field_path = f"{path}/{name}"
+        if not isinstance(value, Mapping):
+            issues.append(
+                error_issue(
+                    INVALID_SNAPSHOT,
+                    "字段必须声明 source",
+                    path=field_path,
+                    node_id=node_id,
+                )
+            )
+            continue
+        source = value.get("source")
+        if source == "literal":
+            if "value" not in value:
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "literal 字段必须包含 value",
+                        path=field_path,
+                        node_id=node_id,
+                    )
+                )
+        elif source == "port":
+            if not isinstance(value.get("node"), str) or not isinstance(
+                value.get("port"), str
+            ):
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "port 字段必须包含 node 和 port",
+                        path=field_path,
+                        node_id=node_id,
+                    )
+                )
+        elif source == "context":
+            if (
+                not isinstance(value.get("key"), str)
+                or not value.get("key", "").strip()
+            ):
+                issues.append(
+                    error_issue(
+                        INVALID_SNAPSHOT,
+                        "context 字段必须包含 key",
+                        path=field_path,
+                        node_id=node_id,
+                    )
+                )
+        else:
+            issues.append(
+                error_issue(
+                    INVALID_SNAPSHOT,
+                    "字段 source 只支持 literal, port 或 context",
+                    path=field_path,
+                    node_id=node_id,
+                )
+            )
+    return issues
 
 
 def _validate_params_shape(

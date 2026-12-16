@@ -34,3 +34,21 @@ def cpu_workflow() -> Dict[str, Any]:
 def dag_workflow() -> Dict[str, Any]:
     """dag-runtime 分支合并图."""
     return load_workflow("dag-runtime-demo")
+
+
+def add_workflow_callbacks(payload: Dict[str, Any]) -> None:
+    """附加两个回调, 输入顺序和节点 ID 顺序相反."""
+    for node_id, target, params in (
+        ("z-timer", "registry:Timer", {}),
+        ("a-lr", "registry:LearningRateMonitor", {"logging_interval": "step"}),
+    ):
+        payload["nodes"].append(
+            {"id": node_id, "kind": "callback", "target": target, "params": params}
+        )
+        payload["edges"].append(
+            {
+                "id": f"e-{node_id}",
+                "from": {"node": "trainer", "port": "run"},
+                "to": {"node": node_id, "port": "run"},
+            }
+        )

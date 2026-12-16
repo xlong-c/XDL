@@ -10,7 +10,7 @@
 - `tqdm_callback.py`: 进度条
 - `model_checkpoint.py`: 模型保存
 - `early_stopping.py`: 早停
-- `tensorboard_callback.py`: TensorBoard
+- `tensorboard_callback.py`: TensorBoard (tfevents 导出; 无 tensorboard 包时回退 `xdl.utils.tfevents` 原生纯 Python writer, 仅标量, hparams 写为 `hparams/` 标量, text/graph 跳过)
 - `wandb_callback.py`: W&B
 - `layer_monitor.py`: 层激活与梯度统计
 - `feature_capture.py`: 验证期中间特征抓取与落盘

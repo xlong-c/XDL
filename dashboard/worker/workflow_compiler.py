@@ -250,6 +250,12 @@ def _lower_schema_v1(
     if metrics:
         config["metrics"] = metrics
 
+    callbacks = report.of_kind("callback")
+    if callbacks:
+        config["callbacks"] = [
+            _component_config(node, options, issues) for node in callbacks
+        ]
+
     checkpoints = report.of_kind("checkpoint")
     if checkpoints:
         checkpoint_params = {

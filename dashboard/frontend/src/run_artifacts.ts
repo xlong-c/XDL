@@ -1,4 +1,5 @@
 import type { Artifact } from './api'
+import type { Language } from './i18n'
 
 export function imageArtifacts(artifacts: Artifact[]): Artifact[] {
   return artifacts.filter((item) => (item.kind === 'preview' || item.kind === 'image') && item.url)
@@ -15,10 +16,12 @@ export function comparableImages(artifact: Artifact, images: Artifact[]): Artifa
   return images.filter((other) => other.path !== artifact.path && sampleId(other) === sample)
 }
 
-export function imageCaption(artifact: Artifact): string {
+export function imageCaption(artifact: Artifact, language: Language = 'en'): string {
   const step = artifact.metadata?.global_step
   const epoch = artifact.metadata?.epoch
-  return `Step ${typeof step === 'number' ? step : 'unknown'} · epoch ${typeof epoch === 'number' ? epoch : 'unknown'}`
+  const stepText = typeof step === 'number' ? String(step) : language === 'zh' ? '未知' : 'unknown'
+  const epochText = typeof epoch === 'number' ? String(epoch) : language === 'zh' ? '未知' : 'unknown'
+  return language === 'zh' ? `步数 ${stepText} · 轮次 ${epochText}` : `Step ${stepText} · epoch ${epochText}`
 }
 
 export function imageURL(artifact: Artifact, attempt: number): string {

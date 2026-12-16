@@ -23,6 +23,7 @@ from .tools import (
     seed_everything,
 )
 from .tiling import tile_inference
+from .tfevents import TfeventsWriter, masked_crc32c
 from .registry import (
     DATASET_REGISTRY,
     LOSS_REGISTRY,
@@ -87,4 +88,7 @@ __all__ = [
     "seed_everything",
     # Tiling
     "tile_inference",
+    # Tfevents
+    "TfeventsWriter",
+    "masked_crc32c",
 ]

@@ -17,6 +17,7 @@ import (
 
 	"github.com/xlong-c/xdl-dashboard/internal/config"
 	"github.com/xlong-c/xdl-dashboard/internal/events"
+	"github.com/xlong-c/xdl-dashboard/internal/projects"
 	"github.com/xlong-c/xdl-dashboard/internal/queue"
 	"github.com/xlong-c/xdl-dashboard/internal/store"
 	"github.com/xlong-c/xdl-dashboard/internal/system"
@@ -28,10 +29,11 @@ type Server struct {
 	cfg       config.Config
 	database  *store.Store
 	manager   *queue.Manager
-	catalog   *templates.Catalog
+	catalog   *templates.Store
 	workflows *workflow.Catalog
 	checker   workflow.SemanticChecker
 	hub       *events.Hub
+	projects  *projects.Service
 	started   time.Time
 	frontend  http.Handler
 	design    http.Handler
@@ -67,6 +69,8 @@ type runResponse struct {
 
 type workflowResponse struct {
 	ID               string          `json:"id"`
+	ProjectID        string          `json:"project_id,omitempty"`
+	ExperimentID     string          `json:"experiment_id,omitempty"`
 	Version          int             `json:"version"`
 	Name             string          `json:"name"`
 	ExecutionProfile string          `json:"execution_profile"`
@@ -89,15 +93,29 @@ type eventResponse struct {
 	Reliable  bool           `json:"reliable"`
 }
 
-func NewServer(cfg config.Config, database *store.Store, manager *queue.Manager, catalog *templates.Catalog, workflows *workflow.Catalog, checker workflow.SemanticChecker, hub *events.Hub) *Server {
+func NewServer(cfg config.Config, database *store.Store, manager *queue.Manager, catalog *templates.Store, workflows *workflow.Catalog, checker workflow.SemanticChecker, hub *events.Hub) (*Server, error) {
+	projectRoot, err := filepath.Abs(cfg.ProjectRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve project root: %w", err)
+	}
+	outputRoot, err := filepath.Abs(cfg.OutputRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve output root: %w", err)
+	}
+	if _, err := database.EnsureDefaultProject(context.Background(), store.Project{
+		ID: store.DefaultProjectID, Name: "Default", ProjectRoot: projectRoot, OutputRoot: outputRoot,
+	}); err != nil {
+		return nil, err
+	}
 	server := &Server{
 		cfg: cfg, database: database, manager: manager, catalog: catalog,
 		workflows: workflows, checker: checker, hub: hub, started: time.Now().UTC(),
+		projects: projects.New(cfg, database),
 	}
 	server.frontend = http.FileServer(http.Dir(cfg.FrontendDir))
 	designRoot := filepath.Join(cfg.ProjectRoot, "dashboard", "design")
 	server.design = http.FileServer(http.Dir(designRoot))
-	return server
+	return server, nil
 }
 
 func (s *Server) SetReady(value bool) {
@@ -125,12 +143,28 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 	switch {
 	case path == "health" && request.Method == http.MethodGet:
 		s.handleHealth(writer)
+	case path == "directories" && request.Method == http.MethodGet:
+		s.handleDirectories(writer, request)
+	case path == "directories" && request.Method == http.MethodPost:
+		s.handleCreateDirectory(writer, request)
+	case path == "projects" && request.Method == http.MethodGet:
+		s.handleListProjects(writer, request)
+	case path == "projects" && request.Method == http.MethodPost:
+		s.handleCreateProject(writer, request)
+	case path == "projects/open" && request.Method == http.MethodPost:
+		s.handleOpenProject(writer, request)
+	case strings.HasPrefix(path, "projects/"):
+		s.handleProjectPath(writer, request, strings.TrimPrefix(path, "projects/"))
+	case strings.HasPrefix(path, "experiments/"):
+		s.handleExperimentPath(writer, request, strings.TrimPrefix(path, "experiments/"))
 	case path == "templates" && request.Method == http.MethodGet:
 		s.handleTemplates(writer)
 	case path == "runs" && request.Method == http.MethodGet:
 		s.handleListRuns(writer, request)
 	case path == "runs" && request.Method == http.MethodPost:
 		s.handleSubmitRun(writer, request)
+	case path == "runs/search" && request.Method == http.MethodGet:
+		s.handleSearchRuns(writer, request)
 	case path == "system" && request.Method == http.MethodGet:
 		s.handleLatestSystem(writer, request)
 	case path == "system/stream" && request.Method == http.MethodGet:
@@ -139,14 +173,26 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 		s.handleGPUHistory(writer, request)
 	case path == "system/host-history" && request.Method == http.MethodGet:
 		s.handleHostHistory(writer, request)
+	case path == "tb/runs" && request.Method == http.MethodGet:
+		s.handleTBRuns(writer, request)
+	case path == "tb/snapshot" && request.Method == http.MethodGet:
+		s.handleTBSnapshot(writer, request)
 	case path == "workflows" && request.Method == http.MethodGet:
 		s.handleListWorkflows(writer, request)
 	case path == "workflows" && request.Method == http.MethodPost:
 		s.handleCreateWorkflow(writer, request)
 	case path == "workflows/catalog" && request.Method == http.MethodGet:
 		s.handleWorkflowCatalog(writer)
+	case path == "workflows/components" && request.Method == http.MethodGet:
+		s.handleWorkflowComponents(writer, request)
 	case path == "workflows/validate" && request.Method == http.MethodPost:
 		s.handleValidateWorkflow(writer, request)
+	case path == "workflows/import" && request.Method == http.MethodPost:
+		s.handleImportWorkflow(writer, request)
+	case path == "scripts/analyze" && request.Method == http.MethodPost:
+		s.handleAnalyzeScript(writer, request)
+	case (path == "scripts/inspect" || path == "scripts/run") && request.Method == http.MethodPost:
+		s.handleScript(writer, request, path == "scripts/run")
 	case strings.HasPrefix(path, "workflows/"):
 		s.handleWorkflowPath(writer, request, strings.TrimPrefix(path, "workflows/"))
 	case strings.HasPrefix(path, "runs/"):
@@ -165,7 +211,13 @@ func (s *Server) handleHealth(writer http.ResponseWriter) {
 }
 
 func (s *Server) handleTemplates(writer http.ResponseWriter) {
-	writeJSON(writer, http.StatusOK, map[string]any{"templates": s.catalog.List()})
+	catalog, err := s.catalog.Current()
+	response := map[string]any{"templates": catalog.List()}
+	if err != nil {
+		response["reload_error"] = err.Error()
+	}
+	writer.Header().Set("Cache-Control", "no-store")
+	writeJSON(writer, http.StatusOK, response)
 }
 
 func (s *Server) handleListRuns(writer http.ResponseWriter, request *http.Request) {
@@ -178,7 +230,12 @@ func (s *Server) handleListRuns(writer http.ResponseWriter, request *http.Reques
 		}
 		limit = parsed
 	}
-	runs, err := s.manager.List(request.Context(), limit)
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
+	runs, err := s.database.ListRunsByProject(request.Context(), scope.ProjectID, scope.ExperimentID, limit)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "list_failed", err.Error())
 		return
@@ -196,7 +253,18 @@ func (s *Server) handleSubmitRun(writer http.ResponseWriter, request *http.Reque
 		writeError(writer, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
+	input.ProjectID = scope.ProjectID
+	input.ExperimentID = scope.ExperimentID
 	run, err := s.manager.Submit(request.Context(), input)
+	if errors.Is(err, queue.ErrTemplateChanged) {
+		writeError(writer, http.StatusConflict, "template_changed", err.Error())
+		return
+	}
 	if err != nil {
 		writeError(writer, http.StatusBadRequest, "submission_rejected", err.Error())
 		return
@@ -211,12 +279,17 @@ func (s *Server) handleRunPath(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	runID := parts[0]
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
+	run, err := s.manager.Get(request.Context(), runID)
+	if err != nil || !scope.includesRun(run) {
+		writeError(writer, http.StatusNotFound, "run_not_found", "run not found in the selected project")
+		return
+	}
 	if len(parts) == 1 && request.Method == http.MethodGet {
-		run, err := s.manager.Get(request.Context(), runID)
-		if err != nil {
-			writeError(writer, http.StatusNotFound, "run_not_found", err.Error())
-			return
-		}
 		writeJSON(writer, http.StatusOK, toRunResponse(run))
 		return
 	}
@@ -232,6 +305,10 @@ func (s *Server) handleRunPath(writer http.ResponseWriter, request *http.Request
 		s.handleRunMetrics(writer, request, runID)
 		return
 	}
+	if len(parts) == 3 && parts[1] == "export" && parts[2] == "tfevents" && request.Method == http.MethodGet {
+		s.handleRunExportTfevents(writer, request, runID)
+		return
+	}
 	if len(parts) == 2 && parts[1] == "events" && request.Method == http.MethodGet {
 		s.handleRunEvents(writer, request, runID, "")
 		return
@@ -245,6 +322,10 @@ func (s *Server) handleRunPath(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	if len(parts) == 3 && parts[1] == "actions" && request.Method == http.MethodPost {
+		if parts[2] == "rerun" {
+			s.handleRerun(writer, request, run)
+			return
+		}
 		s.handleAction(writer, request, runID, parts[2])
 		return
 	}
@@ -266,6 +347,15 @@ func (s *Server) handleAction(writer http.ResponseWriter, request *http.Request,
 			writeError(writer, http.StatusNotFound, "run_not_found", err.Error())
 			return
 		}
+		scope, err := s.requestScope(request)
+		if err != nil {
+			writeScopeError(writer, err)
+			return
+		}
+		if !scope.includesRun(parent) {
+			writeError(writer, http.StatusNotFound, "run_not_found", "run not found in the selected project")
+			return
+		}
 		if input.Launcher == "" {
 			input.Launcher = parent.Launcher
 		}
@@ -273,15 +363,22 @@ func (s *Server) handleAction(writer http.ResponseWriter, request *http.Request,
 			input.Devices = parent.Devices
 		}
 		if parent.WorkflowID != "" {
+			workflowItem, workflowErr := s.database.GetWorkflow(request.Context(), parent.WorkflowID)
+			if workflowErr != nil || workflowItem.ProjectID != parent.ProjectID {
+				writeError(writer, http.StatusBadRequest, "resume_rejected", "parent workflow is missing or belongs to another project")
+				return
+			}
 			resumed, err := s.manager.SubmitWorkflow(
 				request.Context(),
 				parent.WorkflowID,
 				queue.WorkflowSubmitRequest{
-					Name:             input.Name,
-					Launcher:         input.Launcher,
-					Devices:          input.Devices,
-					ParentRunID:      runID,
-					ResumeCheckpoint: input.ResumeCheckpoint,
+					Name:               input.Name,
+					Launcher:           input.Launcher,
+					Devices:            input.Devices,
+					ParentRunID:        runID,
+					ResumeCheckpoint:   input.ResumeCheckpoint,
+					ExpectedProject:    parent.ProjectID,
+					ExpectedExperiment: parent.ExperimentID,
 				},
 			)
 			if err != nil {
@@ -292,12 +389,18 @@ func (s *Server) handleAction(writer http.ResponseWriter, request *http.Request,
 			return
 		}
 		input.TemplateID = parent.TemplateID
+		input.ProjectID = parent.ProjectID
+		input.ExperimentID = parent.ExperimentID
 		if input.Parameters == nil {
 			if submitted, ok := parent.ConfigJSON["submitted_parameters"].(map[string]any); ok {
 				input.Parameters = submitted
 			}
 		}
 		run, err := s.manager.Submit(request.Context(), input)
+		if errors.Is(err, queue.ErrTemplateChanged) {
+			writeError(writer, http.StatusConflict, "template_changed", err.Error())
+			return
+		}
 		if err != nil {
 			writeError(writer, http.StatusBadRequest, "resume_rejected", err.Error())
 			return
@@ -437,7 +540,7 @@ func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request, ru
 		writeError(writer, http.StatusInternalServerError, "sse_unavailable", "streaming is unavailable")
 		return
 	}
-	if runID != "" && request.URL.Query().Has("after") {
+	if runID != "" {
 		s.handleSnapshotStream(writer, request, flusher, runID)
 		return
 	}
@@ -452,10 +555,7 @@ func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request, ru
 	}
 	subscription := s.hub.Subscribe(afterID, s.cfg.EventBuffer)
 	defer subscription.Close()
-	history, err := s.database.ListEvents(request.Context(), runID, afterID, 1000)
-	if runID == "" {
-		history, err = s.database.ListSystemEvents(request.Context(), afterID, 1000)
-	}
+	history, err := s.database.ListSystemEvents(request.Context(), afterID, 1000)
 	if err != nil {
 		return
 	}
@@ -478,10 +578,7 @@ func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request, ru
 			if event.ID <= afterID {
 				continue
 			}
-			if runID != "" && event.RunID != runID {
-				continue
-			}
-			if runID == "" && event.RunID != "" {
+			if event.RunID != "" {
 				continue
 			}
 			if err := writeSSE(writer, flusher, store.Event{

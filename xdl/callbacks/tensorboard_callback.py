@@ -1,7 +1,10 @@
 """
 TensorBoard日志回调
 
-负责将训练和验证过程中的指标记录到TensorBoard
+负责将训练和验证过程中的指标记录到TensorBoard.
+tfevents 写入优先用 tensorboard 包 (若安装, 含 hparams/text/graph);
+未安装时回退 xdl.utils.tfevents 原生纯 Python writer (仅标量),
+因此无 tensorboard 依赖也能产出 TB / dashboard tbreader 可读的 tfevents.
 """
 
 from pathlib import Path
@@ -18,6 +21,7 @@ except ImportError:
 
 import contextlib
 
+from ..utils.tfevents import TfeventsWriter
 from .base import Callback
 
 
@@ -88,15 +92,18 @@ class TensorBoardCallback(Callback):
         )
         self._enabled = bool(is_main)
 
-        if self._enabled and TENSORBOARD_AVAILABLE and SummaryWriter is not None:
+        if self._enabled:
             # 创建实验目录
             experiment_dir = self.log_dir / self.experiment_name
             experiment_dir.mkdir(parents=True, exist_ok=True)
-            self.writer = SummaryWriter(str(experiment_dir))
-            print(f"TensorBoard日志目录: {experiment_dir}")
+            if TENSORBOARD_AVAILABLE and SummaryWriter is not None:
+                self.writer = SummaryWriter(str(experiment_dir))
+                print(f"TensorBoard日志目录: {experiment_dir}")
+            else:
+                # 原生回退: 仅标量, 无 tensorboard 依赖.
+                self.writer = TfeventsWriter(experiment_dir)
+                print(f"TensorBoard日志目录 (原生 tfevents writer): {experiment_dir}")
             print(f"查看TensorBoard: tensorboard --logdir={experiment_dir}")
-        elif self._enabled:
-            print("警告: TensorBoard未安装或不可用, 跳过TensorBoard日志记录")
 
         # 重置计数器
         self.train_step = 0
@@ -104,6 +111,49 @@ class TensorBoardCallback(Callback):
         self.train_batch_count = 0
         self.val_batch_count = 0
         self.last_flush_step = 0
+
+        # 导出适配器: 消费总线记录, 不再自行提取指标.
+        bus = getattr(core_module, "record_bus", None)
+        if bus is not None and self.writer is not None:
+            bus.subscribe(self._consume)
+
+    def _consume(self, batch):
+        """总线消费者: 把记录导出为 tfevents scalars (异步降级, 非第一公民)."""
+        if self.writer is None:
+            return
+        for record in batch:
+            if record.kind == "train_step" and self.log_train:
+                if record.step % self.log_frequency:
+                    continue
+                name = record.tag
+                if self.metric_prefix and not name.startswith("train/"):
+                    name = f"train/{name}"
+                self.writer.add_scalar(name, record.value, record.step)
+            elif record.kind == "val_step" and self.log_validation:
+                if (
+                    self.log_validation_frequency != "step"
+                    or record.step % self.log_frequency
+                ):
+                    continue
+                name = record.tag
+                if self.metric_prefix and not name.startswith("val/"):
+                    name = f"val/{name}"
+                self.writer.add_scalar(name, record.value, record.step)
+            elif record.kind == "train_epoch" and self.log_train:
+                for name, value in record.payload.get("metrics", {}).items():
+                    if self.metric_prefix and not name.startswith("train_epoch/"):
+                        name = f"train_epoch/{name}"
+                    self.writer.add_scalar(name, value, record.step)
+            elif record.kind == "val_epoch" and self.log_validation:
+                if self.log_validation_frequency != "epoch":
+                    continue
+                for name, value in record.payload.get("metrics", {}).items():
+                    if self.metric_prefix and not name.startswith("val/"):
+                        name = f"val/{name}"
+                    self.writer.add_scalar(name, value, record.step)
+            else:
+                continue
+            self._maybe_flush()
 
     def teardown(self, trainer, core_module, stage: str):
         """清理TensorBoard writer"""
@@ -121,110 +171,20 @@ class TensorBoardCallback(Callback):
         # 收集超参数
         hparams = self._collect_hyperparams(trainer, core_module)
         if hparams:
-            self.writer.add_hparams(hparams, {})
+            self._write_hparams(hparams)
             self.hparams_cache.update(hparams)
 
-    def on_train_batch_end(
-        self,
-        trainer,
-        core_module,
-        outputs,
-        batch,
-        batch_idx,
-        dataloader_idx: int = 0,
-        **kwargs,
-    ):
-        """训练批次结束时的TensorBoard记录"""
-        if not self.log_train or not self.writer:
-            return
+    def on_train_batch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
-        self.train_batch_count += 1
-        self.train_step += 1
+    def on_train_epoch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
-        # 按频率记录日志
-        if self.train_batch_count % self.log_frequency == 0:
-            # 获取指标数据
-            metrics = self._extract_metrics(core_module, outputs)
+    def on_validation_batch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
-            if metrics:
-                # 记录到TensorBoard
-                for name, value in metrics.items():
-                    if self.metric_prefix and not name.startswith("train/"):
-                        name = f"train/{name}"
-                    self.writer.add_scalar(name, value, self.train_step)
-
-                # 定期刷新
-                self._maybe_flush()
-
-    def on_train_epoch_end(self, trainer, core_module):
-        """训练epoch结束时的TensorBoard记录"""
-        if not self.log_train or not self.writer:
-            return
-
-        # 记录epoch级别的指标
-        epoch_metrics = getattr(core_module, "last_epoch_avg", {})
-        if epoch_metrics:
-            for name, value in epoch_metrics.items():
-                if self.metric_prefix and not name.startswith("train_epoch/"):
-                    name = f"train_epoch/{name}"
-                self.writer.add_scalar(name, value, self.train_step)
-
-        # 定期刷新
-        self._maybe_flush()
-
-    def on_validation_batch_end(
-        self,
-        trainer,
-        core_module,
-        outputs,
-        batch,
-        batch_idx,
-        dataloader_idx: int = 0,
-        **kwargs,
-    ):
-        """验证批次结束时的TensorBoard记录"""
-        if not self.log_validation or not self.writer:
-            return
-
-        self.val_batch_count += 1
-        self.val_step += 1
-
-        # 如果设置为按步骤记录验证日志
-        if (
-            self.log_validation_frequency == "step"
-            and self.val_batch_count % self.log_frequency == 0
-        ):
-            metrics = self._extract_metrics(core_module, outputs)
-
-            if metrics:
-                for name, value in metrics.items():
-                    if self.metric_prefix and not name.startswith("val/"):
-                        name = f"val/{name}"
-                    self.writer.add_scalar(
-                        name, value, self.train_step
-                    )  # 使用全局训练步数
-
-                # 定期刷新
-                self._maybe_flush()
-
-    def on_validation_epoch_end(self, trainer, core_module):
-        """验证epoch结束时的TensorBoard记录"""
-        if not self.log_validation or not self.writer:
-            return
-
-        if self.log_validation_frequency == "epoch":
-            # 获取验证epoch平均指标
-            val_metrics = getattr(core_module, "last_epoch_avg", {})
-            if val_metrics:
-                for name, value in val_metrics.items():
-                    if self.metric_prefix and not name.startswith("val/"):
-                        name = f"val/{name}"
-                    self.writer.add_scalar(
-                        name, value, self.train_step
-                    )  # 使用全局训练步数
-
-        # 定期刷新
-        self._maybe_flush()
+    def on_validation_epoch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
     def _collect_hyperparams(self, trainer, core_module) -> Dict[str, Any]:
         """收集超参数信息"""
@@ -262,35 +222,6 @@ class TensorBoardCallback(Callback):
 
         return hparams
 
-    def _extract_metrics(
-        self, core_module, outputs: Optional[Dict[str, Any]]
-    ) -> Dict[str, float]:
-        """
-        从core_module和outputs中提取指标
-
-        Args:
-            core_module: 核心模块实例
-            outputs: 当前步骤的输出
-
-        Returns:
-            提取的指标字典
-        """
-        metrics = {}
-
-        # 优先从core模块的current_metrics属性获取
-        if hasattr(core_module, "current_metrics"):
-            metrics = core_module.current_metrics
-
-        # 如果没有获取到指标, 尝试从outputs获取
-        if not metrics and outputs and isinstance(outputs, dict):
-            for key, value in outputs.items():
-                if isinstance(value, (int, float)):
-                    metrics[key] = float(value)
-                elif hasattr(value, "item"):  # Tensor
-                    metrics[key] = float(value.item())
-
-        return metrics
-
     def _maybe_flush(self):
         """根据需要刷新数据到磁盘"""
         if (
@@ -316,21 +247,30 @@ class TensorBoardCallback(Callback):
         self.val_batch_count = 0
         self.last_flush_step = 0
 
+    def _write_hparams(self, hparams: Dict[str, Any]) -> None:
+        """有 tensorboard 走 add_hparams; 原生回退写为 hparams/ 标量 (数据不丢)."""
+        if hasattr(self.writer, "add_hparams"):
+            self.writer.add_hparams(hparams, {})
+            return
+        for name, value in hparams.items():
+            if isinstance(value, (int, float)):
+                self.writer.add_scalar(f"hparams/{name}", float(value), 0)
+
     def log_hyperparams(self, hparams: Dict[str, Any]):
         """手动记录超参数"""
         if self.writer:
-            self.writer.add_hparams(hparams, {})
+            self._write_hparams(hparams)
             self.hparams_cache.update(hparams)
 
     def log_text(self, text: str, step: Optional[int] = None):
-        """记录文本信息"""
-        if self.writer:
+        """记录文本信息 (原生回退不支持, 静默跳过)"""
+        if self.writer and hasattr(self.writer, "add_text"):
             step = step or self.train_step
             self.writer.add_text("logs", text, step)
 
     def log_graph(self, model, input_to_model=None):
-        """记录模型图"""
-        if self.writer:
+        """记录模型图 (原生回退不支持, 静默跳过)"""
+        if self.writer and hasattr(self.writer, "add_graph"):
             try:
                 self.writer.add_graph(model, input_to_model)
             except Exception as e:

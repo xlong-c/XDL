@@ -294,10 +294,21 @@ trainer.fit(model, setup.train_loader, setup.val_loader)
 
 `Trainer.from_setup()` 从 `setup.trainer` / `setup.runtime` / `setup.logging` / `setup.checkpoint` 读取训练参数; `setup.accelerate` 会转换为 Accelerator 关键字参数. 默认 `precision: "32"` 保持普通 32-bit 路径.
 
+## 记录总线 (RecordBus)
+
+`xdl/trainer/records.py` 提供进程内记录总线: **记录一次, 物化一次, 多消费者**.
+
+- `CoreModel.log()` 只入队: Tensor detach 挂 pending (不 `.item()`, 避免逐指标 GPU sync), 标量挂 pending; `Trainer` 在 batch/epoch 边界调 `materialize_logs()`, 一次 `torch.stack(...).tolist()` 物化 (单次 sync), 按当前 `global_step` 发布 `Record(kind=train_step|val_step, tag, value, step, epoch, wall)`.
+- `RecordBus` 消费线程按 <=64 条或 <=50ms 成批分发; unreliable 满队列丢弃计数, reliable 阻塞不丢; 订阅者异常只禁用该订阅者.
+- 消费者: `DashboardCallback._consume` (聚合 metrics 事件喂 EventSink → Go 批事务 → SQLite, canonical store); `ConsoleRecordRenderer` (限频单行控制台, 不走 loguru); `TensorBoardCallback._consume` / `WandbCallback._consume` (异步导出适配器, 非第一公民). TB 适配器无 tensorboard 包时回退 `xdl.utils.tfevents.TfeventsWriter` (纯 Python TFRecord + CRC32C, 仅标量), 不再静默禁用; W&B 依赖缺失仍静默降级.
+- epoch/生命周期: `DashboardCallback` 钩子直接发 reliable 事件 (时延界不变), 同时发布 `train_epoch`/`val_epoch` Record 供导出器与渲染器.
+- `LoggingCallback` 每步指标路径退役 (loguru enqueue ~121µs/条), 类保留为薄壳注册渲染器; loguru 仅留生命周期 app-log.
+- 实测: `bus.publish` ~1µs/条, `log(tensor)` 入队 ~8µs (含 detach/格式化, GPU 零 sync); store 批写 ~0.66µs/事件 (见 dashboard/README 记录写入性能).
+
 ## 当前边界
 
 - `Trainer` 负责编排,不负责具体任务前向和损失细节
-- `CoreModel` 负责任务逻辑,不负责日志,检查点等横切能力
+- `CoreModel` 负责任务逻辑与记录入队/物化, 渲染与落盘等横切能力由总线消费者承担
 - 日志,检查点,早停,监控优先通过 `xdl/callbacks/` 接入
 - 大模型,外部 pipeline,LoRA 等重组件适合放到 `model.setup("fit")` 中惰性初始化
 - `Trainer.load_checkpoint()` 会恢复模型 checkpoint 中的 callback state. `fit(resume_from_checkpoint=...)` 用已恢复步数计算剩余预算, 批次中途从当前轮的剩余批次继续, 整轮结束后从下一轮开始. 已达到训练预算时不再执行训练批次.

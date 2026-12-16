@@ -1,0 +1,124 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestProjectRescanIsIdempotentAndReadOnly(t *testing.T) {
+	server, database, cfg := newTestServer(t, &fakeChecker{})
+	root := filepath.Dir(cfg.ProjectRoot)
+	projectRoot := filepath.Join(root, "code", "A")
+	outputRoot := filepath.Join(root, "out", "A")
+	project := createProject(t, server, "A", projectRoot, outputRoot)
+	projectID := project["id"].(string)
+	experiment := createExperiment(t, server, projectID, "Baseline", "", fixtureSnapshot(t, "synthetic-cpu-demo.json"))
+	experimentID := experiment["id"].(string)
+
+	runDir := filepath.Join(outputRoot, experimentID, "run-recovered")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := filepath.Join(runDir, "checkpoints", "epoch_1", "checkpoint.pt")
+	writeFile(t, checkpoint, "weights")
+	summary := map[string]any{
+		"version": 1, "run_id": "run-recovered", "status": "succeeded",
+		"global_step": 4, "epoch": 1, "checkpoint_path": checkpoint,
+		"workflow_snapshot_hash": experiment["workflow_snapshot_hash"],
+		"project_id":             projectID, "experiment_id": experimentID,
+		"finished_at": "2026-12-13T06:00:00Z",
+	}
+	raw, _ := json.Marshal(summary)
+	writeFile(t, filepath.Join(runDir, "summary.json"), string(raw))
+
+	first := do(t, server, http.MethodPost, "/api/projects/"+projectID+"/rescan", []byte(`{}`))
+	if first.Code != http.StatusOK {
+		t.Fatalf("rescan: %d %s", first.Code, first.Body.String())
+	}
+	body := decodeBody(t, first)
+	if body["indexed"] != float64(1) || body["skipped"] != float64(0) {
+		t.Fatalf("first rescan: %+v", body)
+	}
+	stored, err := database.GetRun(t.Context(), "run-recovered")
+	if err != nil || stored.Status != "succeeded" || stored.LastStep != 4 || stored.ProjectID != projectID || stored.ExperimentID != experimentID {
+		t.Fatalf("stored recovered run: %+v, %v", stored, err)
+	}
+	if stored.CheckpointPath != checkpoint {
+		t.Fatalf("checkpoint path = %q", stored.CheckpointPath)
+	}
+	second := do(t, server, http.MethodPost, "/api/projects/"+projectID+"/rescan", []byte(`{}`))
+	if second.Code != http.StatusOK {
+		t.Fatalf("second rescan: %d %s", second.Code, second.Body.String())
+	}
+	rescanned := decodeBody(t, second)
+	if rescanned["indexed"] != float64(0) || rescanned["skipped"] != float64(1) {
+		t.Fatalf("rescan must be idempotent: %+v", rescanned)
+	}
+	if runs, err := database.ListRunsByProject(t.Context(), projectID, experimentID, 10); err != nil || len(runs) != 1 {
+		t.Fatalf("rescan created duplicate runs: %+v", runs)
+	}
+}
+
+func TestRunSearchScopesByProjectUnlessExplicit(t *testing.T) {
+	server, _, cfg := newTestServer(t, &fakeChecker{})
+	root := filepath.Dir(cfg.ProjectRoot)
+	a := createProject(t, server, "A", filepath.Join(root, "code", "A"), filepath.Join(root, "out", "A"))
+	b := createProject(t, server, "B", filepath.Join(root, "code", "B"), filepath.Join(root, "out", "B"))
+	aID, bID := a["id"].(string), b["id"].(string)
+	aExp := createExperiment(t, server, aID, "Baseline", "", fixtureSnapshot(t, "synthetic-cpu-demo.json"))
+	bExp := createExperiment(t, server, bID, "Baseline", "", fixtureSnapshot(t, "synthetic-cpu-demo.json"))
+	queuedA := do(t, server, http.MethodPost, "/api/experiments/"+aExp["id"].(string)+"/runs?project_id="+aID, []byte(`{}`))
+	queuedB := do(t, server, http.MethodPost, "/api/experiments/"+bExp["id"].(string)+"/runs?project_id="+bID, []byte(`{}`))
+	if queuedA.Code != http.StatusAccepted || queuedB.Code != http.StatusAccepted {
+		t.Fatalf("queue: A=%s B=%s", queuedA.Body.String(), queuedB.Body.String())
+	}
+	aRun := decodeBody(t, queuedA)["id"].(string)
+
+	defaultScope := do(t, server, http.MethodGet, "/api/projects/"+aID+"/runs", nil)
+	if defaultScope.Code != http.StatusOK {
+		t.Fatalf("project runs: %d %s", defaultScope.Code, defaultScope.Body.String())
+	}
+	if strings.Contains(defaultScope.Body.String(), bID) || !strings.Contains(defaultScope.Body.String(), aRun) {
+		t.Fatalf("default search must stay inside A: %s", defaultScope.Body.String())
+	}
+	if runs := decodeBody(t, defaultScope)["runs"].([]any); len(runs) != 1 {
+		t.Fatalf("default search must return only A: %+v", runs)
+	}
+	cross := do(t, server, http.MethodGet, "/api/runs/search?project_ids="+aID+","+bID, nil)
+	if cross.Code != http.StatusOK {
+		t.Fatalf("cross search: %d %s", cross.Code, cross.Body.String())
+	}
+	if !strings.Contains(cross.Body.String(), aID) || !strings.Contains(cross.Body.String(), bID) {
+		t.Fatalf("explicit cross search must include both projects: %s", cross.Body.String())
+	}
+	if runs := decodeBody(t, cross)["runs"].([]any); len(runs) != 2 {
+		t.Fatalf("explicit cross search must return both runs: %+v", runs)
+	}
+}
+
+func TestRerunUsesFrozenSnapshot(t *testing.T) {
+	server, _, cfg := newTestServer(t, &fakeChecker{})
+	root := filepath.Dir(cfg.ProjectRoot)
+	project := createProject(t, server, "A", filepath.Join(root, "code", "A"), filepath.Join(root, "out", "A"))
+	projectID := project["id"].(string)
+	experiment := createExperiment(t, server, projectID, "Baseline", "", fixtureSnapshot(t, "synthetic-cpu-demo.json"))
+	experimentID := experiment["id"].(string)
+	queued := do(t, server, http.MethodPost, "/api/experiments/"+experimentID+"/runs?project_id="+projectID, []byte(`{}`))
+	if queued.Code != http.StatusAccepted {
+		t.Fatalf("queue: %d %s", queued.Code, queued.Body.String())
+	}
+	original := decodeBody(t, queued)
+	rerun := do(t, server, http.MethodPost, "/api/runs/"+original["id"].(string)+"/actions/rerun?project_id="+projectID, []byte(`{}`))
+	if rerun.Code != http.StatusAccepted {
+		t.Fatalf("rerun: %d %s", rerun.Code, rerun.Body.String())
+	}
+	copied := decodeBody(t, rerun)
+	if copied["id"] == original["id"] || copied["workflow_id"] != original["workflow_id"] ||
+		copied["workflow_snapshot_hash"] != original["workflow_snapshot_hash"] {
+		t.Fatalf("rerun did not reuse the frozen snapshot: original=%+v rerun=%+v", original, copied)
+	}
+}

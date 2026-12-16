@@ -24,12 +24,26 @@ import (
 const eventPrefix = "XDL_EVENT\t"
 
 type Runner struct {
-	cfg         config.Config
-	store       *store.Store
-	hub         *events.Hub
-	mu          sync.Mutex
-	processes   map[string]*exec.Cmd
-	exitHandler func(string)
+	cfg          config.Config
+	store        *store.Store
+	hub          *events.Hub
+	mu           sync.Mutex
+	processes    map[string]*exec.Cmd
+	exitHandler  func(string)
+	flushMu      sync.Mutex
+	batchMu      sync.Mutex
+	batchError   error
+	batchPending []batchItem
+	batchFlusher bool
+}
+
+// batchItem 是一条待批写的不 reliable 事件; progress 非 nil 时折进同事务.
+type batchItem struct {
+	runID     string
+	eventType string
+	payload   map[string]any
+	created   time.Time
+	progress  *store.ProgressUpdate
 }
 
 type ControlCommand struct {
@@ -183,10 +197,19 @@ func (r *Runner) buildCommand(run store.Run) (*exec.Cmd, error) {
 		return nil, err
 	}
 	cmd := exec.Command(pythonExecutable, args...)
-	cmd.Dir = r.cfg.ProjectRoot
+	// 项目运行用项目根的 Python 代码与相对路径; 安装根仍保留在 PYTHONPATH 以加载 worker.
+	projectRoot := r.cfg.ProjectRoot
+	if value, ok := run.ConfigJSON["project_root"].(string); ok && strings.TrimSpace(value) != "" {
+		projectRoot = value
+	}
+	pythonPath := prependPythonPath(r.cfg.ProjectRoot, os.Getenv("PYTHONPATH"))
+	if projectRoot != r.cfg.ProjectRoot {
+		pythonPath = prependPythonPath(projectRoot, pythonPath)
+	}
+	cmd.Dir = projectRoot
 	cmd.Env = append(os.Environ(),
 		"XDL_DASHBOARD_MANIFEST="+run.ManifestPath,
-		"PYTHONPATH="+prependPythonPath(r.cfg.ProjectRoot, os.Getenv("PYTHONPATH")),
+		"PYTHONPATH="+pythonPath,
 	)
 	if len(run.Devices) > 0 {
 		values := make([]string, len(run.Devices))
@@ -233,10 +256,15 @@ func (r *Runner) handleStructuredEvent(runID, raw string) error {
 	if value.Type == "artifact_ready" {
 		return r.indexPreview(runID, value.Payload)
 	}
-	if err := r.publish(runID, value.Type, value.Payload, value.Reliable); err != nil {
+	created := time.Now().UTC()
+	if value.Timestamp > 0 && value.Timestamp < 1e12 {
+		created = time.Unix(0, int64(value.Timestamp*1e9)).UTC()
+	}
+	if err := r.publishAt(runID, value.Type, value.Payload, value.Reliable, created); err != nil {
 		return err
 	}
-	if store.MetricKind(value.Type) != "" {
+	// unreliable metrics 的进度已折进批事务; reliable metrics 仍立即更新.
+	if store.MetricKind(value.Type) != "" && value.Reliable {
 		if err := r.store.UpdateProgress(context.Background(), runID, intValue(value.Payload["global_step"]), intValue(value.Payload["epoch"]), 0); err != nil {
 			return err
 		}
@@ -332,7 +360,29 @@ func (r *Runner) indexPreview(runID string, payload map[string]any) error {
 }
 
 func (r *Runner) publish(runID, eventType string, payload map[string]any, reliable bool) error {
-	created := time.Now().UTC()
+	return r.publishAt(runID, eventType, payload, reliable, time.Now().UTC())
+}
+
+func (r *Runner) publishAt(runID, eventType string, payload map[string]any, reliable bool, created time.Time) error {
+	if !reliable {
+		// metrics/log 走批事务 (<=256 条或 <=50ms), 把每事件 2 次 fsync 降为每批 1 次.
+		var progress *store.ProgressUpdate
+		if store.MetricKind(eventType) != "" {
+			progress = &store.ProgressUpdate{Step: intValue(payload["global_step"]), Epoch: intValue(payload["epoch"])}
+		}
+		r.batchMu.Lock()
+		r.batchPending = append(r.batchPending, batchItem{runID: runID, eventType: eventType, payload: payload, created: created, progress: progress})
+		full := len(r.batchPending) >= 256
+		if !r.batchFlusher {
+			r.batchFlusher = true
+			go r.batchLoop()
+		}
+		r.batchMu.Unlock()
+		if full {
+			r.flushBatch()
+		}
+		return nil
+	}
 	id, err := r.store.RecordEvent(context.Background(), store.Event{RunID: runID, Type: eventType, CreatedAt: created, Payload: payload, Reliable: reliable})
 	if err != nil {
 		return err
@@ -341,8 +391,76 @@ func (r *Runner) publish(runID, eventType string, payload map[string]any, reliab
 	return nil
 }
 
+// batchLoop 每 50ms  flush 一批; 连续 2s 空闲后退出, 下次 enqueue 再懒启动.
+func (r *Runner) batchLoop() {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	idle := 0
+	for range ticker.C {
+		if r.flushBatch() == 0 {
+			idle++
+			if idle >= 40 {
+				r.batchMu.Lock()
+				if len(r.batchPending) == 0 {
+					r.batchFlusher = false
+					r.batchMu.Unlock()
+					return
+				}
+				r.batchMu.Unlock()
+			}
+		} else {
+			idle = 0
+		}
+	}
+}
+
+// flushBatch 取走当前 pending 单事务落盘, 再按序 SSE; 批失败回退逐条写.
+func (r *Runner) flushBatch() int {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+	r.batchMu.Lock()
+	items := r.batchPending
+	r.batchPending = nil
+	r.batchMu.Unlock()
+	if len(items) == 0 {
+		return 0
+	}
+	batch := make([]store.Event, 0, len(items))
+	progress := make(map[string]store.ProgressUpdate)
+	for _, item := range items {
+		batch = append(batch, store.Event{RunID: item.runID, Type: item.eventType, CreatedAt: item.created, Payload: item.payload, Reliable: false})
+		if item.progress != nil {
+			progress[item.runID] = *item.progress
+		}
+	}
+	ids, err := r.store.RecordEventsBatch(context.Background(), batch, progress)
+	if err != nil {
+		ids = make([]int64, len(items))
+		for i, event := range batch {
+			if id, single := r.store.RecordEvent(context.Background(), event); single == nil {
+				ids[i] = id
+			} else {
+				r.batchError = single
+			}
+		}
+		for runID, update := range progress {
+			if err := r.store.UpdateProgress(context.Background(), runID, update.Step, update.Epoch, 0); err != nil {
+				r.batchError = err
+			}
+		}
+	}
+	for i, item := range items {
+		if ids[i] == 0 {
+			continue
+		}
+		r.hub.Publish(events.Event{ID: ids[i], RunID: item.runID, Type: item.eventType, CreatedAt: item.created, Payload: item.payload, Reliable: false})
+	}
+	return len(items)
+}
+
 func (r *Runner) wait(runID string, cmd *exec.Cmd) {
 	err := cmd.Wait()
+	r.flushBatch()
 	r.mu.Lock()
 	delete(r.processes, runID)
 	r.mu.Unlock()

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 //go:embed schema.sql
@@ -39,6 +39,8 @@ const (
 type Run struct {
 	ID              string
 	ParentRunID     string
+	ProjectID       string
+	ExperimentID    string
 	TemplateID      string
 	Status          string
 	SubmittedAt     time.Time
@@ -68,6 +70,8 @@ type Run struct {
 // Workflow 是一条不可变的 workflow 快照记录.
 type Workflow struct {
 	ID               string
+	ProjectID        string
+	ExperimentID     string
 	Version          int
 	Name             string
 	ExecutionProfile string
@@ -96,7 +100,19 @@ type Artifact struct {
 }
 
 type Store struct {
-	db *sql.DB
+	db         *sql.DB
+	rollupSel  *sql.Stmt
+	rollupIns  *sql.Stmt
+	rollupUpd  *sql.Stmt
+	eventStmt  *sql.Stmt
+	sampleStmt *sql.Stmt
+}
+
+// stmtWriter 让缓存的 prepared statement 复用 insertEvent 的 writer 接口.
+type stmtWriter struct{ stmt *sql.Stmt }
+
+func (w stmtWriter) ExecContext(ctx context.Context, _ string, args ...any) (sql.Result, error) {
+	return w.stmt.ExecContext(ctx, args...)
 }
 
 func Open(path string) (*Store, error) {
@@ -106,7 +122,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite3", path)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
@@ -123,6 +139,11 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	for _, stmt := range []*sql.Stmt{s.rollupSel, s.rollupIns, s.rollupUpd, s.eventStmt, s.sampleStmt} {
+		if stmt != nil {
+			stmt.Close()
+		}
+	}
 	return s.db.Close()
 }
 
@@ -133,6 +154,25 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if _, err := s.db.ExecContext(ctx, "PRAGMA journal_mode = WAL"); err != nil {
 		return fmt.Errorf("enable sqlite WAL: %w", err)
+	}
+	// WAL + NORMAL: 应用崩溃不丢已提交事务, 仅 OS 崩溃可能丢最后一个事务;
+	// 相比默认 FULL 省去每次 commit 的 fsync, 是记录链路的主要吞吐来源.
+	if _, err := s.db.ExecContext(ctx, "PRAGMA synchronous = NORMAL"); err != nil {
+		return fmt.Errorf("set sqlite synchronous: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA cache_size = -65536"); err != nil {
+		return fmt.Errorf("set sqlite cache size: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA temp_store = MEMORY"); err != nil {
+		return fmt.Errorf("set sqlite temp store: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA journal_size_limit = 67108864"); err != nil {
+		return fmt.Errorf("set sqlite journal size limit: %w", err)
+	}
+	// rollup 使 WAL 增长变快, 默认 1000 页自动 checkpoint 会让每次批提交都付
+	// 一次回写+fsync; 抬高阈值把 checkpoint 摊薄到约每 40 次批提交一次.
+	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_autocheckpoint = 10000"); err != nil {
+		return fmt.Errorf("set sqlite wal autocheckpoint: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, "PRAGMA busy_timeout = 5000"); err != nil {
 		return fmt.Errorf("configure sqlite busy timeout: %w", err)
@@ -149,6 +189,14 @@ func (s *Store) migrate(ctx context.Context) error {
 		"compiler_version":       "TEXT",
 		"total_train_steps":      "INTEGER NOT NULL DEFAULT 0",
 		"validation_configured":  "INTEGER",
+		"project_id":             "TEXT NOT NULL DEFAULT 'default'",
+		"experiment_id":          "TEXT NOT NULL DEFAULT ''",
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns(ctx, "workflows", map[string]string{
+		"project_id":    "TEXT NOT NULL DEFAULT 'default'",
+		"experiment_id": "TEXT NOT NULL DEFAULT ''",
 	}); err != nil {
 		return err
 	}
@@ -158,8 +206,15 @@ func (s *Store) migrate(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.ensureColumns(ctx, "metric_rollup", map[string]string{
+		"min_step": "INTEGER NOT NULL DEFAULT 0",
+		"max_step": "INTEGER NOT NULL DEFAULT 0",
+	}); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx, `
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_source_event ON metric_samples(source_event_id);
+		CREATE INDEX IF NOT EXISTS idx_metrics_kind_step ON metric_samples(run_id, sample_kind, global_step);
 		CREATE INDEX IF NOT EXISTS idx_metrics_validation ON metric_samples(run_id, sample_kind, epoch, global_step);
 	`); err != nil {
 		return fmt.Errorf("create metric sample indexes: %w", err)
@@ -168,6 +223,30 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx,
 		"CREATE INDEX IF NOT EXISTS idx_runs_workflow ON runs(workflow_id)"); err != nil {
 		return fmt.Errorf("create workflow run index: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, submitted_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_runs_experiment ON runs(project_id, experiment_id, submitted_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_workflows_project ON workflows(project_id, created_at DESC);
+	`); err != nil {
+		return fmt.Errorf("create project scope indexes: %w", err)
+	}
+	// 简单语句 prepare 一次缓存; 热路径避免 modernc 下昂贵的 UPSERT prepare.
+	for _, item := range []struct {
+		sql  string
+		dest **sql.Stmt
+	}{
+		{rollupSelectSQL, &s.rollupSel},
+		{rollupInsertSQL, &s.rollupIns},
+		{rollupUpdateSQL, &s.rollupUpd},
+		{eventInsertSQL, &s.eventStmt},
+		{sampleInsertSQL, &s.sampleStmt},
+	} {
+		stmt, err := s.db.PrepareContext(ctx, item.sql)
+		if err != nil {
+			return fmt.Errorf("prepare rollup statement: %w", err)
+		}
+		*item.dest = stmt
 	}
 	return nil
 }
@@ -223,13 +302,14 @@ func (s *Store) InsertRun(ctx context.Context, run Run) error {
 			id, parent_run_id, template_id, status, submitted_at, updated_at,
 			config_json, config_path, manifest_path, control_path, output_dir,
 			checkpoint_path, launcher, devices_json, last_step, last_epoch, total_train_steps,
-			workflow_id, workflow_snapshot_hash
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			workflow_id, workflow_snapshot_hash, project_id, experiment_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, run.ID, nullableString(run.ParentRunID), run.TemplateID, run.Status,
 		run.SubmittedAt.UTC().Format(time.RFC3339Nano), run.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		string(configJSON), run.ConfigPath, run.ManifestPath, run.ControlPath, run.OutputDir,
 		nullableString(run.CheckpointPath), run.Launcher, string(devicesJSON), run.LastStep, run.LastEpoch, run.TotalTrainSteps,
-		nullableString(run.WorkflowID), nullableString(run.WorkflowSnapshotHash))
+		nullableString(run.WorkflowID), nullableString(run.WorkflowSnapshotHash),
+		defaultScope(run.ProjectID), run.ExperimentID)
 	if err != nil {
 		return fmt.Errorf("insert run: %w", err)
 	}
@@ -243,7 +323,8 @@ func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
 		manifest_path, control_path, output_dir, COALESCE(checkpoint_path, ''),
 		launcher, devices_json, COALESCE(process_id, 0), last_step, last_epoch, total_train_steps,
 		COALESCE(error_message, ''), COALESCE(workflow_id, ''),
-		COALESCE(workflow_snapshot_hash, ''), COALESCE(compiler_version, '')
+		COALESCE(workflow_snapshot_hash, ''), COALESCE(compiler_version, ''),
+		COALESCE(project_id, 'default'), COALESCE(experiment_id, '')
 		FROM runs WHERE id = ?`, id)
 	return scanRun(row)
 }
@@ -258,8 +339,9 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]Run, error) {
 		manifest_path, control_path, output_dir, COALESCE(checkpoint_path, ''),
 		launcher, devices_json, COALESCE(process_id, 0), last_step, last_epoch, total_train_steps,
 		COALESCE(error_message, ''), COALESCE(workflow_id, ''),
-		COALESCE(workflow_snapshot_hash, ''), COALESCE(compiler_version, '')
-		FROM runs ORDER BY submitted_at DESC LIMIT ?`, limit)
+		COALESCE(workflow_snapshot_hash, ''), COALESCE(compiler_version, ''),
+		COALESCE(project_id, 'default'), COALESCE(experiment_id, '')
+		FROM runs WHERE project_id = ? ORDER BY submitted_at DESC LIMIT ?`, DefaultProjectID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list runs: %w", err)
 	}
@@ -289,11 +371,12 @@ func (s *Store) InsertWorkflow(ctx context.Context, item Workflow) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO workflows (
 			id, version, name, execution_profile, snapshot_json, snapshot_hash,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			created_at, updated_at, project_id, experiment_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, item.ID, item.Version, item.Name, item.ExecutionProfile, item.SnapshotJSON,
 		item.SnapshotHash, item.CreatedAt.UTC().Format(time.RFC3339Nano),
-		item.UpdatedAt.UTC().Format(time.RFC3339Nano))
+		item.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		defaultScope(item.ProjectID), item.ExperimentID)
 	if err != nil {
 		return fmt.Errorf("insert workflow: %w", err)
 	}
@@ -304,7 +387,7 @@ func (s *Store) InsertWorkflow(ctx context.Context, item Workflow) error {
 func (s *Store) GetWorkflow(ctx context.Context, id string) (Workflow, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT
 		id, version, name, execution_profile, snapshot_json, snapshot_hash,
-		created_at, updated_at
+		created_at, updated_at, COALESCE(project_id, 'default'), COALESCE(experiment_id, '')
 		FROM workflows WHERE id = ?`, id)
 	return scanWorkflow(row)
 }
@@ -315,8 +398,9 @@ func (s *Store) ListWorkflows(ctx context.Context, limit int) ([]Workflow, error
 		limit = 100
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT
-		id, version, name, execution_profile, '', snapshot_hash, created_at, updated_at
-		FROM workflows ORDER BY created_at DESC LIMIT ?`, limit)
+		id, version, name, execution_profile, '', snapshot_hash, created_at, updated_at,
+		COALESCE(project_id, 'default'), COALESCE(experiment_id, '')
+		FROM workflows WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`, DefaultProjectID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list workflows: %w", err)
 	}
@@ -354,6 +438,7 @@ func scanWorkflow(scanner interface{ Scan(...any) error }) (Workflow, error) {
 	if err := scanner.Scan(
 		&item.ID, &item.Version, &item.Name, &item.ExecutionProfile,
 		&item.SnapshotJSON, &item.SnapshotHash, &created, &updated,
+		&item.ProjectID, &item.ExperimentID,
 	); err != nil {
 		return Workflow{}, err
 	}
@@ -436,7 +521,13 @@ func (s *Store) RecordEvent(ctx context.Context, event Event) (int64, error) {
 		return 0, err
 	}
 	if kind != "" {
-		if err := insertMetricEvent(ctx, tx, event, kind, id); err != nil {
+		metrics, err := insertMetricEvent(ctx, tx, event, kind, id)
+		if err != nil {
+			return 0, err
+		}
+		deltas := map[[5]any]*rollupDelta{}
+		collectRollup(deltas, event.RunID, kind, metrics, payloadInt(event.Payload["global_step"]), payloadInt(event.Payload["epoch"]), event.CreatedAt)
+		if err := flushRollup(ctx, tx, deltas, s.rollupSel, s.rollupIns, s.rollupUpd); err != nil {
 			return 0, err
 		}
 	}
@@ -451,6 +542,8 @@ func (s *Store) RecordEvent(ctx context.Context, event Event) (int64, error) {
 	return id, nil
 }
 
+const eventInsertSQL = `INSERT INTO events(run_id, event_type, created_at, payload_json, reliable) VALUES (?, ?, ?, ?, ?)`
+
 func insertEvent(ctx context.Context, writer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, event Event) (int64, error) {
@@ -458,11 +551,64 @@ func insertEvent(ctx context.Context, writer interface {
 	if err != nil {
 		return 0, fmt.Errorf("marshal event payload: %w", err)
 	}
-	result, err := writer.ExecContext(ctx, `INSERT INTO events(run_id, event_type, created_at, payload_json, reliable) VALUES (?, ?, ?, ?, ?)`, nullableString(event.RunID), event.Type, event.CreatedAt.UTC().Format(time.RFC3339Nano), string(payload), boolInt(event.Reliable))
+	result, err := writer.ExecContext(ctx, eventInsertSQL, nullableString(event.RunID), event.Type, event.CreatedAt.UTC().Format(time.RFC3339Nano), string(payload), boolInt(event.Reliable))
 	if err != nil {
 		return 0, fmt.Errorf("insert event: %w", err)
 	}
 	return result.LastInsertId()
+}
+
+// ProgressUpdate 是批事务里折叠的 run 进度 (每 run 取最后一条, MAX 单调语义不变).
+type ProgressUpdate struct {
+	Step  int
+	Epoch int
+}
+
+// RecordEventsBatch 把一批事件放进单个事务: 逐条 insertEvent (+metric 样本),
+// 再对每个 run 做一次进度 UPDATE. 返回与入参顺序对应的事件 ID.
+func (s *Store) RecordEventsBatch(ctx context.Context, events []Event, progress map[string]ProgressUpdate) ([]int64, error) {
+	if len(events) == 0 {
+		return []int64{}, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	ids := make([]int64, 0, len(events))
+	deltas := map[[5]any]*rollupDelta{}
+	evWriter := stmtWriter{tx.StmtContext(ctx, s.eventStmt)}
+	sampleWriter := stmtWriter{tx.StmtContext(ctx, s.sampleStmt)}
+	for _, event := range events {
+		id, err := insertEvent(ctx, evWriter, event)
+		if err != nil {
+			return nil, err
+		}
+		if kind := MetricKind(event.Type); kind != "" {
+			metrics, err := insertMetricEvent(ctx, sampleWriter, event, kind, id)
+			if err != nil {
+				return nil, err
+			}
+			collectRollup(deltas, event.RunID, kind, metrics, payloadInt(event.Payload["global_step"]), payloadInt(event.Payload["epoch"]), event.CreatedAt)
+		}
+		ids = append(ids, id)
+	}
+	if len(deltas) > 0 {
+		if err := flushRollup(ctx, tx, deltas, s.rollupSel, s.rollupIns, s.rollupUpd); err != nil {
+			return nil, err
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for runID, update := range progress {
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET last_step = MAX(last_step, ?),
+			last_epoch = MAX(last_epoch, ?), updated_at = ? WHERE id = ?`, update.Step, update.Epoch, now, runID); err != nil {
+			return nil, fmt.Errorf("batch update progress: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit event batch: %w", err)
+	}
+	return ids, nil
 }
 
 func (s *Store) ListSystemEvents(ctx context.Context, afterID int64, limit int) ([]Event, error) {
@@ -657,7 +803,7 @@ func scanRun(scanner interface{ Scan(...any) error }) (Run, error) {
 		&run.ManifestPath, &run.ControlPath, &run.OutputDir, &run.CheckpointPath,
 		&run.Launcher, &devices, &run.ProcessID, &run.LastStep, &run.LastEpoch, &run.TotalTrainSteps,
 		&run.ErrorMessage, &run.WorkflowID, &run.WorkflowSnapshotHash,
-		&run.CompilerVersion,
+		&run.CompilerVersion, &run.ProjectID, &run.ExperimentID,
 	); err != nil {
 		return Run{}, err
 	}
@@ -696,6 +842,16 @@ func nullableString(value string) any {
 		return nil
 	}
 	return value
+}
+
+// DefaultProjectID 是迁移后历史数据归属的项目, 不含作用域参数的旧接口只读写它.
+const DefaultProjectID = "default"
+
+func defaultScope(projectID string) string {
+	if strings.TrimSpace(projectID) == "" {
+		return DefaultProjectID
+	}
+	return projectID
 }
 
 func boolInt(value bool) int {

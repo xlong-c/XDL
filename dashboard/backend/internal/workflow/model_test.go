@@ -120,6 +120,42 @@ func TestDecodeSnapshotRejectsTrailingData(t *testing.T) {
 	}
 }
 
+func TestAtomicNodeCanonicalWireRoundTrip(t *testing.T) {
+	raw := []byte(`{"version":1,"node_graph_version":2,"name":"atomic","execution_profile":"schema-v1","nodes":[{"id":"model","type":"model.construct","version":1,"implementation":{"kind":"registered_component","target":"registry:vgg11_bn"},"fields":{"num_classes":{"source":"literal","value":10}},"mode":"active","position":{"x":1,"y":2}}],"edges":[],"settings":{}}`)
+	snapshot, err := DecodeSnapshot(raw)
+	if err != nil {
+		t.Fatalf("decode atomic snapshot: %v", err)
+	}
+	if snapshot.Nodes[0].Type != "model.construct" || snapshot.Nodes[0].Implementation["target"] != "registry:vgg11_bn" {
+		t.Fatalf("canonical atomic fields were not preserved: %+v", snapshot.Nodes[0])
+	}
+	canonical, err := snapshot.CanonicalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(canonical)
+	var decoded map[string]any
+	if err := json.Unmarshal(canonical, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	decodedNode := decoded["nodes"].([]any)[0].(map[string]any)
+	for _, key := range []string{"kind", "target", "params"} {
+		if _, exists := decodedNode[key]; exists {
+			t.Fatalf("canonical v2 node leaked runtime-only field %q: %s", key, text)
+		}
+	}
+	if decodedNode["type"] != "model.construct" || decodedNode["fields"].(map[string]any)["num_classes"].(map[string]any)["value"] != float64(10) {
+		t.Fatalf("canonical v2 fields did not round-trip: %s", text)
+	}
+}
+
+func TestAtomicNodeRejectsUnknownFields(t *testing.T) {
+	raw := []byte(`{"version":1,"node_graph_version":2,"name":"atomic","execution_profile":"schema-v1","nodes":[{"id":"model","type":"model.construct","version":1,"unexpected":true}],"edges":[]}`)
+	if _, err := DecodeSnapshot(raw); err == nil {
+		t.Fatal("unknown atomic node field must be rejected")
+	}
+}
+
 func TestNormalizeGeneratesMissingEdgeIDs(t *testing.T) {
 	raw := []byte(`{
 		"version": 1,

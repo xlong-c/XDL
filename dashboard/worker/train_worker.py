@@ -19,13 +19,14 @@ import os
 import sys
 import threading
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from xdl.callbacks import DashboardCallback, PreviewCallback
+from xdl.callbacks import DashboardCallback, LearningRateMonitor, PreviewCallback
 from xdl.config import TrainSetup, setup_from_yaml
 from xdl.trainer import Trainer, TrainerControl
-from xdl.workflow import WorkflowError
+from xdl.workflow import WorkflowError, load_catalog
 
 from .artifact_reporting import preview_reporter
 from .config_builder import build_template_config
@@ -73,32 +74,37 @@ def run_worker(manifest: Dict[str, Any], event_sink: EventSink) -> int:
 
     try:
         event_sink.emit("run_state", {"state": "validating"}, reliable=True)
-        setup = build_setup(manifest, config_path, event_sink)
-        setup.callbacks.append(
-            DashboardCallback(
-                event_sink.emit,
-                every_n_steps=int(manifest.get("metrics_every_n_steps", 1)),
-                interval_s=float(manifest.get("metrics_interval_s", 2.0)),
-                validation_configured=setup.val_loader is not None,
+        if manifest.get("kind") == "script":
+            from .script_runner import run_script
+
+            trainer = run_script(manifest, event_sink, control)
+        else:
+            setup = build_setup(manifest, config_path, event_sink)
+            setup.callbacks.append(
+                DashboardCallback(
+                    event_sink.emit,
+                    every_n_steps=int(manifest.get("metrics_every_n_steps", 1)),
+                    interval_s=float(manifest.get("metrics_interval_s", 2.0)),
+                    validation_configured=setup.val_loader is not None,
+                )
             )
-        )
-        if int(os.environ.get("RANK", "0")) == 0:
-            report = preview_reporter(config_path.parent, event_sink)
-            for callback in setup.callbacks:
-                if isinstance(callback, PreviewCallback):
-                    callback.report_preview = report
-        trainer = Trainer.from_setup(setup)
-        model = setup.create_model()
-        resume_checkpoint = manifest.get("resume_checkpoint") or None
-        trainer.fit(
-            model,
-            setup.train_loader,
-            setup.val_loader,
-            control=control,
-            resume_from_checkpoint=(
-                str(resume_checkpoint) if resume_checkpoint is not None else None
-            ),
-        )
+            if int(os.environ.get("RANK", "0")) == 0:
+                report = preview_reporter(config_path.parent, event_sink)
+                for callback in setup.callbacks:
+                    if isinstance(callback, PreviewCallback):
+                        callback.report_preview = report
+            trainer = Trainer.from_setup(setup)
+            model = setup.create_model()
+            resume_checkpoint = manifest.get("resume_checkpoint") or None
+            trainer.fit(
+                model,
+                setup.train_loader,
+                setup.val_loader,
+                control=control,
+                resume_from_checkpoint=(
+                    str(resume_checkpoint) if resume_checkpoint is not None else None
+                ),
+            )
         checkpoint_path = None
         for callback in trainer.callbacks:
             candidate = getattr(callback, "last_model_path", None)
@@ -118,8 +124,25 @@ def run_worker(manifest: Dict[str, Any], event_sink: EventSink) -> int:
             },
             reliable=True,
         )
+        _write_summary(
+            config_path.parent,
+            manifest,
+            status="succeeded",
+            global_step=int(trainer.global_step),
+            epoch=int(trainer.current_epoch),
+            checkpoint_path=checkpoint_path,
+        )
         return 0
     except BaseException as exc:
+        _write_summary(
+            config_path.parent,
+            manifest,
+            status="failed",
+            global_step=0,
+            epoch=0,
+            checkpoint_path=None,
+            error=str(exc),
+        )
         event_sink.emit(
             "worker_error",
             {
@@ -132,6 +155,39 @@ def run_worker(manifest: Dict[str, Any], event_sink: EventSink) -> int:
         raise
     finally:
         watcher.stop()
+
+
+def _write_summary(
+    run_dir: Path,
+    manifest: Mapping[str, Any],
+    *,
+    status: str,
+    global_step: int,
+    epoch: int,
+    checkpoint_path: Optional[str],
+    error: str = "",
+) -> None:
+    """写出可重建索引的运行摘要; 写失败只影响索引, 不覆盖训练产物."""
+    payload = {
+        "version": 1,
+        "run_id": run_dir.name,
+        "status": status,
+        "global_step": global_step,
+        "epoch": epoch,
+        "checkpoint_path": checkpoint_path or "",
+        "workflow_snapshot_hash": manifest.get("workflow_snapshot_hash", ""),
+        "project_id": manifest.get("project_id", ""),
+        "experiment_id": manifest.get("experiment_id", ""),
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if error:
+        payload["error"] = error
+    try:
+        (run_dir / "summary.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        logger.exception("failed to write run summary")
 
 
 def build_setup(
@@ -166,9 +222,11 @@ def build_setup(
 def _build_workflow_setup(
     manifest: Mapping[str, Any], config_path: Path, event_sink: EventSink
 ) -> TrainSetup:
+    catalog_path = _optional_text(manifest.get("workflow_catalog_path"))
     loaded = load_workflow_file(
         str(manifest["workflow_path"]),
         expected_hash=_optional_text(manifest.get("workflow_snapshot_hash")),
+        catalog_path=catalog_path,
     )
     options = CompileOptions(
         data_root=_optional_text(manifest.get("data_root")),
@@ -176,6 +234,7 @@ def _build_workflow_setup(
         output_path=str(config_path),
         system_overrides=_system_overrides(manifest.get("system_overrides")),
         check_registry=True,
+        catalog_path=catalog_path,
     )
     result = compile_workflow(loaded.payload, options)
     if not result.ok:
@@ -193,10 +252,22 @@ def _build_workflow_setup(
         reliable=True,
     )
     if result.config_path:
-        return setup_from_yaml(result.config_path)
+        from xdl.config.errors import CallbackBuildError
+        from xdl.workflow.callbacks import callback_nodes
+
+        try:
+            return setup_from_yaml(result.config_path, _strict_callbacks=True)
+        except CallbackBuildError as exc:
+            nodes = callback_nodes(loaded.snapshot)
+            if exc.index >= len(nodes):
+                raise
+            node = nodes[exc.index]
+            raise WorkflowError(
+                f"训练回调节点 {node.id} ({node.target}): {exc}"
+            ) from exc
     from xdl.workflow.executor import WorkflowExecutor
 
-    executor = WorkflowExecutor()
+    executor = WorkflowExecutor(load_catalog(catalog_path))
     return executor.build_setup(
         loaded.snapshot,
         system_overrides=_system_overrides(manifest.get("system_overrides")),
@@ -243,6 +314,10 @@ def main() -> int:
     if not manifest_path:
         logger.error("%s must name the worker manifest", MANIFEST_ENV)
         return 2
+
+    # Verbose LR observations use INFO; keep the event protocol on stdout.
+    logging.basicConfig(stream=sys.stderr)
+    logging.getLogger(LearningRateMonitor.__module__).setLevel(logging.INFO)
 
     event_stream = sys.stdout
     sink = EventSink()

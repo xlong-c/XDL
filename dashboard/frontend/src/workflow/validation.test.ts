@@ -189,3 +189,47 @@ describe('topological layers', () => {
     expect(layers.flat().sort()).toEqual(['a', 'b'])
   })
 })
+
+
+describe('training callback bindings', () => {
+  function callbacks() {
+    const graph = starter()
+    graph.nodes.push(node('z-timer', 'callback', 'registry:Timer'), node('a-lr', 'callback', 'registry:LearningRateMonitor'))
+    graph.edges.push(edge('e-timer', ['trainer', 'run'], ['z-timer', 'run']), edge('e-lr', ['trainer', 'run'], ['a-lr', 'run']))
+    return graph
+  }
+
+  it.each(['schema-v1', 'dag-runtime'] as const)('accepts two callbacks in %s', (profile) => {
+    const graph = callbacks()
+    graph.executionProfile = profile
+    expect(issuesBySeverity(validateLocally(graph, index)).errors).toEqual([])
+  })
+
+  it('locates missing inputs, invalid targets, parameters and duplicate callbacks', () => {
+    const graph = callbacks()
+    const timer = graph.nodes.find((item) => item.id === 'z-timer')!
+    graph.edges.pop()
+    expect(validateLocally(graph, index)).toContainEqual(expect.objectContaining({ code: 'missing_port', node_id: 'a-lr' }))
+    timer.target = 'registry:EarlyStopping'
+    expect(validateLocally(graph, index)).toContainEqual(expect.objectContaining({ code: 'unknown_target', node_id: timer.id }))
+    timer.target = 'registry:LearningRateMonitor'
+    timer.params = { logging_interval: 'batch' }
+    const issues = validateLocally(graph, index)
+    for (const code of ['duplicate_role', 'invalid_param']) {
+      expect(issues).toContainEqual(expect.objectContaining({ code, node_id: timer.id }))
+    }
+  })
+
+  it('rejects typed and generic non-Trainer sources and step-graph callbacks', () => {
+    const graph = callbacks()
+    graph.executionProfile = 'dag-runtime'
+    graph.edges.find((item) => item.id === 'e-timer')!.from = { node: 'model', port: 'module' }
+    expect(validateLocally(graph, index)).toContainEqual(expect.objectContaining({ code: 'type_mismatch', node_id: 'z-timer' }))
+    graph.nodes.push(node('relay', 'identity', 'builtin:Identity'))
+    graph.edges.push(edge('relay-in', ['trainer', 'run'], ['relay', 'in']))
+    graph.edges.find((item) => item.id === 'e-timer')!.from = { node: 'relay', port: 'out' }
+    expect(validateLocally(graph, index)).toContainEqual(expect.objectContaining({ code: 'unsupported_graph', node_id: 'z-timer', edge_id: 'e-timer' }))
+    graph.stepGraph = { nodes: [node('step-timer', 'callback', 'registry:Timer')], edges: [] }
+    expect(validateLocally(graph, index)).toContainEqual(expect.objectContaining({ code: 'unknown_node_kind', path: 'step_graph/nodes/step-timer/kind' }))
+  })
+})

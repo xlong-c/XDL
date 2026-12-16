@@ -27,6 +27,7 @@ from xdl.workflow import (
     parse_snapshot,
     validate_structure,
 )
+from xdl.workflow.callbacks import validate_callback_bindings
 from xdl.workflow.catalog import (
     NodeKindSpec,
     TargetSpec,
@@ -45,6 +46,7 @@ from xdl.workflow.errors import (
     TYPE_MISMATCH,
     UNKNOWN_PORT,
     UNREACHABLE_NODE,
+    UNSUPPORTED_GRAPH,
     UNSUPPORTED_PROFILE,
     error_issue,
     warning_issue,
@@ -159,15 +161,18 @@ def validate_workflow(
     if has_errors(structure_issues):
         return report
 
-    snapshot = parse_snapshot(payload)
+    snapshot = parse_snapshot(payload, limits=resolved_catalog.limits)
     report.snapshot = snapshot
     report.execution_profile = snapshot.execution_profile
 
+    _validate_atomic_runtime_declarations(report, snapshot)
     _resolve_nodes(report, snapshot, resolved_catalog, check_registry)
     _validate_local_datasets(report, data_root)
     port_types = assembly_port_types(snapshot, resolved_catalog)
     _validate_edges(report, snapshot, port_types)
     _validate_bindings(report, snapshot, port_types)
+    for issue in validate_callback_bindings(snapshot):
+        report.add(issue)
     _validate_required_inputs(report, snapshot)
     _validate_roles(report, snapshot)
     _validate_connectivity(report, snapshot)
@@ -180,6 +185,51 @@ def validate_workflow(
             for issue in exc.issues:
                 report.add(issue)
     return report
+
+
+def _validate_atomic_runtime_declarations(
+    report: WorkflowReport, snapshot: WorkflowSnapshot
+) -> None:
+    """Reject atomic execution declarations the current Trainer lowering cannot honor."""
+    if snapshot.node_graph_version != 2:
+        return
+    graphs = [("nodes", snapshot.nodes)]
+    if snapshot.step_graph is not None:
+        graphs.append(("step_graph/nodes", snapshot.step_graph.nodes))
+    for graph_path, nodes in graphs:
+        for node in nodes:
+            path = f"{graph_path}/{node.id}"
+            if node.mode != "active":
+                report.add(
+                    error_issue(
+                        UNSUPPORTED_GRAPH,
+                        f"当前执行器不支持原子节点 mode={node.mode!r}",
+                        path=f"{path}/mode",
+                        node_id=node.id,
+                    )
+                )
+            if node.pins:
+                report.add(
+                    error_issue(
+                        UNSUPPORTED_GRAPH,
+                        "当前执行器不支持节点输入 pin",
+                        path=f"{path}/pins",
+                        node_id=node.id,
+                    )
+                )
+            for field_name, declaration in node.fields.items():
+                if not isinstance(declaration, Mapping):
+                    continue
+                source = declaration.get("source")
+                if source in {"port", "context"}:
+                    report.add(
+                        error_issue(
+                            UNSUPPORTED_GRAPH,
+                            f"当前执行器尚不支持 {source} 字段来源",
+                            path=f"{path}/fields/{field_name}",
+                            node_id=node.id,
+                        )
+                    )
 
 
 def _resolve_nodes(

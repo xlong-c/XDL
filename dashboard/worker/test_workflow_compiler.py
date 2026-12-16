@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
+import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 import pytest
 
@@ -17,7 +19,9 @@ from dashboard.worker.workflow_compiler import (
     validate_only,
 )
 
-from .conftest import REPO_ROOT
+from .conftest import REPO_ROOT, add_workflow_callbacks
+from .event_sink import EventSink
+from .train_worker import build_setup, run_worker
 
 DEMO_CONFIG = REPO_ROOT / "config/vgg_cifar10_dashboard_demo.yaml"
 SYSTEM_OVERRIDES = {
@@ -45,6 +49,42 @@ def _node(payload: Dict[str, Any], node_id: str) -> Dict[str, Any]:
         if node["id"] == node_id:
             return node
     raise AssertionError(f"node {node_id} not found")
+
+
+def _atomic_v2(payload: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(payload)
+    bindings = {
+        "dataset": "data.source",
+        "transform": "data.transform",
+        "dataloader": "data.batch",
+        "loss": "loss.construct",
+        "model": "model.construct",
+        "optimizer": "optim.construct",
+        "scheduler": "schedule.construct",
+        "metric": "metric.construct",
+        "trainer": "train.loop",
+        "checkpoint": "artifact.checkpoint",
+        "callback": "observe.callback",
+    }
+    result["node_graph_version"] = 2
+    for node in result["nodes"]:
+        kind = node.pop("kind")
+        target = node.pop("target")
+        params = node.pop("params", {})
+        node["type"] = bindings[kind]
+        node["version"] = 1
+        node["implementation"] = {
+            "kind": "builtin"
+            if target.startswith("builtin:")
+            else "registered_component",
+            "target": target,
+        }
+        node["fields"] = {
+            name: {"source": "literal", "value": value}
+            for name, value in params.items()
+        }
+        node["mode"] = "active"
+    return result
 
 
 def _resolved_config(path: Path) -> Dict[str, Any]:
@@ -104,6 +144,17 @@ def test_cifar_graph_compiles_and_matches_demo_config(
     assert _dig(generated, ("train_dataset", "params", "transform")) == _dig(
         demo, ("train_dataset", "params", "transform")
     )
+
+
+def test_atomic_v2_graph_lowers_to_the_existing_trainer_config(
+    cifar_workflow: Dict[str, Any], tmp_path: Path
+) -> None:
+    result = compile_workflow(_atomic_v2(cifar_workflow), _options(tmp_path))
+    assert result.ok, [issue.as_dict() for issue in result.issues]
+    generated = _resolved_config(Path(result.config_path))
+    assert _dig(generated, ("model", "target")) == "registry:vgg11_bn"
+    assert _dig(generated, ("model", "params", "num_classes")) == 10
+    assert _dig(generated, ("trainer", "max_epochs")) == 1
 
 
 def test_generated_config_builds_through_setup_from_yaml(
@@ -368,3 +419,177 @@ def _dig(payload: Any, path: tuple) -> Any:
     for key in path:
         current = current[key]
     return current
+
+
+def _worker_manifest(payload: Dict[str, Any], tmp_path: Path) -> Dict[str, Any]:
+    snapshot_path = tmp_path / "workflow.json"
+    snapshot_bytes = json.dumps(payload).encode("utf-8")
+    snapshot_path.write_bytes(snapshot_bytes)
+    return {
+        "kind": "workflow",
+        "workflow_path": str(snapshot_path),
+        "workflow_snapshot_hash": hashlib.sha256(snapshot_bytes).hexdigest(),
+        "config_path": str(tmp_path / "config.yaml"),
+        "control_path": str(tmp_path / "control.json"),
+        "system_overrides": {
+            **SYSTEM_OVERRIDES,
+            "runtime.output_dir": str(tmp_path),
+            "logging.log_dir": str(tmp_path / "logs"),
+            "checkpoint.dirpath": str(tmp_path / "checkpoints"),
+        },
+    }
+
+
+@pytest.mark.parametrize("profile", ["schema-v1", "dag-runtime"])
+def test_workflow_without_callbacks_keeps_empty_user_callbacks(
+    cpu_workflow: Dict[str, Any], tmp_path: Path, profile: str
+) -> None:
+    cpu_workflow["execution_profile"] = profile
+    manifest = _worker_manifest(cpu_workflow, tmp_path)
+    assert build_setup(manifest, tmp_path / "config.yaml", EventSink()).callbacks == []
+
+
+@pytest.mark.parametrize("profile", ["schema-v1", "dag-runtime"])
+@pytest.mark.parametrize(
+    ("reorder_nodes", "timer_first"),
+    [(False, False), (True, False), (True, True)],
+    ids=["original_graph", "reordered_graph", "timer_priority"],
+)
+def test_workflow_callbacks_build_and_run(
+    cpu_workflow: Dict[str, Any],
+    tmp_path: Path,
+    profile: str,
+    monkeypatch: pytest.MonkeyPatch,
+    reorder_nodes: bool,
+    timer_first: bool,
+) -> None:
+    from xdl.callbacks import (
+        Callback,
+        DashboardCallback,
+        LearningRateMonitor,
+        ModelCheckpoint,
+        Timer,
+    )
+    from xdl.trainer import CoreModel, Trainer
+
+    cpu_workflow["execution_profile"] = profile
+    add_workflow_callbacks(cpu_workflow)
+    cpu_workflow["nodes"].append(
+        {"id": "ckpt", "kind": "checkpoint", "target": "builtin:ModelCheckpoint"}
+    )
+    cpu_workflow["edges"].append(
+        {
+            "id": "e-ckpt",
+            "from": {"node": "trainer", "port": "run"},
+            "to": {"node": "ckpt", "port": "run"},
+        }
+    )
+    if reorder_nodes:
+        cpu_workflow["nodes"].reverse()
+        cpu_workflow["edges"].reverse()
+        for index, node in enumerate(cpu_workflow["nodes"]):
+            node["position"] = {"x": 120 * index, "y": 80}
+
+    constructed: list[Callback] = []
+    epoch_hooks: list[tuple[type[Callback], Trainer]] = []
+
+    def track_init(cls: type[Callback]) -> Callable[..., None]:
+        original = cls.__init__
+
+        def init(callback: Callback, **kwargs: Any) -> None:
+            original(callback, **kwargs)
+            if cls is Timer and timer_first:
+                callback.priority = 10
+            constructed.append(callback)
+
+        return init
+
+    def track_epoch_start(
+        cls: type[Callback],
+    ) -> Callable[[Callback, Trainer, CoreModel], None]:
+        original = cls.on_train_epoch_start
+
+        def hook(callback: Callback, trainer: Trainer, model: CoreModel) -> None:
+            epoch_hooks.append((cls, trainer))
+            original(callback, trainer, model)
+
+        return hook
+
+    for cls in (LearningRateMonitor, Timer):
+        monkeypatch.setattr(cls, "__init__", track_init(cls))
+        monkeypatch.setattr(cls, "on_train_epoch_start", track_epoch_start(cls))
+    compiled = compile_workflow(cpu_workflow, _options())
+    assert compiled.ok, compiled.issues
+    assert not constructed
+    if profile == "schema-v1":
+        assert compiled.config is not None
+        assert compiled.config["callbacks"] == [
+            {
+                "target": "registry:LearningRateMonitor",
+                "params": {"logging_interval": "step", "verbose": False},
+            },
+            {"target": "registry:Timer", "params": {"verbose": False}},
+        ]
+
+    assert run_worker(_worker_manifest(cpu_workflow, tmp_path), EventSink()) == 0
+    lr, timer = constructed
+    assert type(lr) is LearningRateMonitor and type(timer) is Timer
+    assert (lr.logging_interval, lr.verbose, timer.verbose) == ("step", False, False)
+    expected_order = (
+        [Timer, LearningRateMonitor] if timer_first else [LearningRateMonitor, Timer]
+    )
+    assert [cls for cls, _ in epoch_hooks] == expected_order
+    trainer = epoch_hooks[0][1]
+    assert sum(isinstance(cb, DashboardCallback) for cb in trainer.callbacks) == 1
+    assert sum(isinstance(cb, ModelCheckpoint) for cb in trainer.callbacks) == 1
+    assert len(timer.state_dict()["epoch_times"]) == 1
+    assert timer.state_dict()["total_training_time"] > 0
+    history = lr.get_lr_history()
+    assert len(history) == 1
+    assert history[0]["step_type"] == "step"
+    assert 0.01 in history[0]["lr_info"].values()
+
+
+@pytest.mark.parametrize("profile", ["schema-v1", "dag-runtime"])
+def test_worker_reports_callback_constructor_failure_before_training(
+    cpu_workflow: Dict[str, Any],
+    tmp_path: Path,
+    profile: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xdl.callbacks import Timer
+    from xdl.config import TrainSetup
+    from xdl.trainer import Trainer
+    from xdl.workflow import WorkflowError
+
+    cpu_workflow["execution_profile"] = profile
+    add_workflow_callbacks(cpu_workflow)
+
+    def fail_timer(self: Timer, **kwargs: Any) -> None:
+        raise RuntimeError("test Timer construction failure")
+
+    def unexpected_trainer(cls: type[Trainer], setup: TrainSetup) -> Trainer:
+        pytest.fail("Trainer must not start after a callback construction failure")
+
+    monkeypatch.setattr(Timer, "__init__", fail_timer)
+    monkeypatch.setattr(Trainer, "from_setup", classmethod(unexpected_trainer))
+    sink = EventSink()
+    with pytest.raises(
+        WorkflowError, match=r"z-timer .*registry:Timer.*construction failure"
+    ) as exc:
+        run_worker(_worker_manifest(cpu_workflow, tmp_path), sink)
+
+    stream = io.StringIO()
+    sink.close()
+    sink.run(stream)
+    events = [
+        json.loads(line.split("\t", 1)[1]) for line in stream.getvalue().splitlines()
+    ]
+    assert any(event["type"] == "workflow_compiled" for event in events)
+    assert not any(event["type"] == "worker_exit" for event in events)
+    errors = [
+        event["payload"]["message"]
+        for event in events
+        if event["type"] == "worker_error"
+    ]
+    assert errors == [str(exc.value)]

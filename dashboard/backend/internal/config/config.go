@@ -11,11 +11,15 @@ import (
 )
 
 type Config struct {
-	ListenAddr          string        `json:"listen_addr"`
-	DatabasePath        string        `json:"database_path"`
-	ProjectRoot         string        `json:"project_root"`
-	PythonExecutable    string        `json:"python_executable"`
-	DataRoot            string        `json:"data_root"`
+	ListenAddr       string   `json:"listen_addr"`
+	DatabasePath     string   `json:"database_path"`
+	ProjectRoot      string   `json:"project_root"`
+	PythonExecutable string   `json:"python_executable"`
+	DataRoot         string   `json:"data_root"`
+	DataRoots        []string `json:"data_roots"`
+	// AllowedRoots 限制项目与目录选择器可浏览的本机根; 为空时使用 HOME, /mnt, /tmp.
+	AllowedRoots        []string      `json:"allowed_roots"`
+	ScriptRoots         []string      `json:"script_roots"`
 	OutputRoot          string        `json:"output_root"`
 	FrontendDir         string        `json:"frontend_dir"`
 	TemplateCatalog     string        `json:"template_catalog"`
@@ -29,6 +33,7 @@ type Config struct {
 	CompilerTimeoutText string        `json:"compiler_timeout"`
 	EventBuffer         int           `json:"event_buffer"`
 	MaxParallelRuns     int           `json:"max_parallel_runs"`
+	TBRoots             []string      `json:"tb_roots"`
 }
 
 func Default() Config {
@@ -87,6 +92,27 @@ func (c *Config) resolve(baseDir string) error {
 	if err != nil {
 		return fmt.Errorf("data_root: %w", err)
 	}
+	for i, root := range c.DataRoots {
+		c.DataRoots[i], err = resolvePath(c.ProjectRoot, root)
+		if err != nil {
+			return fmt.Errorf("data_roots[%d]: %w", i, err)
+		}
+	}
+	if c.ScriptRoots == nil {
+		c.ScriptRoots = []string{"train/core"}
+	}
+	for i, root := range c.ScriptRoots {
+		c.ScriptRoots[i], err = resolvePath(c.ProjectRoot, root)
+		if err != nil {
+			return fmt.Errorf("script_roots[%d]: %w", i, err)
+		}
+	}
+	for i, root := range c.AllowedRoots {
+		c.AllowedRoots[i], err = resolvePath(baseDir, root)
+		if err != nil {
+			return fmt.Errorf("allowed_roots[%d]: %w", i, err)
+		}
+	}
 	c.OutputRoot, err = resolvePath(c.ProjectRoot, c.OutputRoot)
 	if err != nil {
 		return fmt.Errorf("output_root: %w", err)
@@ -102,6 +128,13 @@ func (c *Config) resolve(baseDir string) error {
 	c.WorkflowCatalog, err = resolvePath(c.ProjectRoot, c.WorkflowCatalog)
 	if err != nil {
 		return fmt.Errorf("workflow_catalog: %w", err)
+	}
+	// tb_roots 与其他路径同基准 (ProjectRoot), 避免相对路径随进程 cwd 漂移.
+	for i, root := range c.TBRoots {
+		c.TBRoots[i], err = resolvePath(c.ProjectRoot, root)
+		if err != nil {
+			return fmt.Errorf("tb_roots: %w", err)
+		}
 	}
 	if c.WorkerModule == "" {
 		c.WorkerModule = "dashboard.worker.train_worker"

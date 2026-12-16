@@ -64,6 +64,21 @@
         "val_dataset.params.num_samples"
       ],
       "requires_gpu": false
+    },
+    {
+      "id": "polyp-seg-unet",
+      "definition": "templates/polyp_seg.yaml",
+      "source_config": "config/polyp_seg_dashboard.yaml",
+      "allowed_overrides": [
+        "runtime.experiment_name",
+        "runtime.data_dir",
+        "trainer.max_epochs",
+        "trainer.batch_size",
+        "task.params.lr",
+        "task.params.base_dim",
+        "dataloader_defaults.num_workers"
+      ],
+      "requires_gpu": false
     }
   ]
 }

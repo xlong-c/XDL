@@ -6,6 +6,8 @@
 
 ## 目标与非目标
 
+以下图契约用于已有工作流. 项目训练脚本独立使用 `POST /api/scripts/inspect` 与 `POST /api/scripts/run`, 共享项目作用域, 队列和监控. 查看只解析源码. 运行仅允许服务端可信目录中的项目入口, 请求传相对路径, 摘要与有限的参数覆盖, 服务端重新读取和校验. 脚本的控制流和手动优化保留在 Python 中, 避免转换为图时丢失分支与回调语义.
+
 **目标:** 让 dashboard 的画布成为一个真实的一等对象: 有类型, 有版本, 可持久化, 可校验, 可编译, 可复现, 并且节点图的修改确实改变训练配置.
 
 **非目标:**
@@ -69,6 +71,7 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 | `nodes[].kind` | 必须命中节点目录的 `kind`. |
 | `nodes[].target` | 必须是该 `kind` 在目录中声明的 `target` 之一. |
 | `nodes[].params` | JSON 对象, 只允许目录为该 target 声明的参数名; 深度与字节数受限. |
+| `node_graph_version` | 可省略时表示 legacy v1 节点形状. 值为 `2` 时, 顶层图和 `step_graph` 的所有节点都必须使用 atomic 节点形状. |
 | `nodes[].position` | UI 元数据, 不参与训练语义, 但参与快照哈希. |
 | `nodes[].metadata` | UI 元数据 (显示名等), 不参与训练语义, 但参与快照哈希. |
 | `edges` | 数组, 数量不超过 `limits.max_edges`; 只引用已存在节点与已声明端口. |
@@ -78,6 +81,26 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 | `step_graph` | 可省略. 只支持 `dag-runtime`. 由独立的 `nodes` 和 `edges` 组成, 使用相同的结构限制及独立的 ID 命名空间, 并参与快照哈希. 子图节点取自目录的 `step_kinds`. |
 
 `inputs: string[]` 这种旧表达不再被接受: 连接关系只能通过 `edges` 表达, 端口名必须来自节点目录.
+
+### Atomic 节点形状 (node_graph_version 2)
+
+v2 节点把节点类型, 实现选择和字段来源分开声明. 一个节点的形状如下:
+
+```json
+{
+  "id": "model",
+  "type": "model.construct",
+  "version": 1,
+  "implementation": {"kind": "registered_component", "target": "registry:simple_mlp"},
+  "fields": {"hidden": {"source": "literal", "value": 32}},
+  "mode": "active",
+  "position": {"x": 40, "y": 200}
+}
+```
+
+`type` 必须命中目录的 `atomic_types`; `version` 必须等于该类型声明的版本; `implementation.kind` 与 target 必须由该类型及传统节点目录共同允许. 当前仅接受 `literal` 字段来源和 `active` mode. 未知字段, 非 literal 来源, disabled/bypassed mode 和未显式声明的 implementation 会在预检时拒绝. literal 字段在 Python lowering 时显式转换为传统节点参数; Go 只校验 atomic 节点结构, 不复制 lowering 映射.
+
+`node_graph_version: 2` 作用于快照内的顶层图和训练步图, 不允许在同一快照中混用 legacy 与 atomic 节点. legacy 快照省略该字段并继续使用 `kind`, `target`, `params`. `xdl/workflow/node_catalog.json` 的 `atomic_types` 是 atomic type 到 legacy runtime kind 的映射及其结构约束来源.
 
 ### 端口类型
 
@@ -109,11 +132,21 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 - `<module>:<attr>`: 可导入模块属性, 例如 `torch.optim:SGD`.
 - `builtin:<name>`: dashboard 与 workflow runtime 内建节点, 例如 `builtin:Trainer`. `builtin` 不是 registry, 不能出现在用户自建的 registry 组件里.
 
+### 组件选择器与 Python 签名
+
+`GET /api/workflows/components` 使用与语义预检相同的 Python 解释器,项目目录和 `workflow_catalog`.Go 调用 Python CLI 的 `describe_components` 动作,返回 `{"components": [...]}`.每项以 `kind` 和 `target` 标识,提供 `source` (`builtin`,`registry`,`module`) 和 `available`.可读取签名的非内建组件附带 `parameters`,列出参数名,Python 参数类别,是否必需,可读注解和可安全序列化的标量默认值.
+
+目录声明决定可选 target,可写配置字段,默认配置和图端口.服务端只查询配置目录列出的 target.组件解析复用语义预检的解析入口,签名读取使用 `inspect.signature`,无需实例化组件.例如,ResNet18 的 `num_classes` 属于构造签名,`module` 属于模型节点的输出端口.签名信息只用于显示,快照,端口和连线继续按目录契约处理.
+
+单个组件解析失败会标记为不可用.解析成功但无法读取签名时,仍可使用该组件的目录字段.接口级失败返回 `503 components_unavailable`,编辑器仍可使用目录.Go 在进程内缓存查询成功的结果,整体失败可在 10 秒后重试.部署更新目录或 Python 组件后,重启 Dashboard 即可重新加载.
+
+新入队的 workflow manifest 携带服务端配置的 `workflow_catalog_path`.Worker 用它读取快照,编译并执行 DAG.较早的 manifest 缺少该字段时沿用包内目录.
+
 ### 标准训练图
 
-标准 `schema-v1` 图必须包含且只包含一个 `trainer` 节点, 一个 `model` 节点, 一个 `optimizer` 节点, 至少一个 `loss` 节点, 至少一个接到 `trainer.train_loader` 的 `dataloader`. 可选 `val_loader`, `scheduler`, `checkpoint`, 多个 `metric`.
+标准 `schema-v1` 图必须包含且只包含一个 `trainer` 节点, 一个 `model` 节点, 一个 `optimizer` 节点, 至少一个 `loss` 节点, 至少一个接到 `trainer.train_loader` 的 `dataloader`. 可选 `val_loader`, `scheduler`, `checkpoint`, 多个 `metric` 和多个不同 target 的 `callback`.
 
-共享测试快照包括 [CIFAR-10 标准图](<../../../dashboard/templates/workflows/cifar10-demo.json>),[CPU 冒烟图](<../../../dashboard/templates/workflows/synthetic-cpu-demo.json>),[分支合并图](<../../../dashboard/templates/workflows/dag-runtime-demo.json>) 和 [CPU 双层训练图](<../../../dashboard/templates/workflows/step-graph-cpu-demo.json>).
+共享测试快照包括 [CIFAR-10 标准图](<../../../dashboard/templates/workflows/cifar10-demo.json>), [CPU 冒烟图](<../../../dashboard/templates/workflows/synthetic-cpu-demo.json>), [分支合并图](<../../../dashboard/templates/workflows/dag-runtime-demo.json>), [CPU 双层训练图](<../../../dashboard/templates/workflows/step-graph-cpu-demo.json>) 和 [atomic v2 CPU 训练图](<../../../dashboard/templates/workflows/atomic-nodes-cpu-demo.json>).
 
 ### schema-v1 lowering 规则
 
@@ -128,6 +161,7 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 | `scheduler` | `optimization.scheduler: {target, params}` |
 | `metric` (可多个) | `metrics: [{target, params}]` |
 | `trainer` | `trainer: {max_epochs, batch_size, gradient_accumulation_steps, grad_clip_max_norm, precision}` |
+| `callback` (可多个) | `callbacks: [{target, params}]`, 按节点 ID 升序 |
 | `checkpoint` | `checkpoint: {save_last, save_top_k, monitor, mode, every_n_epochs}` |
 | `settings.runtime.seed` | `runtime.seed` |
 
@@ -148,6 +182,21 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 - `collate.collate -> dataloader.collate`: 可选的批次整理函数. 默认整理可处理同形状张量, `DictCollate` 需要字典样本, `PadCollate` 面向变长张量. `dataloader.batch_size` 显式值优先于旧 `trainer.batch_size` 默认来源; `gradient_accumulation_steps` 是独立的优化设置.
 - `identity` 原样保留上游类型; `compose` 按 `left` 后 `right` 串联 transform, 或对两个 loss 等权求和后归一化. `merge` 只拼接数据集; 已知样本结构或合成样本形状不一致时预检拒绝. `sink` 只消费输入, 不产生文件或指标. `checkpoint.checkpoint` 是写入 run 输出目录的产物句柄, 可作为终端输出; 不必连接 `sink`, 也不会因未连接而丢弃文件.
 - `dag-runtime` 检查沿透传链的端口类型,模型与优化器绑定,优化器与调度器绑定, 以及目录中可确认的样本和模型契约. 运行时张量形状不靠静态猜测.
+
+### 训练回调
+
+目录版本 `2` 在装配图中提供 `kind: callback`, 快照 IR 继续使用 `version: 1`. `schema-v1` 和 `dag-runtime` 均支持此节点. `训练循环.run -> 训练回调.run` 声明附加关系, 实际运行时机由 Trainer 生命周期钩子决定. 回调是终端节点, 只有一个必连的 `run` 输入. 每个节点必须直连唯一 Trainer 的 `run` 输出, 每个 target 最多出现一次.
+
+| 目录 target | 可编辑参数及默认值 |
+| --- | --- |
+| `registry:Timer` | `verbose=false`, 开启后在 Worker log 中输出训练耗时摘要 |
+| `registry:LearningRateMonitor` | `logging_interval=epoch`, `verbose=false`. `epoch` 在训练 epoch 开始时记录, `step` 在批次结束时按 `batch_idx % 50 == 0` 采样. 开启详细日志后在 Worker log 中显示观测值 |
+
+组件接口和语义预检只解析目录中已注册的 `Callback` 子类. 查询签名时无需构造实例. JSON 快照沿用节点的 `kind`, `target`, `params` 和 `edges` 记录装配关系, 表单默认值以目录为准. 例如 Timer 的 Python 构造默认值为 `verbose=true`, 目录默认值为 `false`.
+
+两条执行路径按节点 ID 升序将回调加入 `TrainSetup.callbacks`, `dag-runtime` 在构建 Trainer 时直接装配. Trainer 按优先级从小到大执行, 同优先级按插入顺序执行. 画布坐标及节点和边的数组顺序属于编辑数据. `DashboardCallback` 由 worker 注入, `ModelCheckpoint` 由 Trainer 按检查点配置构建.
+
+预检使用 `missing_port` 定位缺少输入的节点, `type_mismatch` 定位类型不兼容的边, `unsupported_graph` 定位转接来源, `duplicate_role` 定位重复 target. worker 重编译快照后才构造实例, 构造异常在 `worker_error` 中带回调节点 ID 和 target, 并中止训练启动. 本期运行范围为单进程 CPU 和单 GPU. 验收结果见[训练回调验收](../usage/dashboard-workflow-callback-acceptance.md).
 
 ### 训练步图
 
@@ -190,7 +239,7 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 | `type_mismatch` | Python | 边两端端口类型不兼容 |
 | `unreachable_node` | Python | 节点不在任何到 `trainer` 的路径上 |
 | `missing_required_node` | Python | 缺少 profile 必需的节点角色 |
-| `duplicate_role` | Python | 同一角色出现多次 (例如两个 `model`) |
+| `duplicate_role` | Python | 唯一角色或同一个回调 target 出现多次 (例如两个 `model` 或两个 `registry:Timer`) |
 | `path_not_allowed` | Python | `data_path` 是绝对路径或包含 `..` |
 | `unsupported_graph` | Python | 图合法但不被当前 profile 的 lowering 支持 |
 | `compiler_unavailable` | Go | 语义预检子进程不可用, 超时或返回不可解析结果 |
@@ -225,6 +274,7 @@ Go 只从节点目录文件读取 `limits` 一个键, 其余字段原样转发�
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/workflows/catalog` | 原样返回节点目录 JSON, 响应体为 `{"catalog": {...}}` |
+| `GET` | `/api/workflows/components` | 返回当前 Python 环境下目录组件的可用状态和只读构造签名 |
 | `POST` | `/api/workflows` | 请求体是快照; 结构校验 + 语义预检通过后创建, 返回 `201` 与 workflow 对象. `id` 一律由服务端分配, 请求体里的 `id` 不参与语义 |
 | `GET` | `/api/workflows?limit=` | 返回 `{"workflows": [workflowSummary]}`, 不含 `snapshot` |
 | `GET` | `/api/workflows/:id` | 返回 workflow 对象, 含 `snapshot` |
@@ -259,6 +309,25 @@ run 请求体:
 ```
 
 省略 `launcher` / `devices` 时使用快照 `settings` 中的值. 其余队列规则 (GPU 互斥, 多卡必须 launcher, checkpoint 恢复沿用父 run) 与模板 run 完全一致.
+
+### 项目作用域与转换入口
+
+工作流不再只属于全局队列. `workflows` 与 `runs` 都带 `project_id` 和 `experiment_id`; 旧记录迁移到 `project_id=default`. 所有读写接口用 `?project_id=<id>&experiment_id=<id>` 显式限定作用域, 缺省只访问默认项目. 跨项目读取 run/workflow/experiment 的详情, 指标, SSE, 产物和续训请求返回 404, 不泄露其他项目内容.
+
+项目根写 `xdl.project.yaml` (`version`, `project_id`, `name`, 相对路径, 环境别名), 不写本机绝对路径. 项目目录与产物目录分别绑定; 运行目录为 `<产物根>/<experiment_id>/<run_id>`. 实验保存 `experiment.yaml`, `workflow.json`, `notes.md`; 保存修订使用 `expected_revision` 做乐观并发控制.
+
+Python worker 的转换动作与语义预检共用同一协议:
+
+| action | 关键输入 | 输出 |
+| --- | --- | --- |
+| `import` | `source_format=json|yaml`, `snapshot` 或 `yaml` | `snapshot` (v2), `issues`, `differences`, `unsupported` |
+| `export` | `snapshot`, `export_options` (`mode=standard|expanded|json`, `output_dir`, `dry_run`) | 包文件摘要, `entrypoint`, `execution_profile`, 预览内容 |
+| `analyze_script` | `path`, 可选 `source`/`bindings` | 组件与源码范围, 未解析块, `can_run`, 配置来源 |
+
+- JSON 导入把 v1 的 `kind/target/params` 显式转成 v2 `type/implementation/fields`, 保留节点 ID, 坐标, 边与设置, 不混用 legacy 字段.
+- YAML 导入先用 OmegaConf 与 XDL schema 解析, 再映射标准字段. 不能证明等价的键进入 `unsupported`/`differences`, 不静默删除; DAG 训练步无法用标准 YAML 表达时 `available=false`.
+- Python 导出默认包用 `setup_from_yaml(BASE/"config.yaml")`; DAG 包用 `WorkflowExecutor.build_setup`; 展开式只支持 schema-v1, 把组件构造与 `optimizer.step()` 写进入口. 所有入口先 `chdir` 到包目录, 不依赖 Dashboard 地址, 数据库或原项目路径.
+- 脚本分析只调用 `ast.parse`, 不 import 用户模块, 不执行顶层代码. 副作用, 动态分支, 动态参数和未注册组件都保留源码行并阻止直接运行; 只有经过目录中已注册且端口匹配的显式绑定才可解除阻断.
 
 模板 run 路径 `POST /api/runs` 保持不变, 旧模板不依赖 workflow.
 
@@ -386,6 +455,43 @@ ruff format --check dashboard/worker xdl/workflow tests
 
 真实浏览器检查: 构建前端后启动 dashboard 服务, 在 1440 / 1280 / 768 / 390 px 下操作节点图, 观察 network, console, SSE 与生成 artifact, 确认无 console error 与页面级横向溢出.
 
+Atomic 节点的 Go API 到 Python compiler / Trainer 真实 CPU E2E 使用 `XDL_DASHBOARD_E2E_PYTHON=<python> go test ./internal/api -run 'TestWorkflowTrainingE2E/atomic-nodes-cpu-demo' -count=1 -v` (工作目录为 `dashboard/backend`).
+
+2026-12-13 的本机验收通过. 该用例经 Go API 创建并排队 atomic v2 快照, worker 重新编译后运行 DAG Trainer, 完成 4 个 epoch 和 64 个训练 step, 并验证 `train/accuracy` 指标与非空 checkpoint 已写入 Dashboard. Python workflow/worker 测试, 前端 87 项测试及生产构建通过; Go `go test ./... -count=1` 通过. 首次 Go 全量执行中的 supervisor 时序用例偶发失败, 单独复跑时也遇到不同的时序断言, 随后的全量重跑通过.
+
+## Run 托管与重启契约
+
+主服务只负责调度与 HTTP; 每个 run 的实际训练进程由独立 supervisor 持有, 这是"停服务不停训练"的跨层契约. 验收见 [Dashboard 停机续跑验收](../usage/dashboard-restart-acceptance.md).
+
+| 层 | 负责 | 不负责 |
+| --- | --- | --- |
+| Go 主服务 | 实例互斥, 队列调度, 启动权与设备占用, HTTP/SSE, 控制命令序号 | 持有 worker 管道, 在退出时杀训练 |
+| supervisor (`/proc/self/exe supervise`) | 独立会话, worker 管道, 事件/指标入库, 产物索引, 终态提交, 回收整棵训练树 | 调度, 抢占设备, 热更新训练代码 |
+| Python worker | 训练本身, 读 `control.json`, 上报 `run_state`/`metrics`/`worker_exit` | 队列与设备互斥 |
+
+`runs.status` 仍是 UI 与队列的共同状态源; 新增 `run_supervisors` 记录托管身份, 与 run 一对一:
+
+| 字段 | 含义 |
+| --- | --- |
+| `version` | 托管协议版. 与当前版本不同的活跃记录按"身份不可核验"处理, 不做兼容猜测. |
+| `generation` | 本次启动代次, 同时是 run 级控制 socket 名 (`@xdl-dashboard-run-v1-<generation>`). |
+| `boot_id` | 启动时的内核 boot ID, 用于区分"进程已退出"和"宿主已重启". |
+| `supervisor_pid` / `supervisor_start` | 主服务进程身份; `supervisor_start` 是 `/proc/<pid>/stat` 第 22 字段启动 token. |
+| `worker_pid` / `worker_start` | worker 身份; 不看裸 PID. |
+| `pgid` | worker 进程组, 供 supervisor 退出时核验与回收. |
+| `released` | 终态已提交且训练树已确认退出; 只有此时才释放 CPU/GPU 占用. |
+
+规则:
+
+- **启动权:** 队列用 `status = 'queued'` 的条件更新取得启动权, 再写托管记录; 失败启动写 `failed` 并释放占用. 交接窗口内 (已取得启动权但 supervisor 未发布身份) 最多启动一次.
+- **恢复:** `Recover` 读全部调度相关记录 (不受 UI 列表上限限制) 与未释放占用, 在 HTTP ready 前重建 CPU/GPU, 并行数与活跃视图. 有 supervisor 记录且未释放的 run 不重拉; 已暂停的保持暂停; 无托管记录的活跃旧 run 标记 `interrupted`.
+- **终态:** 只有 worker 进程与它派生的子进程全部退出后才提交终态与最终事件, 并与 `released` 同事务提交. 因此"占用仍在"等价于"训练树可能仍在".
+- **失联:** supervisor 身份不可核验时, 若 worker 身份仍存活或无法读取, 保留占用并写诊断, 不自动重拉.
+- **训练树:** 根进程退出不等于训练结束: launcher 或 rank 可能已被 reparent. 判定结束必须同时看 worker 进程组 (`pgid`), supervisor 会话 (`sid` = supervisor PID) 与进程继承的 `XDL_DASHBOARD_MANIFEST` 环境标记; 任一仍有进程存活就保留占用. 只有三者都查不到 (或宿主已重启) 才标记 `interrupted` 并释放.
+- **平台降级:** 没有 Linux 进程原语的平台 (原生 Windows/macOS) 以非托管模式启动: 队列与记录可用, 训练随 Dashboard 结束, 托管记录标记 `interrupted` 而不伪造接管; 实例互斥退化为基于进程创建时间的身份文件, `stop` 直接结束主进程.
+- **控制:** 控制命令写入 run 目录下的 `control.json` (原子替换), 序号从该文件已持久化的最新命令继续; 强制终止只经 supervisor 的 run 级 Unix socket, 校验对端 PID/UID 与代次, 不按进程名, 端口或数据库裸 PID 杀进程.
+- **平台与承诺范围:** 以上依赖 Linux/WSL 原语 (setsid, flock, subreaper, pidfd). 非 Linux 平台可以运行 Dashboard 与未托管 run, 但不承诺停机续跑; 托管协议版与代次等字段在非 Linux 上没有写入者. 停机续跑只对经过真实训练验收的单卡路径承诺 (CPU 单进程, 单 GPU 单进程); 多卡 `torchrun`/`accelerate` 复用同一套进程树语义, 但真实多 rank 训练未经本机验证, 不承诺. 逐项状态见 [验收文档的支持范围](../usage/dashboard-restart-acceptance.md#支持范围-承诺边界).
+
 ## 相关源码
 
 - [xdl/workflow/node_catalog.json](../../../xdl/workflow/node_catalog.json) - 节点目录唯一实体来源.
@@ -394,4 +500,6 @@ ruff format --check dashboard/worker xdl/workflow tests
 - [xdl/workflow/catalog.py](../../../xdl/workflow/catalog.py) - 节点目录加载与参数校验.
 - [xdl/workflow/executor.py](../../../xdl/workflow/executor.py) - dag-runtime 执行器.
 - [dashboard/templates/workflows/](../../../dashboard/templates/workflows/) - 共享图 fixture.
-- [dashboard/README.md](../../../dashboard/README.md) - dashboard 运行与 API 说明.
+- [dashboard/README.md](../../../dashboard/README.md) - dashboard 运行, 托管脚本与 API 说明.
+- [dashboard/backend/internal/supervisor/supervisor_linux.go](../../../dashboard/backend/internal/supervisor/supervisor_linux.go) - 每 run supervisor 实现.
+- [dashboard/backend/internal/store/run_supervisor.go](../../../dashboard/backend/internal/store/run_supervisor.go) - 托管记录, 启动权与终态事务.

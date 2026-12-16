@@ -43,12 +43,64 @@ type PortRef struct {
 
 // Node 是一个图节点.
 type Node struct {
-	ID       string         `json:"id"`
-	Kind     string         `json:"kind"`
-	Target   string         `json:"target"`
-	Params   map[string]any `json:"params"`
-	Position *Position      `json:"position,omitempty"`
-	Metadata map[string]any `json:"metadata,omitempty"`
+	ID             string         `json:"id"`
+	Kind           string         `json:"kind,omitempty"`
+	Target         string         `json:"target,omitempty"`
+	Params         map[string]any `json:"params,omitempty"`
+	Type           string         `json:"type,omitempty"`
+	Version        int            `json:"version,omitempty"`
+	Fields         map[string]any `json:"fields,omitempty"`
+	Mode           string         `json:"mode,omitempty"`
+	Pins           map[string]any `json:"pins,omitempty"`
+	Implementation map[string]any `json:"implementation,omitempty"`
+	Position       *Position      `json:"position,omitempty"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+}
+
+// UnmarshalJSON accepts the explicit atomic node wire shape and lowers it to
+// a wire model. Component and port semantics remain in the Python compiler.
+// MarshalJSON writes only the
+// declared atomic shape when Type is present.
+func (n *Node) UnmarshalJSON(data []byte) error {
+	type nodeAlias Node
+	var wire nodeAlias
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	decoder.UseNumber()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	*n = Node(wire)
+	return nil
+}
+
+func (n Node) MarshalJSON() ([]byte, error) {
+	if n.Type == "" {
+		type nodeAlias Node
+		return json.Marshal(nodeAlias(n))
+	}
+	wire := map[string]any{
+		"id": n.ID, "type": n.Type, "version": n.Version,
+		"fields": nonNilMap(n.Fields), "mode": n.Mode,
+		"position": n.Position,
+	}
+	if len(n.Implementation) > 0 {
+		wire["implementation"] = n.Implementation
+	}
+	if len(n.Pins) > 0 {
+		wire["pins"] = n.Pins
+	}
+	if len(n.Metadata) > 0 {
+		wire["metadata"] = n.Metadata
+	}
+	return json.Marshal(wire)
+}
+
+func nonNilMap(value map[string]any) map[string]any {
+	if value == nil {
+		return map[string]any{}
+	}
+	return value
 }
 
 // Edge 是一条有类型边.
@@ -73,6 +125,7 @@ type StepGraph struct {
 // Snapshot 是 WorkflowSnapshot v1.
 type Snapshot struct {
 	Version          int        `json:"version"`
+	NodeGraphVersion int        `json:"node_graph_version,omitempty"`
 	ID               string     `json:"id,omitempty"`
 	Name             string     `json:"name"`
 	ExecutionProfile string     `json:"execution_profile"`

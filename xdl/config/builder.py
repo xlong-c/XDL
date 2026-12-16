@@ -15,7 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 import torch
 from torch.utils.data import DataLoader
 
-from .errors import ComponentResolutionError, ConfigValidationError
+from .errors import CallbackBuildError, ComponentResolutionError, ConfigValidationError
 from xdl.errors import RegistryError
 
 REGISTRY_IMPORTS = {
@@ -522,19 +522,39 @@ def build_collate_fn(config: Any) -> Optional[Any]:
     raise ConfigValidationError(f"Invalid collate_fn config: {config}")
 
 
-def build_callback(config: Dict[str, Any]) -> Any:
-    """从配置构建 callback."""
+def build_callback(config: Dict[str, Any], *, strict: bool = False) -> Any:
+    """构建回调. 工作流要求 target 是已注册的 Callback 子类."""
 
-    return _build_component(config, kind="callback")
+    spec = _extract_component_config(config, kind="callback")
+    if strict and spec["source"] != "registry":
+        raise ConfigValidationError("Workflow callbacks require a registry target")
+    component = _resolve_component("callback", spec["type"], spec["source"])
+    if strict:
+        from xdl.callbacks import Callback
+
+        if not isinstance(component, type) or not issubclass(component, Callback):
+            raise ConfigValidationError(
+                f"{spec['target']!r} must be a Callback subclass"
+            )
+    return component(**spec["params"])
 
 
-def build_callbacks(config: Any) -> List[Any]:
-    """从配置构建 callback 列表."""
+def build_callbacks(config: Any, *, strict: bool = False) -> List[Any]:
+    """按配置顺序构建回调. 严格模式保留失败项的下标供工作流定位."""
 
     if not config:
         return []
     callback_items = [config] if isinstance(config, Mapping) else list(config)
-    return [build_callback(dict(item)) for item in callback_items]
+    callbacks = []
+    for index, item in enumerate(callback_items):
+        try:
+            callbacks.append(build_callback(dict(item), strict=strict))
+        except Exception as exc:
+            if not strict:
+                raise
+            target = item.get("target") if isinstance(item, Mapping) else None
+            raise CallbackBuildError(index, target, exc) from exc
+    return callbacks
 
 
 def build_metrics(config: List[Dict[str, Any]]) -> List[Any]:

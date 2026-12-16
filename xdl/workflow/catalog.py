@@ -116,6 +116,18 @@ class WorkflowLimits:
 
 
 @dataclass(frozen=True)
+class AtomicNodeSpec:
+    """一个 canonical atomic type 到当前执行语义的显式声明."""
+
+    type: str
+    runtime_kind: str
+    version: int
+    implementation_kinds: Tuple[str, ...]
+    field_sources: Tuple[str, ...]
+    modes: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class NodeCatalog:
     """完整节点目录."""
 
@@ -126,6 +138,7 @@ class NodeCatalog:
     port_types: Mapping[str, str]
     kinds: Mapping[str, NodeKindSpec]
     step_kinds: Mapping[str, NodeKindSpec]
+    atomic_types: Mapping[str, AtomicNodeSpec]
 
     def kind(self, name: str) -> Optional[NodeKindSpec]:
         """按名称查找节点类型."""
@@ -192,6 +205,10 @@ def parse_catalog(payload: Mapping[str, Any]) -> NodeCatalog:
     step_kinds = {
         spec.kind: spec for spec in map(_parse_kind, payload.get("step_kinds") or [])
     }
+    atomic_types = {
+        spec.type: spec
+        for spec in map(_parse_atomic_type, payload.get("atomic_types") or [])
+    }
     return NodeCatalog(
         version=version,
         catalog_version=str(payload.get("catalog_version", "1")),
@@ -200,6 +217,18 @@ def parse_catalog(payload: Mapping[str, Any]) -> NodeCatalog:
         port_types=dict(payload.get("port_types") or {}),
         kinds=kinds,
         step_kinds=step_kinds,
+        atomic_types=atomic_types,
+    )
+
+
+def _parse_atomic_type(raw: Mapping[str, Any]) -> AtomicNodeSpec:
+    return AtomicNodeSpec(
+        type=str(raw["type"]),
+        runtime_kind=str(raw["runtime_kind"]),
+        version=int(raw.get("version", 1)),
+        implementation_kinds=tuple(raw.get("implementation_kinds") or ()),
+        field_sources=tuple(raw.get("field_sources") or ()),
+        modes=tuple(raw.get("modes") or ()),
     )
 
 

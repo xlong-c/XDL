@@ -38,7 +38,30 @@ export type WorkflowNode = {
   params: Params
   position: NodePosition
   metadata?: Params
+  /** v2 atomic-node metadata, lowered to the legacy compiler on submit. */
+  type?: string
+  version?: number
+  fields?: Record<string, FieldValue>
+  mode?: 'active' | 'disabled' | 'bypassed'
+  pins?: Record<string, JsonValue>
 }
+
+export type AtomicWorkflowNode = {
+  id: string
+  type: string
+  version: number
+  implementation: { kind: 'registered_component' | 'builtin' | 'module'; target: string }
+  fields: Record<string, FieldValue>
+  mode: 'active' | 'disabled' | 'bypassed'
+  position: NodePosition
+  metadata?: Params
+  pins?: Record<string, JsonValue>
+}
+
+export type FieldValue =
+  | { source: 'literal'; value: JsonValue }
+  | { source: 'port'; node: string; port: string }
+  | { source: 'context'; key: string }
 
 export type WorkflowEdge = {
   id: string
@@ -47,6 +70,7 @@ export type WorkflowEdge = {
 }
 
 export type Graph = { nodes: WorkflowNode[]; edges: WorkflowEdge[] }
+export type AtomicWorkflowGraph = { nodes: AtomicWorkflowNode[]; edges: WorkflowEdge[] }
 
 export type WorkflowSettings = {
   launcher?: string
@@ -59,10 +83,11 @@ export type WorkflowSnapshot = {
   id?: string
   name: string
   execution_profile: ExecutionProfile
-  nodes: WorkflowNode[]
+  nodes: AtomicWorkflowNode[]
   edges: WorkflowEdge[]
   settings: WorkflowSettings
-  step_graph?: Graph
+  step_graph?: AtomicWorkflowGraph
+  node_graph_version?: number
 }
 
 export type IssueLevel = 'error' | 'warning'

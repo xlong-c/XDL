@@ -1,25 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { createPortal } from 'preact/compat'
 import {
   AlertCircle,
-  Box,
   Check,
   CircleDot,
+  Copy,
+  Ellipsis,
   GitBranch,
-  Layers3,
   Play,
   Plus,
   Save,
   Search,
-  Settings2,
+  SlidersHorizontal,
   Trash2,
+  Unplug,
   WandSparkles,
   X,
 } from 'lucide-preact'
-import { api, Run, SystemSnapshot, WorkflowRequestError } from './api'
+import { api, type ComponentMetadata, type Experiment, Run, SystemSnapshot, WorkflowRequestError } from './api'
+import { workflowDraftKey, workflowScopeKey, type WorkflowScope } from './project_scope'
+import { useI18n } from './i18n'
 import {
   CatalogIndex,
   ParamSpec,
   checkParam,
+  canonicalType,
   defaultParams,
   indexCatalog,
   indexStepCatalog,
@@ -38,6 +43,7 @@ import {
   DRAFT_STORAGE_KEY,
   emptyState,
   parseDraft,
+  restoreSnapshot,
   serializeDraft,
   starterState,
   toSnapshot,
@@ -49,27 +55,35 @@ import type {
   WorkflowIssue,
   WorkflowNode,
   WorkflowRecord,
+  WorkflowSnapshot,
 } from './workflow/types'
 
 type WorkflowEditorProps = {
   gpus: NonNullable<SystemSnapshot['gpus']>
   onQueued: (run: Run) => void
   onNotice: (message: string) => void
-  onOpenRuns: () => void
-  onOpenArtifacts: () => void
+  scope?: WorkflowScope
+  initialSnapshot?: WorkflowSnapshot
+  onExperimentSaved?: (experiment: Experiment) => void
 }
 
 type Panel = 'library' | 'settings'
 type Phase = 'draft' | 'checking' | 'queued' | 'failed'
 
 type DragState = { id: string; offsetX: number; offsetY: number }
+type NodeMenu = { nodeId: string; x: number; y: number; trigger: HTMLElement }
+
 type LinkState = { node: string; port: string; x: number; y: number }
 
+const NODE_DRAG_TYPE = 'application/x-xdl-workflow-node'
 const NODE_WIDTH = 196
 const HEAD_HEIGHT = 44
-const PORT_ROW = 20
-const PORT_TOP = HEAD_HEIGHT + 44
+const PORT_ROW = 22
+const PORT_TOP = HEAD_HEIGHT + 68
 const CANVAS_PADDING = 60
+const ASSEMBLY_LAYOUT_ORDER = new Map([
+  'transform', 'dataset', 'dataset_split', 'collate', 'dataloader', 'model', 'optimizer', 'loss',
+].map((kind, rank) => [kind, rank]))
 const EMPTY_GRAPH: Graph = { nodes: [], edges: [] }
 type GraphLayer = 'assembly' | 'step'
 
@@ -80,11 +94,24 @@ function portOffset(list: { name: string }[], name: string): number {
 
 function nodeHeight(index: CatalogIndex, kind: string): number {
   const rows = Math.max(inputPorts(index, kind).length, outputPorts(index, kind).length, 1)
-  return PORT_TOP + rows * PORT_ROW + 12
+  return PORT_TOP + rows * PORT_ROW + 6
 }
 
-export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArtifacts }: WorkflowEditorProps) {
+function nodeRuntimeState(node: WorkflowNode, graph: Graph, flagged: Set<string>): 'error' | 'ready' | 'idle' | 'stale' | 'disabled' {
+  if (node.mode === 'disabled') return 'disabled'
+  if (flagged.has(node.id)) return 'error'
+  const hasIncoming = graph.edges.some((edge) => edge.to.node === node.id)
+  const hasOutgoing = graph.edges.some((edge) => edge.from.node === node.id)
+  if (hasIncoming && !hasOutgoing) return 'ready'
+  if (hasIncoming) return 'stale'
+  return 'idle'
+}
+
+export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapshot, onExperimentSaved }: WorkflowEditorProps) {
+  const { l } = useI18n()
   const [assemblyIndex, setIndex] = useState<CatalogIndex | null>(null)
+  const [componentInfo, setComponentInfo] = useState<ComponentMetadata[]>([])
+  const [componentStatus, setComponentStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading')
   const [catalogError, setCatalogError] = useState('')
   const [state, setState] = useState<EditorState>(emptyState)
   const [layer, setLayer] = useState<GraphLayer>('assembly')
@@ -97,8 +124,23 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
   const [serverIssues, setServerIssues] = useState<WorkflowIssue[] | null>(null)
   const [history, setHistory] = useState<WorkflowRecord[]>([])
   const [link, setLink] = useState<LinkState | null>(null)
+  const [nodeMenu, setNodeMenu] = useState<NodeMenu | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const inspectorRef = useRef<HTMLElement>(null)
   const drag = useRef<DragState | null>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
+  const libraryDrag = useRef<{ kind: string; layer: GraphLayer } | null>(null)
+  const [canvasDropActive, setCanvasDropActive] = useState(false)
+  const draftKey = workflowDraftKey(scope)
+  const revisionRef = useRef(scope?.revision ?? 0)
+  const scopeKey = workflowScopeKey(scope)
+  const initialKey = `${scopeKey}:${initialSnapshot?.id ?? ''}:${scope?.revision ?? 0}`
+  const [saving, setSaving] = useState(false)
+  const hydratedKey = useRef('')
+
+  useEffect(() => {
+    revisionRef.current = scope?.revision ?? 0
+  }, [scope?.revision, scope?.experimentId])
 
   useEffect(() => {
     let cancelled = false
@@ -107,12 +149,10 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
         if (cancelled) return
         const catalogIndex = indexCatalog(response.catalog)
         setIndex(catalogIndex)
-        const draft = parseDraft(window.localStorage.getItem(DRAFT_STORAGE_KEY), catalogIndex)
-        setState(draft ?? starterState(catalogIndex))
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        setCatalogError(error instanceof Error ? error.message : '节点目录加载失败')
+        setCatalogError(error instanceof Error ? error.message : l('Failed to load node catalog', '节点目录加载失败'))
       })
     return () => {
       cancelled = true
@@ -120,15 +160,56 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
   }, [])
 
   useEffect(() => {
-    api.workflows()
-      .then((response) => setHistory(response.workflows))
-      .catch(() => undefined)
+    const controller = new AbortController()
+    api.workflowComponents(controller.signal).then(({ components }) => {
+      if (controller.signal.aborted) return
+      setComponentInfo(components)
+      setComponentStatus('ready')
+    }).catch(() => {
+      if (!controller.signal.aborted) setComponentStatus('unavailable')
+    })
+    return () => controller.abort()
   }, [])
 
   useEffect(() => {
+    api.workflows(scope?.projectId)
+      .then((response) => setHistory(response.workflows))
+      .catch(() => undefined)
+  }, [scope?.projectId])
+
+  useEffect(() => {
+    if (!assemblyIndex || hydratedKey.current !== draftKey) return
+    window.localStorage.setItem(draftKey, serializeDraft(state))
+  }, [assemblyIndex, draftKey, state])
+
+  useEffect(() => {
     if (!assemblyIndex) return
-    window.localStorage.setItem(DRAFT_STORAGE_KEY, serializeDraft(state))
-  }, [assemblyIndex, state])
+    const stored = window.localStorage.getItem(draftKey)
+      ?? (scopeKey === 'default:' ? window.localStorage.getItem(DRAFT_STORAGE_KEY) : null)
+    const draft = parseDraft(stored, assemblyIndex)
+    if (draft) {
+      setState(draft)
+      if (stored && stored !== window.localStorage.getItem(draftKey)) {
+        window.localStorage.setItem(draftKey, stored)
+      }
+      hydratedKey.current = draftKey
+      return
+    }
+    if (initialSnapshot) {
+      try {
+        setState(restoreSnapshot(initialSnapshot, assemblyIndex))
+      } catch {
+        setState(starterState(assemblyIndex))
+      }
+      hydratedKey.current = draftKey
+      return
+    }
+    if (scope?.experimentId) setState(starterState(assemblyIndex))
+    else setState(starterState(assemblyIndex))
+    hydratedKey.current = draftKey
+    // initialKey 覆盖实验切换与保存后的服务端快照.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assemblyIndex, initialKey])
 
   const stepIndex = useMemo(() => assemblyIndex && indexStepCatalog(assemblyIndex), [assemblyIndex])
   const index = layer === 'step' ? stepIndex : assemblyIndex
@@ -136,6 +217,9 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
 
   const switchLayer = useCallback((next: GraphLayer) => {
     setLayer(next)
+    libraryDrag.current = null
+    setCanvasDropActive(false)
+    setNodeMenu(null)
     setSelectedNodeId(null)
     setSelectedEdgeId(null)
     setQuery('')
@@ -148,6 +232,8 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
   const { errors, warnings } = issuesBySeverity(issues)
   const flagged = nodesWithIssues(errors.filter((issue) => issue.path?.split("/")[0] === "step_graph" ? layer === "step" : layer === "assembly"))
   const selectedNode = graph.nodes.find((node) => node.id === selectedNodeId) ?? null
+  const menuNode = nodeMenu && graph.nodes.find((node) => node.id === nodeMenu.nodeId)
+  const menuEdgeCount = menuNode ? graph.edges.filter((edge) => edge.from.node === menuNode.id || edge.to.node === menuNode.id).length : 0
   const linkedCount = graph.edges.length
 
   const update = useCallback((updater: (current: EditorState) => EditorState) => {
@@ -162,26 +248,38 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
   }, [layer, update])
 
   const addNode = useCallback(
-    (kind: string) => {
+    (kind: string, position?: WorkflowNode['position']) => {
       if (!index) return
       const kindSpec = kindOf(index, kind)
-      const target = kindSpec?.targets[0]
-      if (!kindSpec || !target) return
+      if (!kindSpec) return
+      const target = kind === 'callback'
+        ? kindSpec.targets.find((option) => !componentInfo.some(
+          (entry) => entry.kind === kind && entry.target === option.target && !entry.available,
+        ))
+        : kindSpec.targets[0]
+      if (!target) {
+        if (kind === 'callback') onNotice(l('No usable training callback in this Python environment', '当前 Python 环境没有可用的训练回调'))
+        return
+      }
       const node: WorkflowNode = {
         id: newNodeId(kind),
         kind,
         target: target.target,
         params: defaultParams(target),
-        position: nextFreePosition(graph.nodes),
+        position: position ?? nextFreePosition(graph.nodes),
         metadata: { label: target.label },
+        type: canonicalType(kind, index ?? undefined),
+        version: 1,
+        fields: Object.fromEntries(Object.entries(defaultParams(target)).map(([name, value]) => [name, { source: 'literal', value }])),
+        mode: 'active',
       }
       updateGraph((current) => ({ ...current, nodes: [...current.nodes, node] }))
       setSelectedNodeId(node.id)
       setSelectedEdgeId(null)
-      setPanel('settings')
-      onNotice(`已添加 ${target.label} 节点`)
+      if (!position) setPanel('settings')
+      onNotice(l(`Added ${target.label} node`, `已添加 ${target.label} 节点`))
     },
-    [index, onNotice, graph.nodes, updateGraph],
+    [index, onNotice, graph.nodes, updateGraph, componentInfo],
   )
 
   const deleteNode = useCallback(
@@ -192,7 +290,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
         edges: current.edges.filter((edge) => edge.from.node !== id && edge.to.node !== id),
       }))
       setSelectedNodeId(null)
-      onNotice('节点已删除, 相关连线已清理')
+      onNotice(l('Node deleted; related edges were removed', '节点已删除, 相关连线已清理'))
     },
     [onNotice, updateGraph],
   )
@@ -207,10 +305,11 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
         params: { ...source.params },
         position: { x: source.position.x + 24, y: source.position.y + 24 },
         metadata: source.metadata ? { ...source.metadata } : undefined,
+        fields: source.fields ? { ...source.fields } : undefined,
       }
       updateGraph((current) => ({ ...current, nodes: [...current.nodes, copy] }))
       setSelectedNodeId(copy.id)
-      onNotice('节点已复制, 参数一并复制')
+      onNotice(l('Node duplicated with its parameters', '节点已复制, 参数一并复制'))
     },
     [onNotice, graph.nodes, updateGraph],
   )
@@ -230,7 +329,11 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
       updateGraph((current) => ({
         ...current,
         nodes: current.nodes.map((node) =>
-          node.id === id ? { ...node, params: changedParams(node, name, value) } : node,
+          node.id === id ? {
+            ...node,
+            params: changedParams(node, name, value),
+            fields: { ...(node.fields ?? {}), [name]: { source: 'literal', value } },
+          } : node,
         ),
       }))
     },
@@ -241,7 +344,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
     (id: string) => {
       updateGraph((current) => ({ ...current, edges: current.edges.filter((edge) => edge.id !== id) }))
       setSelectedEdgeId(null)
-      onNotice('连线已删除')
+      onNotice(l('Edge deleted', '连线已删除'))
     },
     [onNotice, updateGraph],
   )
@@ -250,7 +353,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
     (from: { node: string; port: string }, to: { node: string; port: string }) => {
       if (!index) return
       if (from.node === to.node) {
-        onNotice('不能连接节点自身')
+        onNotice(l('A node cannot connect to itself', '不能连接节点自身'))
         return
       }
       const source = graph.nodes.find((node) => node.id === from.node)
@@ -260,14 +363,18 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
       const targetPort = inputPorts(index, target.kind).find((port) => port.name === to.port)
       if (!sourcePort || !targetPort) return
       if (!typesCompatible(sourcePort.type, targetPort.type)) {
-        onNotice(`端口类型不兼容: ${sourcePort.type} 不能连到 ${targetPort.type}`)
+        onNotice(l(`Incompatible port types: ${sourcePort.type} cannot connect to ${targetPort.type}`, `端口类型不兼容: ${sourcePort.type} 不能连到 ${targetPort.type}`))
+        return
+      }
+      if (target.kind === 'callback' && (source.kind !== 'trainer' || from.port !== 'run')) {
+        onNotice(l('A training callback must connect directly to the trainer run output', '训练回调必须直接连接训练循环的 run 输出'))
         return
       }
       const occupied = graph.edges.find(
         (edge) => edge.to.node === to.node && edge.to.port === to.port,
       )
       if (occupied && !targetPort.multi) {
-        onNotice(`输入端口 ${targetPort.name} 已有来源, 请先断开`)
+        onNotice(l(`Input port ${targetPort.name} already has a source; disconnect it first`, `输入端口 ${targetPort.name} 已有来源, 请先断开`))
         return
       }
       const duplicate = graph.edges.some(
@@ -290,13 +397,15 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
     if (!index) return
     const layers = topologicalLayers(graph.nodes, graph.edges)
     const positions = new Map<string, { x: number; y: number }>()
-    layers.forEach((layer, column) => {
-      layer.forEach((id, row) => {
-        positions.set(id, {
-          x: CANVAS_PADDING + column * (NODE_WIDTH + 90),
-          y: CANVAS_PADDING + row * 150,
-        })
-      })
+    const kindById = new Map(graph.nodes.map((node) => [node.id, node.kind]))
+    const rank = (id: string) => ASSEMBLY_LAYOUT_ORDER.get(kindById.get(id) ?? '') ?? ASSEMBLY_LAYOUT_ORDER.size
+    layers.forEach((ids, column) => {
+      const ordered = layer === 'assembly' ? [...ids].sort((a, b) => rank(a) - rank(b)) : ids
+      let y = CANVAS_PADDING
+      for (const id of ordered) {
+        positions.set(id, { x: CANVAS_PADDING + column * (NODE_WIDTH + 90), y })
+        y += Math.max(150, nodeHeight(index, kindById.get(id) ?? '') + 30)
+      }
     })
     updateGraph((current) => ({
       ...current,
@@ -305,15 +414,15 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
         position: positions.get(node.id) ?? node.position,
       })),
     }))
-    onNotice('已按拓扑顺序自动排布节点')
-  }, [index, onNotice, graph.edges, graph.nodes, updateGraph])
+    onNotice(l('Nodes auto-arranged in topological order', '已按拓扑顺序自动排布节点'))
+  }, [index, layer, onNotice, graph.edges, graph.nodes, updateGraph])
 
   const clearCanvas = useCallback(() => {
     updateGraph((current) => ({ ...current, nodes: [], edges: [] }))
     setSelectedNodeId(null)
     setSelectedEdgeId(null)
     setPreflightOpen(true)
-    onNotice('画布已清空')
+    onNotice(l('Canvas cleared', '画布已清空'))
   }, [onNotice, updateGraph])
 
   const loadStarter = useCallback(() => {
@@ -326,64 +435,146 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
     setSelectedNodeId(null)
     setSelectedEdgeId(null)
     setServerIssues(null)
-    onNotice(layer === 'step' ? '已插入分类训练步' : '已插入标准训练图')
+    onNotice(layer === 'step' ? l('Inserted classification training step', '已插入分类训练步') : l('Inserted standard training graph', '已插入标准训练图'))
   }, [assemblyIndex, layer, stepIndex, state, updateGraph, onNotice])
 
   const loadSavedWorkflow = useCallback(
     async (id: string) => {
       if (!index) return
       try {
-        const record = await api.workflow(id)
+        const record = await api.workflow(id, scope?.projectId)
         if (!record.snapshot) {
-          onNotice('该 workflow 记录没有快照内容')
+          onNotice(l('This workflow record has no snapshot', '该 workflow 记录没有快照内容'))
           return
         }
-        setState(fromSnapshot(record))
+        setState(restoreSnapshot(record.snapshot, index))
         switchLayer('assembly')
         setServerIssues(null)
-        onNotice(`已载入 workflow ${record.name}`)
+        onNotice(l(`Loaded workflow ${record.name}`, `已载入 workflow ${record.name}`))
       } catch (error) {
-        onNotice(error instanceof Error ? error.message : '载入 workflow 失败')
+        onNotice(error instanceof Error ? error.message : l('Failed to load workflow', '载入 workflow 失败'))
       }
     },
-    [index, onNotice, switchLayer],
+    [index, onNotice, scope?.projectId, switchLayer],
   )
+
+  const persistExperiment = useCallback(async (snapshot: WorkflowSnapshot) => {
+    if (!scope?.experimentId) throw new Error(l('No experiment selected', '未选择实验'))
+    const saved = await api.updateExperiment(scope.experimentId, scope.projectId, {
+      expected_revision: revisionRef.current,
+      workflow: snapshot,
+    })
+    revisionRef.current = saved.revision
+    onExperimentSaved?.(saved)
+    return saved
+  }, [onExperimentSaved, scope?.experimentId, scope?.projectId])
+
+  const saveExperiment = useCallback(async () => {
+    if (!index || !scope?.experimentId) return
+    setSaving(true)
+    try {
+      const saved = await persistExperiment(toSnapshot(state, index))
+      onNotice(l(`Experiment saved as revision ${saved.revision}`, `实验已保存为修订 ${saved.revision}`))
+      setPhase('draft')
+    } catch (error) {
+      if (error instanceof WorkflowRequestError) setServerIssues(error.issues)
+      onNotice(error instanceof Error ? error.message : l('Failed to save experiment', '保存实验失败'))
+    } finally {
+      setSaving(false)
+    }
+  }, [index, onNotice, persistExperiment, scope?.experimentId, state])
 
   const checkAndQueue = useCallback(async () => {
     if (!index) return
     setPreflightOpen(true)
     setPhase('checking')
-    const snapshot = toSnapshot(state)
+    const snapshot = toSnapshot(state, index)
     try {
       const validated = await api.validateWorkflow(snapshot)
       if (!validated.valid) {
         setServerIssues(validated.issues)
         setPhase('failed')
-        onNotice('预检未通过, 请先处理阻断错误')
+        onNotice(l('Preflight failed; resolve blocking errors first', '预检未通过, 请先处理阻断错误'))
         return
       }
       setServerIssues(validated.issues)
-      const record = await api.createWorkflow(snapshot)
-      const run = await api.submitWorkflow(record.id, {
-        name: snapshot.name,
-        launcher: state.settings.launcher ?? 'none',
-        devices: state.settings.devices ?? [],
-      })
+      const run = scope?.experimentId
+        ? await (async () => {
+          const saved = await persistExperiment(snapshot)
+          if (!saved.workflow_id) throw new Error(l('The experiment has no workflow snapshot after saving', '实验保存后没有工作流快照'))
+          return api.submitExperimentRun(scope.experimentId!, scope.projectId, {
+            name: snapshot.name,
+            launcher: state.settings.launcher ?? 'none',
+            devices: state.settings.devices ?? [],
+          })
+        })()
+        : await (async () => {
+          const record = await api.createWorkflow(snapshot, scope?.projectId)
+          setHistory((current) => [record, ...current].slice(0, 50))
+          return api.submitWorkflow(record.id, {
+            name: snapshot.name,
+            launcher: state.settings.launcher ?? 'none',
+            devices: state.settings.devices ?? [],
+          }, scope?.projectId)
+        })()
       setPhase('queued')
-      setHistory((current) => [record, ...current].slice(0, 50))
       onQueued(run)
-      onNotice('工作流已通过预检并加入训练队列')
+      onNotice(l('Workflow passed preflight and was queued for training', '工作流已通过预检并加入训练队列'))
     } catch (error) {
       setPhase('failed')
       if (error instanceof WorkflowRequestError) {
         setServerIssues(error.issues)
       }
-      onNotice(error instanceof Error ? error.message : '工作流加入队列失败')
+      onNotice(error instanceof Error ? error.message : l('Failed to queue workflow', '工作流加入队列失败'))
     }
-  }, [index, onNotice, onQueued, state])
+  }, [index, onNotice, onQueued, persistExperiment, scope?.experimentId, scope?.projectId, state])
+
+  const openNodeMenu = (nodeId: string, trigger: HTMLElement, x: number, y: number) => {
+    drag.current = null
+    setLink(null)
+    setSelectedNodeId(nodeId)
+    setSelectedEdgeId(null)
+    setNodeMenu({ nodeId, trigger, x, y })
+  }
+
+  const closeNodeMenu = (restoreFocus = false) => {
+    if (restoreFocus) nodeMenu?.trigger.focus({ preventScroll: true })
+    setNodeMenu(null)
+  }
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current
+    if (!nodeMenu || !menu) return
+    const margin = 8
+    menu.style.left = `${Math.max(margin, Math.min(nodeMenu.x, document.documentElement.clientWidth - menu.offsetWidth - margin))}px`
+    menu.style.top = `${Math.max(margin, Math.min(nodeMenu.y, document.documentElement.clientHeight - menu.offsetHeight - margin))}px`
+    menu.querySelector('button')?.focus({ preventScroll: true })
+  }, [nodeMenu])
+
+  useEffect(() => {
+    if (!nodeMenu) return
+    const dismiss = () => setNodeMenu(null)
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !menuRef.current?.contains(event.target)) dismiss()
+    }
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && !menuRef.current?.contains(event.target)) dismiss()
+    }
+    window.addEventListener('pointerdown', outside, true)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', dismiss)
+    window.addEventListener('blur', dismiss)
+    return () => {
+      window.removeEventListener('pointerdown', outside, true)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', dismiss)
+      window.removeEventListener('blur', dismiss)
+    }
+  }, [nodeMenu])
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      if (nodeMenu || event.defaultPrevented) return
       if (event.key === 'Escape') {
         setLink(null)
         return
@@ -403,9 +594,10 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [deleteEdge, deleteNode, selectedEdgeId, selectedNodeId])
+  }, [deleteEdge, deleteNode, nodeMenu, selectedEdgeId, selectedNodeId])
 
   const onNodePointerDown = (event: PointerEvent, node: WorkflowNode) => {
+    if (event.button !== 0) return
     const target = event.target as HTMLElement
     if (target.closest('button, input, select, [data-port]')) return
     const canvas = canvasRef.current
@@ -448,16 +640,61 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
     const pending = link
     setLink(null)
     const element = document.elementFromPoint(event.clientX, event.clientY) as HTMLElement | null
-    const portElement = element?.closest('[data-port-direction="in"]') as HTMLElement | null
-    if (!portElement) return
+    let portElement = element?.closest('[data-port-direction="in"]') as HTMLElement | null
+    if (!portElement) {
+      // 端口名称与整行都是可接受的落点, 不要求精确命中 11px 圆点.
+      const row = element?.closest('.workflow-port-row.in')
+      portElement = row?.querySelector<HTMLElement>('[data-port-direction="in"]') ?? null
+    }
+    const canvas = canvasRef.current
+    if (!portElement && canvas) {
+      // 就近吸附: 释放点距输入端口圆心 24px 内视为命中.
+      let best: HTMLElement | null = null
+      let bestDistance = 24
+      for (const candidate of Array.from(canvas.querySelectorAll<HTMLElement>('[data-port-direction="in"]'))) {
+        const rect = candidate.getBoundingClientRect()
+        const distance = Math.hypot(
+          event.clientX - (rect.left + rect.width / 2),
+          event.clientY - (rect.top + rect.height / 2),
+        )
+        if (distance <= bestDistance) {
+          best = candidate
+          bestDistance = distance
+        }
+      }
+      portElement = best
+    }
+    if (!portElement) {
+      // 在源端口上原地点击不算拖拽失败, 静默取消.
+      const sourcePort = canvas?.querySelector<HTMLElement>(
+        `[data-node="${pending.node}"][data-port-direction="out"][data-port="${pending.port}"]`,
+      )
+      const sourceRect = sourcePort?.getBoundingClientRect()
+      const onSource = sourceRect
+        && event.clientX >= sourceRect.left - 8 && event.clientX <= sourceRect.right + 8
+        && event.clientY >= sourceRect.top - 8 && event.clientY <= sourceRect.bottom + 8
+      if (!onSource) onNotice(l('Not connected: drag the edge to a target input port dot or label', '未连接: 请把连线拖到目标输入端口圆点或端口名称上'))
+      return
+    }
     const node = portElement.dataset.node
     const port = portElement.dataset.port
     if (!node || !port) return
     connect({ node: pending.node, port: pending.port }, { node, port })
   }
 
+  // 释放可能发生在画布外 (侧栏, 导航, 甚至视口外). 用 window 监听保证
+  // 任何位置的 pointerup 都能结束或取消待连接状态, 不会卡在悬停连线.
+  const linkReleaseRef = useRef(onCanvasPointerUp)
+  linkReleaseRef.current = onCanvasPointerUp
+  useEffect(() => {
+    const release = (event: PointerEvent) => linkReleaseRef.current(event)
+    window.addEventListener('pointerup', release)
+    return () => window.removeEventListener('pointerup', release)
+  }, [])
+
   const startLink = (event: PointerEvent, node: WorkflowNode, port: string) => {
     event.stopPropagation()
+    if (event.button !== 0) return
     const canvas = canvasRef.current
     if (!canvas) return
     const rect = canvas.getBoundingClientRect()
@@ -487,15 +724,15 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
         <div className="workflow-stage">
           <div className="workflow-preflight error">
             <AlertCircle size={14} />
-            <b>节点目录不可用</b>
+            <b>{l('Node catalog unavailable', '节点目录不可用')}</b>
             <span>{catalogError}</span>
           </div>
           <div className="workflow-empty">
             <div className="workflow-empty-mark">
               <AlertCircle size={22} />
             </div>
-            <strong>无法编辑工作流</strong>
-            <p>节点目录来自 xdl/workflow/node_catalog.json, 请确认 dashboard 后端已正确加载。</p>
+            <strong>{l('Cannot edit workflow', '无法编辑工作流')}</strong>
+            <p>{l('The node catalog comes from xdl/workflow/node_catalog.json. Check that the dashboard backend loaded it correctly.', '节点目录来自 xdl/workflow/node_catalog.json, 请确认 dashboard 后端已正确加载。')}</p>
           </div>
         </div>
       </section>
@@ -508,7 +745,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
         <div className="workflow-stage">
           <div className="workflow-preflight">
             <CircleDot size={14} />
-            <b>加载节点目录…</b>
+            <b>{l('Loading node catalog…', '加载节点目录…')}</b>
           </div>
         </div>
       </section>
@@ -518,63 +755,46 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
   const visibleKinds = index.catalog.kinds.filter((kind) =>
     `${kind.label} ${kind.summary} ${kind.kind}`.toLowerCase().includes(query.toLowerCase()),
   )
-  const starterLabel = layer === 'step' ? '插入分类训练步' : '插入标准训练图'
+  const starterLabel = layer === 'step' ? l('Insert classification training step', '插入分类训练步') : l('Insert standard training graph', '插入标准训练图')
   const groups = Array.from(new Set(index.catalog.kinds.map((kind) => kind.group)))
   const phaseLabels: Record<Phase, string> = {
-    draft: '草稿',
-    checking: '预检中',
-    queued: '已排队',
-    failed: '预检失败',
+    draft: l('Draft', '草稿'),
+    checking: l('Checking', '预检中'),
+    queued: l('Queued', '已排队'),
+    failed: l('Preflight failed', '预检失败'),
   }
 
   return (
     <section className="workflow-editor">
-      <div className="workflow-rail">
-        <span className="workflow-logo">X</span>
-        <button className="selected" type="button" title="节点画布">
-          <GitBranch size={16} />
-        </button>
-        <button type="button" title="实验" onClick={onOpenRuns}>
-          <Layers3 size={16} />
-        </button>
-        <button type="button" title="产物" onClick={onOpenArtifacts}>
-          <Box size={16} />
-        </button>
-        <span className="workflow-rail-rule" />
-        <button type="button" title="设置">
-          <Settings2 size={16} />
-        </button>
-      </div>
-
       <aside className="workflow-sidebar">
         <div className="workflow-sidebar-head">
           <div>
-            <h2>工作流构建器</h2>
+            <h2>{l('Workflow builder', '工作流构建器')}</h2>
             <small>
               {graph.nodes.length
                 ? `${graph.nodes.length} nodes · ${linkedCount} edges`
-                : 'empty canvas'}
+                : l('empty canvas', '空白画布')}
             </small>
           </div>
           <button className="workflow-clear" type="button" onClick={clearCanvas}>
-            清空
+            {l('Clear', '清空')}
           </button>
         </div>
-        <div className="workflow-tabs" role="group" aria-label="画布层">
+        <div className="workflow-tabs" role="group" aria-label={l('Canvas layer', '画布层')}>
           <button type="button" aria-pressed={layer === 'assembly'} onClick={() => switchLayer('assembly')}>
-            装配图
+            {l('Assembly graph', '装配图')}
           </button>
           <button type="button" aria-pressed={layer === 'step'} onClick={() => switchLayer('step')}
             disabled={!stepIndex?.kindNames.length}>
-            训练步{state.stepGraph ? ` · ${state.stepGraph.nodes.length}` : ''}
+            {l('Training step', '训练步')}{state.stepGraph ? ` · ${state.stepGraph.nodes.length}` : ''}
           </button>
         </div>
         <div className="workflow-tabs">
           <button type="button" aria-pressed={panel === 'library'} onClick={() => setPanel('library')}>
-            节点库
+            {l('Node library', '节点库')}
           </button>
           <button type="button" aria-pressed={panel === 'settings'} onClick={() => setPanel('settings')}>
-            流程设置
+            {l('Workflow settings', '流程设置')}
           </button>
         </div>
         {panel === 'library' ? (
@@ -582,7 +802,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
             <label className="workflow-search">
               <Search size={14} />
               <input
-                placeholder="搜索节点类型"
+                placeholder={l('Search node types', '搜索节点类型')}
                 value={query}
                 onInput={(event) => setQuery((event.currentTarget as HTMLInputElement).value)}
               />
@@ -600,6 +820,17 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                       key={kind.kind}
                       style={{ '--node-color': kindColor(kind.kind) } as Record<string, string>}
                       title={`${kind.summary} (${kind.profiles.join(' / ')})`}
+                      draggable={Boolean(kind.targets.length)}
+                      onDragStart={(event) => {
+                        if (!event.dataTransfer) return
+                        event.dataTransfer.effectAllowed = 'copy'
+                        event.dataTransfer.setData(NODE_DRAG_TYPE, kind.kind)
+                        libraryDrag.current = { kind: kind.kind, layer }
+                      }}
+                      onDragEnd={() => {
+                        libraryDrag.current = null
+                        setCanvasDropActive(false)
+                      }}
                       onClick={() => addNode(kind.kind)}
                     >
                       <i>{kindIcon(kind.kind)}</i>
@@ -617,7 +848,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
               <WandSparkles size={14} /> {starterLabel}
             </button>
             <p className="workflow-hint">
-              点击添加节点, 拖动节点排布. 从右侧输出端口拖到目标输入端口即可连线, 点击连线可删除.
+              {l('Click or drag to add a node to the canvas, drag nodes to rearrange them. Drag from an output port on the right to a target input port to connect; click an edge to delete it.', '点击或拖到画布添加节点, 拖动已有节点重新排布。从右侧输出端口拖到目标输入端口即可连线, 点击连线可删除。')}
             </p>
           </>
         ) : (
@@ -636,7 +867,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
           <div className="workflow-title">
             <input
               value={state.name}
-              aria-label="流水线名称"
+              aria-label={l('Pipeline name', '流水线名称')}
               onInput={(event) =>
                 update((current) => ({
                   ...current,
@@ -667,22 +898,27 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
             </button>
           </div>
           <button className="button subtle" type="button" onClick={autoLayout}>
-            <WandSparkles size={14} /> 自动排布
+            <WandSparkles size={14} /> {l('Auto layout', '自动排布')}
           </button>
           <button
             className="button subtle"
             type="button"
             onClick={() => setPreflightOpen((value) => !value)}
           >
-            <AlertCircle size={14} /> 预检 {issues.length || <Check size={13} />}
+            <AlertCircle size={14} /> {l('Preflight', '预检')} {issues.length || <Check size={13} />}
           </button>
+          {scope?.experimentId && (
+            <button className="button subtle" type="button" disabled={saving} onClick={() => void saveExperiment()}>
+              <Save size={14} /> {saving ? l('Saving…', '保存中…') : l('Save experiment', '保存实验')}
+            </button>
+          )}
           <button
             className="button primary"
             type="button"
             disabled={phase === 'checking'}
             onClick={() => void checkAndQueue()}
           >
-            <Play size={14} /> {phase === 'checking' ? '预检中…' : '校验并排队'}
+            <Play size={14} /> {phase === 'checking' ? l('Checking…', '预检中…') : l('Validate and queue', '校验并排队')}
           </button>
         </header>
 
@@ -692,17 +928,17 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
           <span>PREFLIGHT</span>
           <b>
             {errors.length
-              ? `${errors.length} 个错误`
+              ? l(`${errors.length} errors`, `${errors.length} 个错误`)
               : warnings.length
-                ? `${warnings.length} 个提醒`
-                : '全部通过'}
+                ? l(`${warnings.length} warnings`, `${warnings.length} 个提醒`)
+                : l('All passed', '全部通过')}
           </b>
           <span>·</span>
           <span>
-            {graph.nodes.length ? `${graph.nodes.length} 个节点 / ${linkedCount} 条连线` : '尚未开始搭建'}
+            {graph.nodes.length ? l(`${graph.nodes.length} nodes / ${linkedCount} edges`, `${graph.nodes.length} 个节点 / ${linkedCount} 条连线`) : l('Not built yet', '尚未开始搭建')}
           </span>
           <button type="button" onClick={() => setPreflightOpen((value) => !value)}>
-            {preflightOpen ? '收起详情' : '查看详情'}
+            {preflightOpen ? l('Hide details', '收起详情') : l('View details', '查看详情')}
           </button>
         </div>
 
@@ -734,7 +970,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
             ) : (
               <div className="workflow-issue ok">
                 <i>✓</i>
-                <span>结构与语义预检通过, 可以加入训练队列.</span>
+                <span>{l('Structure and semantic preflight passed; ready to queue for training.', '结构与语义预检通过, 可以加入训练队列。')}</span>
               </div>
             )}
           </div>
@@ -742,31 +978,58 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
 
         {layer === 'step' && state.stepGraph && (
           <div className="workflow-preflight">
-            <span>训练与验证复用此计算图</span>
+            <span>{l('Training and validation share this compute graph', '训练与验证复用此计算图')}</span>
             <button type="button" onClick={() => {
               update((current) => ({ ...current, stepGraph: undefined }))
               switchLayer('assembly')
-            }}>停用训练步图</button>
+            }}>{l('Disable training step graph', '停用训练步图')}</button>
           </div>
         )}
         <div className="workflow-main">
           <section className="workflow-canvas-panel">
             <div className="workflow-canvas-head">
               <div>
-                <h3>{layer === 'step' ? '训练步 · 每批执行' : '装配图 · 运行前构建'}</h3>
+                <h3>{layer === 'step' ? l('Training step · runs every batch', '训练步 · 每批执行') : l('Assembly graph · built before running', '装配图 · 运行前构建')}</h3>
                 <span>
                   {graph.nodes.length} nodes · {linkedCount} edges · {state.executionProfile}
+                  {layer === 'assembly' && l(' · arrows show component assembly dependencies', ' · 箭头表示组件装配依赖')}
                 </span>
               </div>
-              <span className="workflow-zoom">拖端口连线 / Delete 删除</span>
+              <span className="workflow-zoom">{l('Drag ports to connect / Delete to remove', '拖端口连线 / Delete 删除')}</span>
             </div>
-            <div className="workflow-canvas-scroll">
+            <div
+              className={`workflow-canvas-scroll${canvasDropActive ? ' drop-active' : ''}`}
+              onDragOver={(event) => {
+                if (libraryDrag.current?.layer !== layer || !event.dataTransfer?.types.includes(NODE_DRAG_TYPE)) return
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'copy'
+                setCanvasDropActive(true)
+              }}
+              onDragLeave={(event) => {
+                const next = event.relatedTarget
+                if (next instanceof Node && event.currentTarget.contains(next)) return
+                setCanvasDropActive(false)
+              }}
+              onDrop={(event) => {
+                const pending = libraryDrag.current
+                const canvas = canvasRef.current
+                if (!canvas || !pending || pending.layer !== layer || event.dataTransfer?.getData(NODE_DRAG_TYPE) !== pending.kind) return
+                event.preventDefault()
+                libraryDrag.current = null
+                setCanvasDropActive(false)
+                const bounds = canvas.getBoundingClientRect()
+                addNode(pending.kind, {
+                  x: Math.max(0, Math.round(event.clientX - bounds.left)),
+                  y: Math.max(0, Math.round(event.clientY - bounds.top)),
+                })
+              }}
+            >
               <div
                 className={`workflow-canvas ${graph.nodes.length ? '' : 'empty'}`}
                 ref={canvasRef}
+                tabIndex={-1}
                 style={{ width: canvasSize.width, height: canvasSize.height }}
                 onPointerMove={onCanvasPointerMove}
-                onPointerUp={onCanvasPointerUp}
                 onPointerLeave={() => {
                   drag.current = null
                 }}
@@ -804,7 +1067,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                           d={`M${x1} ${y1} C${x1 + curve} ${y1}, ${x2 - curve} ${y2}, ${x2} ${y2}`}
                           onClick={() => deleteEdge(edge.id)}
                         >
-                          <title>{`${edge.from.node}.${edge.from.port} → ${edge.to.node}.${edge.to.port} (点击删除)`}</title>
+                          <title>{`${edge.from.node}.${edge.from.port} → ${edge.to.node}.${edge.to.port} ${l('(click to delete)', '(点击删除)')}`}</title>
                         </path>
                         <path
                           className={`workflow-link ${selected ? 'selected' : ''}`}
@@ -833,11 +1096,12 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                   const kindSpec = kindOf(index, node.kind)
                   if (!kindSpec) return null
                   const color = kindColor(node.kind)
-                  const flaggedNode = flagged.has(node.id)
+                   const flaggedNode = flagged.has(node.id)
+                   const runtimeState = nodeRuntimeState(node, graph, flagged)
                   return (
                     <article
                       key={node.id}
-                      className={`workflow-node ${selectedNodeId === node.id ? 'selected' : ''} ${flaggedNode ? 'invalid' : ''}`}
+                       className={`workflow-node ${selectedNodeId === node.id ? 'selected' : ''} ${flaggedNode ? 'invalid' : ''} state-${runtimeState}`}
                       style={{
                         left: node.position.x,
                         top: node.position.y,
@@ -845,6 +1109,11 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                         height: nodeHeight(index, node.kind),
                         '--node-color': color,
                       } as Record<string, string | number>}
+                      onContextMenu={(event) => {
+                        event.preventDefault()
+                        const trigger = event.currentTarget.querySelector<HTMLButtonElement>('.workflow-node-actions')
+                        if (trigger) openNodeMenu(node.id, trigger, event.clientX, event.clientY)
+                      }}
                       onClick={() => {
                         setSelectedNodeId(node.id)
                         setSelectedEdgeId(null)
@@ -857,9 +1126,23 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                         <span className="workflow-node-icon">{kindIcon(node.kind)}</span>
                         <span>{kindSpec.label}</span>
                         <button
+                          className="workflow-node-actions"
+                          type="button"
+                          aria-label={l(`${nodeLabel(node, index)} actions`, `${nodeLabel(node, index)}的操作`)}
+                          aria-haspopup="menu"
+                          aria-expanded={nodeMenu?.nodeId === node.id}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            openNodeMenu(node.id, event.currentTarget, rect.left, rect.bottom + 4)
+                          }}
+                        >
+                          <Ellipsis size={14} />
+                        </button>
+                        <button
                           className="workflow-node-delete"
                           type="button"
-                          aria-label={`删除${nodeLabel(node, index)}`}
+                          aria-label={l(`Delete ${nodeLabel(node, index)}`, `删除${nodeLabel(node, index)}`)}
                           onClick={(event) => {
                             event.stopPropagation()
                             deleteNode(node.id)
@@ -868,8 +1151,9 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                           <X size={13} />
                         </button>
                       </div>
-                      <strong>{nodeLabel(node, index)}</strong>
-                      <small>{node.target}</small>
+                       <strong>{nodeLabel(node, index)}</strong>
+                       <span className="workflow-node-state"><i />{runtimeState}</span>
+                      <small title={node.target}>{node.target}</small>
                       {kindSpec.inputs.map((port) => {
                         const connected = graph.edges.find(
                           (edge) => edge.to.node === node.id && edge.to.port === port.name,
@@ -917,8 +1201,8 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
                     <div className="workflow-empty-mark">
                       <GitBranch size={22} />
                     </div>
-                    <strong>空白画布</strong>
-                    <p>{layer === 'step' ? '添加节点或插入分类模板。编辑即启用 dag-runtime。' : '从左侧添加节点, 再将输出端口连到下游输入端口。'}</p>
+                    <strong>{l('Blank canvas', '空白画布')}</strong>
+                    <p>{layer === 'step' ? l('Add nodes or insert the classification template. Editing enables dag-runtime.', '添加节点或插入分类模板。编辑即启用 dag-runtime。') : l('Add nodes from the left, then connect output ports to downstream input ports.', '从左侧添加节点, 再将输出端口连到下游输入端口。')}</p>
                     <button className="button primary" type="button" onClick={loadStarter}>
                       <WandSparkles size={14} /> {starterLabel}
                     </button>
@@ -928,11 +1212,13 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
             </div>
           </section>
 
-          <aside className="workflow-inspector">
+          <aside className="workflow-inspector" ref={inspectorRef} tabIndex={-1} aria-label={l('Node parameters', '节点参数')}>
             {selectedNode ? (
               <NodeInspector
                 key={`${layer}:${selectedNode.id}`}
                 index={index}
+                componentInfo={componentInfo}
+                componentStatus={componentStatus}
                 node={selectedNode}
                 graph={graph}
                 components={layer === 'step' ? componentOptions(state, selectedNode.kind) : []}
@@ -945,17 +1231,17 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
             ) : (
               <div className="workflow-inspector-empty">
                 <CircleDot size={30} />
-                <h3>选择一个节点</h3>
-                <p>点击画布中的节点, 在这里编辑显示名, 组件 target 和参数.</p>
+                <h3>{l('Select a node', '选择一个节点')}</h3>
+                <p>{l('Click a node on the canvas to edit its display name, component target and parameters here.', '点击画布中的节点, 在这里编辑显示名, 组件 target 和参数。')}</p>
                 <div className="workflow-shortcuts">
                   <span>
-                    <b>拖动</b>重新排布
+                    <b>{l('Drag', '拖动')}</b> {l('to rearrange', '重新排布')}
                   </span>
                   <span>
-                    <b>Delete</b>删除节点或连线
+                    <b>Delete</b> {l('to remove a node or edge', '删除节点或连线')}
                   </span>
                   <span>
-                    <b>Esc</b>取消连线
+                    <b>Esc</b> {l('to cancel connecting', '取消连线')}
                   </span>
                 </div>
               </div>
@@ -963,12 +1249,61 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, onOpenRuns, onOpenArt
           </aside>
         </div>
       </main>
+      {menuNode && createPortal(
+        <div
+          className="workflow-node-menu"
+          role="menu"
+          aria-label={l(`${nodeLabel(menuNode, index)} actions`, `${nodeLabel(menuNode, index)}的操作`)}
+          ref={menuRef}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' || event.key === 'Tab') {
+              if (event.key === 'Escape') event.preventDefault()
+              event.stopPropagation()
+              closeNodeMenu(true)
+              return
+            }
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+            event.preventDefault()
+            const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+            const current = items.indexOf(document.activeElement as HTMLButtonElement)
+            let next = event.key === 'ArrowDown' ? (current + 1) % items.length : (current + items.length - 1) % items.length
+            if (event.key === 'Home') next = 0
+            if (event.key === 'End') next = items.length - 1
+            items[next]?.focus()
+          }}
+        >
+          <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+            closeNodeMenu()
+            inspectorRef.current?.focus()
+          }}><SlidersHorizontal size={14} /> {l('View parameters', '查看参数')}</button>
+          <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+            duplicateNode(menuNode.id)
+            closeNodeMenu(true)
+          }}><Copy size={14} /> {l('Duplicate node', '复制节点')}</button>
+          <button type="button" role="menuitem" tabIndex={-1} disabled={!menuEdgeCount} onClick={() => {
+            updateGraph((current) => ({
+              ...current,
+              edges: current.edges.filter((edge) => edge.from.node !== menuNode.id && edge.to.node !== menuNode.id),
+            }))
+            onNotice(l(`Disconnected ${menuEdgeCount} edges`, `已断开 ${menuEdgeCount} 条连线`))
+            closeNodeMenu(true)
+          }}><Unplug size={14} /> {l('Disconnect all edges', '断开全部连线')}{menuEdgeCount > 0 && <small>{menuEdgeCount}</small>}</button>
+          <button className="danger" type="button" role="menuitem" tabIndex={-1} onClick={() => {
+            deleteNode(menuNode.id)
+            closeNodeMenu()
+            canvasRef.current?.focus({ preventScroll: true })
+          }}><Trash2 size={14} /> {l('Delete node', '删除节点')}</button>
+        </div>,
+        document.body,
+      )}
     </section>
   )
 }
 
 function NodeInspector({
   index,
+  componentInfo,
+  componentStatus,
   node,
   graph,
   components,
@@ -979,6 +1314,8 @@ function NodeInspector({
   onDisconnect,
 }: {
   index: CatalogIndex
+  componentInfo: ComponentMetadata[]
+  componentStatus: 'loading' | 'ready' | 'unavailable'
   node: WorkflowNode
   graph: Graph
   components: WorkflowNode[]
@@ -988,7 +1325,10 @@ function NodeInspector({
   onDuplicate: () => void
   onDisconnect: (edgeId: string) => void
 }) {
+  const { l } = useI18n()
   const kindSpec = kindOf(index, node.kind)
+  const metadataByTarget = new Map(componentInfo.filter((entry) => entry.kind === node.kind).map((entry) => [entry.target, entry]))
+  const metadata = metadataByTarget.get(node.target)
   const target = targetOf(index, node.kind, node.target)
   if (!kindSpec) return null
   const color = kindColor(node.kind)
@@ -1001,12 +1341,12 @@ function NodeInspector({
           <strong>{nodeLabel(node, index)}</strong>
         </div>
         <button className="workflow-delete" type="button" onClick={onDelete}>
-          <Trash2 size={13} /> 删除
+          <Trash2 size={13} /> {l('Delete', '删除')}
         </button>
       </div>
       <div className="workflow-inspector-body">
         <label className="workflow-field">
-          <span>显示名</span>
+          <span>{l('Display name', '显示名')}</span>
           <input
             value={typeof node.metadata?.label === 'string' ? node.metadata.label : ''}
             placeholder={target?.label ?? kindSpec.label}
@@ -1017,8 +1357,13 @@ function NodeInspector({
             }
           />
         </label>
+        <section className="workflow-node-contract">
+          <div className="workflow-contract-row"><span>{l('Node type', '节点类型')}</span><code>{node.type ?? canonicalType(node.kind, index ?? undefined)}</code></div>
+          <div className="workflow-contract-row"><span>{l('Execution mode', '执行模式')}</span><select value={node.mode ?? 'active'} onChange={(event) => onPatch({ mode: (event.currentTarget as HTMLSelectElement).value as WorkflowNode['mode'] })}><option value="active">active · {l('included in execution', '参与执行')}</option><option value="disabled">disabled · {l('skip node', '跳过节点')}</option></select></div>
+          <div className="workflow-contract-row"><span>{l('Field sources', '字段来源')}</span><strong>{Object.values(node.fields ?? {}).filter((field) => field?.source === 'port').length} port · {Object.values(node.fields ?? {}).filter((field) => field?.source === 'literal').length} literal</strong></div>
+        </section>
         <label className="workflow-field">
-          <span>组件 target</span>
+          <span>{l('Component target', '组件 target')}</span>
           <select
             value={node.target}
             onChange={(event) => {
@@ -1032,20 +1377,42 @@ function NodeInspector({
             }}
           >
             {kindSpec.targets.map((option) => (
-              <option value={option.target} key={option.target}>
-                {option.label}
+              <option
+                value={option.target}
+                key={option.target}
+                disabled={option.target !== node.target && metadataByTarget.get(option.target)?.available === false}
+              >
+                {option.label}{option.target.startsWith('registry:') ? l(' · registry component', ' · 注册组件') : ''}{metadataByTarget.get(option.target)?.available === false ? l(' · unavailable', ' · 不可用') : ''}
               </option>
             ))}
           </select>
         </label>
+        {metadata?.available === false && <p className="workflow-hint" role="status">{l('The current Python environment cannot load this component.', '当前 Python 环境无法加载此组件。')}</p>}
+        {!node.target.startsWith('builtin:') && componentStatus === 'loading' && <p className="workflow-hint" role="status">{l('Loading component information…', '正在查询组件信息…')}</p>}
+        {!node.target.startsWith('builtin:') && componentStatus === 'unavailable' && <p className="workflow-hint" role="status">{l('Component information is temporarily unavailable; catalog configuration fields are still available.', '组件信息暂不可用, 仍可使用目录中的配置字段。')}</p>}
+        {metadata?.available && metadata.source !== 'builtin' && (
+          <details className="workflow-component-signature" key={node.target}>
+            <summary>{l('Python constructor parameters', 'Python 构造参数')}</summary>
+            <small>{l('The config form only writes fields declared by the catalog.', '配置表单只写入目录声明的字段。')}</small>
+            {metadata.parameters == null ? <p>{l('No readable signature is available for this component.', '当前组件未提供可读取的签名。')}</p> : metadata.parameters.length === 0 ? <p>{l('No constructor parameters.', '无构造参数。')}</p> : (
+              <ul>{metadata.parameters.map((param) => (
+                <li key={param.name}>
+                  <code>{param.kind === 'var_keyword' ? '**' : param.kind === 'var_positional' ? '*' : ''}{param.name}{param.annotation ? `: ${param.annotation}` : ''}</code>
+                  {param.required && <span>{l('required', '必填')}</span>}
+                  {param.has_default && <span>{'default' in param ? l(`default ${JSON.stringify(param.default)}`, `默认 ${JSON.stringify(param.default)}`) : l('has default', '有默认值')}</span>}
+                </li>
+              ))}</ul>
+            )}
+          </details>
+        )}
         {target?.params.length ? (
           target.params.map((spec) => (
             spec.name === 'component' && (node.kind === 'LossCall' || node.kind === 'MetricCall') ? (
               <label className="workflow-field" key={`${node.id}:${node.target}:${spec.name}`}>
-                <span>{node.kind === 'LossCall' ? '引用损失组件' : '引用指标组件'}</span>
+                <span>{node.kind === 'LossCall' ? l('Reference loss component', '引用损失组件') : l('Reference metric component', '引用指标组件')}</span>
                 <select value={String(node.params.component ?? '')}
                   onChange={(event) => onParam('component', event.currentTarget.value)}>
-                  <option value="">选择装配图中的节点</option>
+                  <option value="">{l('Choose a node in the assembly graph', '选择装配图中的节点')}</option>
                   {components.map((item) => (
                     <option value={item.id} key={item.id}>{item.metadata?.label ?? item.id} · {item.id}</option>
                   ))}
@@ -1059,13 +1426,13 @@ function NodeInspector({
             />
           ))
         ) : (
-          <p className="workflow-hint">该 target 没有可配置参数.</p>
+          <p className="workflow-hint">{l('This target has no configurable parameters.', '该 target 没有可配置参数。')}</p>
         )}
 
         <section className="workflow-inputs">
           <div>
-            <strong>输入端口</strong>
-            <small>从其他节点的输出端口拖到这里连线</small>
+            <strong>{l('Input ports', '输入端口')}</strong>
+            <small>{l('Drag from another node\'s output port here to connect', '从其他节点的输出端口拖到这里连线')}</small>
           </div>
           {kindSpec.inputs.length ? (
             kindSpec.inputs.map((port) => {
@@ -1087,21 +1454,21 @@ function NodeInspector({
                     </div>
                   ) : (
                     <span className={port.required ? 'missing' : ''}>
-                      {port.required ? '必需, 未连接' : '可选'}
+                      {port.required ? l('required, not connected', '必需, 未连接') : l('optional', '可选')}
                     </span>
                   )}
                 </div>
               )
             })
           ) : (
-            <i>该节点没有输入端口</i>
+            <i>{l('This node has no input ports', '该节点没有输入端口')}</i>
           )}
         </section>
 
         <section className="workflow-inputs">
           <div>
-            <strong>输出端口</strong>
-            <small>可以连到多个下游节点</small>
+            <strong>{l('Output ports', '输出端口')}</strong>
+            <small>{l('Can connect to multiple downstream nodes', '可以连到多个下游节点')}</small>
           </div>
           {kindSpec.outputs.length ? (
             kindSpec.outputs.map((port) => {
@@ -1112,18 +1479,18 @@ function NodeInspector({
                 <div className="workflow-port-status" key={port.name}>
                   <b>{port.name}</b>
                   <em title={index.catalog.port_types[port.type]}>{port.type}</em>
-                  <span>{count ? `${count} 条下游` : '未连接'}</span>
+                  <span>{count ? l(`${count} downstream`, `${count} 条下游`) : l('not connected', '未连接')}</span>
                 </div>
               )
             })
           ) : (
-            <i>该节点是终端节点</i>
+            <i>{l('This node is a terminal node', '该节点是终端节点')}</i>
           )}
         </section>
 
         <div className="workflow-inspector-actions">
           <button className="button subtle" type="button" onClick={onDuplicate}>
-            <Plus size={13} /> 复制节点
+            <Plus size={13} /> {l('Duplicate node', '复制节点')}
           </button>
         </div>
       </div>
@@ -1140,6 +1507,7 @@ function ParamField({
   value: JsonValue
   onChange: (value: JsonValue) => void
 }) {
+  const { l } = useI18n()
   const [raw, setRaw] = useState(() => rawValue(value))
   useEffect(() => {
     if (value == null) setRaw('')
@@ -1153,13 +1521,13 @@ function ParamField({
       : value
   const rawProblem = isNumber && raw.trim() !== ''
     ? typeof parsedRaw !== 'number' || !Number.isFinite(parsedRaw)
-      ? '必须是有效数字'
+      ? l('Must be a valid number', '必须是有效数字')
       : spec.type === 'integer' && !Number.isInteger(parsedRaw)
-        ? '必须是整数'
+        ? l('Must be an integer', '必须是整数')
         : checkParam(spec, parsedRaw)
     : isList && raw.trim() !== ''
       ? (parsedRaw as number[]).some((item) => !Number.isFinite(item) || (spec.type === 'list_integer' && !Number.isInteger(item)))
-        ? spec.type === 'list_integer' ? '必须是整数数组' : '必须是数字数组'
+        ? spec.type === 'list_integer' ? l('Must be an array of integers', '必须是整数数组') : l('Must be an array of numbers', '必须是数字数组')
         : null
       : null
   const problem = rawProblem ?? checkParam(spec, value)
@@ -1195,9 +1563,9 @@ function ParamField({
           inputMode={isNumber || isList ? 'numeric' : 'text'}
           placeholder={
             isList
-              ? '逗号分隔, 例如 3,32,32'
+              ? l('Comma-separated, e.g. 3,32,32', '逗号分隔, 例如 3,32,32')
               : spec.type === 'data_path'
-                ? '相对于 data/ 的路径'
+                ? l('Path relative to data/', '相对于 data/ 的路径')
                 : undefined
           }
           onInput={(event) => {
@@ -1251,6 +1619,7 @@ function WorkflowSettings({
   onPatch: (patch: Partial<EditorState>) => void
   onLoad: (id: string) => void
 }) {
+  const { l } = useI18n()
   const launcher = state.settings.launcher ?? 'none'
   const devices = state.settings.devices ?? []
   const seed = typeof state.settings.runtime?.seed === 'number' ? state.settings.runtime.seed : 42
@@ -1258,10 +1627,10 @@ function WorkflowSettings({
     <div className="workflow-settings">
       <div className="workflow-settings-note">
         <Save size={14} />
-        <span>草稿只保存在当前浏览器. 点击"校验并排队"才会写入服务端快照.</span>
+        <span>{l('Drafts are stored only in this browser. Click \'Validate and queue\' to write a server snapshot.', '草稿只保存在当前浏览器。点击"校验并排队"才会写入服务端快照。')}</span>
       </div>
       <label className="workflow-field">
-        <span>执行 profile</span>
+        <span>{l('Execution profile', '执行 profile')}</span>
         <select
           value={state.executionProfile}
           onChange={(event) =>
@@ -1287,7 +1656,7 @@ function WorkflowSettings({
             })
           }
         >
-          <option value="none">单进程</option>
+          <option value="none">{l('Single process', '单进程')}</option>
           <option value="torchrun">torchrun</option>
           <option value="accelerate">accelerate</option>
         </select>
@@ -1317,12 +1686,12 @@ function WorkflowSettings({
               </button>
             ))
           ) : (
-            <span className="workflow-empty-signal">未检测到 NVIDIA GPU, 将使用 CPU</span>
+            <span className="workflow-empty-signal">{l('No NVIDIA GPU detected; CPU will be used', '未检测到 NVIDIA GPU, 将使用 CPU')}</span>
           )}
         </div>
       </div>
       <label className="workflow-field">
-        <span>随机种子</span>
+        <span>{l('Random seed', '随机种子')}</span>
         <input
           value={String(seed)}
           inputMode="numeric"
@@ -1336,19 +1705,19 @@ function WorkflowSettings({
         />
       </label>
       <div className="workflow-settings-item">
-        <span>节点 / 连线</span>
+        <span>{l('Nodes / edges', '节点 / 连线')}</span>
         <b>
           {state.nodes.length} / {state.edges.length}
         </b>
       </div>
       <div className="workflow-settings-item">
-        <span>运行接口</span>
+        <span>{l('Run API', '运行接口')}</span>
         <b>POST /api/workflows/:id/runs</b>
       </div>
       <section className="workflow-history">
         <div>
-          <strong>已保存快照</strong>
-          <small>点击可重新载入到画布</small>
+          <strong>{l('Saved snapshots', '已保存快照')}</strong>
+          <small>{l('Click to reload into the canvas', '点击可重新载入到画布')}</small>
         </div>
         {history.length ? (
           history.slice(0, 8).map((record) => (
@@ -1358,34 +1727,11 @@ function WorkflowSettings({
             </button>
           ))
         ) : (
-          <i>还没有保存过快照</i>
+          <i>{l('No saved snapshots yet', '还没有保存过快照')}</i>
         )}
       </section>
     </div>
   )
-}
-
-function fromSnapshot(record: WorkflowRecord): EditorState {
-  const snapshot = record.snapshot
-  if (!snapshot) return emptyState()
-  return {
-    name: snapshot.name,
-    executionProfile: snapshot.execution_profile,
-    nodes: snapshot.nodes.map((node) => ({
-      ...node,
-      position: node.position ?? { x: 40, y: 40 },
-    })),
-    edges: snapshot.edges,
-    ...(snapshot.step_graph ? { stepGraph: {
-      nodes: snapshot.step_graph.nodes.map((node) => ({ ...node, position: node.position ?? { x: 40, y: 40 } })),
-      edges: snapshot.step_graph.edges,
-    } } : {}),
-    settings: {
-      launcher: snapshot.settings.launcher ?? 'none',
-      devices: snapshot.settings.devices ?? [],
-      runtime: snapshot.settings.runtime ?? { seed: 42 },
-    },
-  }
 }
 
 function nextFreePosition(nodes: WorkflowNode[]): { x: number; y: number } {

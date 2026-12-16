@@ -124,6 +124,68 @@ class WandbCallback(Callback):
         self.last_upload_step = 0
         self.metrics_buffer.clear()
 
+        # 导出适配器: 消费总线记录, 不再自行提取指标.
+        bus = getattr(core_module, "record_bus", None)
+        if bus is not None and self.run is not None:
+            bus.subscribe(self._consume)
+
+    def _consume(self, batch):
+        """总线消费者: 缓冲记录并按 upload_frequency 上传 (非第一公民)."""
+        if self.run is None:
+            return
+        for record in batch:
+            if record.kind == "train_step" and self.log_train:
+                if record.step % self.log_frequency:
+                    continue
+                self.metrics_buffer.append(
+                    {
+                        "metrics": {record.tag: record.value},
+                        "step": record.step,
+                        "prefix": "train/",
+                    }
+                )
+            elif record.kind == "val_step" and self.log_validation:
+                if (
+                    self.log_validation_frequency != "step"
+                    or record.step % self.log_frequency
+                ):
+                    continue
+                self.metrics_buffer.append(
+                    {
+                        "metrics": {record.tag: record.value},
+                        "step": record.step,
+                        "prefix": "val/",
+                    }
+                )
+            elif record.kind == "train_epoch" and self.log_train:
+                self.metrics_buffer.append(
+                    {
+                        "metrics": {
+                            f"train_epoch/{k}": v
+                            for k, v in record.payload.get("metrics", {}).items()
+                        },
+                        "step": record.step,
+                        "prefix": "",
+                    }
+                )
+            elif record.kind == "val_epoch" and self.log_validation:
+                if self.log_validation_frequency != "epoch":
+                    continue
+                self.metrics_buffer.append(
+                    {
+                        "metrics": {
+                            f"val/{k}": v
+                            for k, v in record.payload.get("metrics", {}).items()
+                        },
+                        "step": record.step,
+                        "prefix": "",
+                    }
+                )
+            else:
+                continue
+            if len(self.metrics_buffer) >= self.upload_frequency:
+                self._flush_metrics_buffer()
+
     def teardown(self, trainer, core_module, stage: str):
         """清理WandB运行"""
         if self.run:
@@ -149,105 +211,17 @@ class WandbCallback(Callback):
         if hparams:
             self.run.config.update(hparams)
 
-    def on_train_batch_end(
-        self, trainer, core_module, outputs, batch, batch_idx, dataloader_idx=0
-    ):
-        """训练批次结束时的WandB记录"""
-        if not self.log_train or not self.run:
-            return
+    def on_train_batch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
-        self.train_batch_count += 1
-        self.train_step += 1
+    def on_train_epoch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
-        # 按频率记录日志
-        if self.train_batch_count % self.log_frequency == 0:
-            # 获取指标数据
-            metrics = self._extract_metrics(core_module, outputs)
+    def on_validation_batch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
-            if metrics:
-                # 添加到缓冲区
-                self.metrics_buffer.append(
-                    {"metrics": metrics, "step": self.train_step, "prefix": "train/"}
-                )
-
-                # 按频率上传
-                if len(self.metrics_buffer) >= self.upload_frequency:
-                    self._flush_metrics_buffer()
-
-    def on_train_epoch_end(self, trainer, core_module):
-        """训练epoch结束时的WandB记录"""
-        if not self.log_train or not self.run:
-            return
-
-        # 记录epoch级别的指标
-        epoch_metrics = getattr(core_module, "last_epoch_avg", {})
-        if epoch_metrics:
-            # 添加epoch前缀
-            prefixed_metrics = {f"train_epoch/{k}": v for k, v in epoch_metrics.items()}
-
-            self.metrics_buffer.append(
-                {
-                    "metrics": prefixed_metrics,
-                    "step": self.train_step,
-                    "prefix": "",  # 已经有前缀了
-                }
-            )
-
-        # 定期上传
-        self._maybe_upload()
-
-    def on_validation_batch_end(
-        self, trainer, core_module, outputs, batch, batch_idx, dataloader_idx=0
-    ):
-        """验证批次结束时的WandB记录"""
-        if not self.log_validation or not self.run:
-            return
-
-        self.val_batch_count += 1
-        self.val_step += 1
-
-        # 如果设置为按步骤记录验证日志
-        if (
-            self.log_validation_frequency == "step"
-            and self.val_batch_count % self.log_frequency == 0
-        ):
-            metrics = self._extract_metrics(core_module, outputs)
-
-            if metrics:
-                self.metrics_buffer.append(
-                    {
-                        "metrics": metrics,
-                        "step": self.train_step,  # 使用全局训练步数
-                        "prefix": "val/",
-                    }
-                )
-
-                # 按频率上传
-                if len(self.metrics_buffer) >= self.upload_frequency:
-                    self._flush_metrics_buffer()
-
-    def on_validation_epoch_end(self, trainer, core_module):
-        """验证epoch结束时的WandB记录"""
-        if not self.log_validation or not self.run:
-            return
-
-        if self.log_validation_frequency == "epoch":
-            # 获取验证epoch平均指标
-            val_metrics = getattr(core_module, "last_epoch_avg", {})
-            if val_metrics:
-                # 添加val前缀
-                prefixed_metrics = {f"val/{k}": v for k, v in val_metrics.items()}
-
-                self.metrics_buffer.append(
-                    {
-                        "metrics": prefixed_metrics,
-                        "step": self.train_step,  # 使用全局训练步数
-                        "prefix": "",  # 已经有前缀了
-                    }
-                )
-
-        # 定期上传
-        self._maybe_upload()
+    def on_validation_epoch_end(self, *args, **kwargs):
+        """已退役: 由总线消费者 _consume 导出."""
 
     def _collect_hyperparams(self, trainer, core_module) -> Dict[str, Any]:
         """收集超参数信息"""
@@ -284,35 +258,6 @@ class WandbCallback(Callback):
             hparams["trainable_parameters"] = trainable_params
 
         return hparams
-
-    def _extract_metrics(
-        self, core_module, outputs: Optional[Dict[str, Any]]
-    ) -> Dict[str, float]:
-        """
-        从core_module和outputs中提取指标
-
-        Args:
-            core_module: 核心模块实例
-            outputs: 当前步骤的输出
-
-        Returns:
-            提取的指标字典
-        """
-        metrics = {}
-
-        # 优先从core模块的current_metrics属性获取
-        if hasattr(core_module, "current_metrics"):
-            metrics = core_module.current_metrics
-
-        # 如果没有获取到指标, 尝试从outputs获取
-        if not metrics and outputs and isinstance(outputs, dict):
-            for key, value in outputs.items():
-                if isinstance(value, (int, float)):
-                    metrics[key] = float(value)
-                elif hasattr(value, "item"):  # Tensor
-                    metrics[key] = float(value.item())
-
-        return metrics
 
     def _flush_metrics_buffer(self):
         """上传缓冲区中的所有指标"""

@@ -14,6 +14,9 @@ func (s *Server) handleSnapshotStream(writer http.ResponseWriter, request *http.
 	if raw == "" {
 		raw = request.URL.Query().Get("after")
 	}
+	if raw == "" {
+		raw = "0"
+	}
 	after, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || after < 0 {
 		writeError(writer, http.StatusBadRequest, "invalid_cursor", "event cursor must be a non-negative integer")
@@ -39,6 +42,7 @@ func (s *Server) handleSnapshotStream(writer http.ResponseWriter, request *http.
 		if err != nil {
 			return
 		}
+		// 超出补读上限时交还游标, 由客户端用快照重同步; 不在此处静默丢弃事件.
 		if len(history) > runReplayLimit {
 			_, _ = fmt.Fprint(writer, "event: resync_required\ndata: {}\n\n")
 			flusher.Flush()

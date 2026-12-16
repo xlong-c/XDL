@@ -300,3 +300,101 @@ class TinyPairClassificationTask(CoreModel):
     ) -> None:
         for metric in self.metrics:
             self.log(type(metric).__name__, metric(logits, labels), prefix=prefix)
+
+
+class UNetSegmentationTask(CoreModel):
+    """U-Net 分割任务 (manifest/sidecar 分割数据集的 dict batch).
+
+    手动优化模式; 训练/验证均经 RecordBus 记录 loss 与 IoU/Dice;
+    ``save_preview`` 供 PreviewCallback 产出  image|mask|pred 三联预览图.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        num_classes: int = 2,
+        base_dim: int = 32,
+        lr: float = 1e-3,
+    ) -> None:
+        super().__init__()
+        self.lr = float(lr)
+        self.metrics: List[Any] = [
+            IoU(num_classes=int(num_classes)),
+            DiceCoefficient(num_classes=int(num_classes)),
+        ]
+        from xdl.model import UNet
+
+        self.model = UNet(
+            in_channels=int(in_channels),
+            num_classes=int(num_classes),
+            base_dim=int(base_dim),
+        )
+        self.loss_fn = nn.CrossEntropyLoss()
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        return self.model(image)
+
+    def training_step(self, batch: Any, batch_idx: int) -> None:
+        image = batch["image"]
+        # 二值分割数据集 (如 polyp 0/255 mask) 在任务边界显式二值化.
+        mask = (batch["mask"] > 0).long()
+        logits = self.forward(image)
+        loss = self.loss_fn(logits, mask)
+        stepped = self.manual_optimization_step(
+            loss,
+            optimizer=self.optimizers[0],
+            model=self.model,
+        )
+        self.log("loss", loss, prefix="train")
+        self._log_metrics(logits, mask, prefix="train")
+        self.log("optimizer_step", float(stepped), prefix="train")
+
+    def validation_step(self, batch: Any, batch_idx: int) -> None:
+        image = batch["image"]
+        mask = (batch["mask"] > 0).long()
+        logits = self.forward(image)
+        loss = self.loss_fn(logits, mask)
+        self.log("loss", loss, prefix="val")
+        self._log_metrics(logits, mask, prefix="val")
+
+    def configure_optimizers(self) -> torch.optim.Optimizer:
+        return torch.optim.Adam(self.parameters(), lr=self.lr)
+
+    def save_preview(self, batch: Any, output_dir: Any = None) -> Any:
+        """写 image|mask|pred 三联 PNG, 返回 PreviewCallback 上报契约."""
+        from pathlib import Path
+
+        import numpy as np
+        from PIL import Image
+
+        if output_dir is None:
+            return None
+        image = batch["image"][0].detach().cpu().clamp(0, 1).numpy().transpose(1, 2, 0)
+        mask = batch["mask"][0].detach().cpu().numpy() > 0
+        with torch.no_grad():
+            logits = self.forward(batch["image"][:1].to(self.device))
+        pred = logits.argmax(dim=1)[0].detach().cpu().numpy() > 0
+        rgb = (image * 255).astype(np.uint8)
+
+        def overlay(flag: np.ndarray, color: tuple) -> np.ndarray:
+            out = rgb.copy()
+            out[flag] = (0.45 * out[flag] + 0.55 * np.array(color)).astype(np.uint8)
+            return out
+
+        panel = np.concatenate(
+            [rgb, overlay(mask, (0, 220, 90)), overlay(pred, (235, 60, 60))], axis=1
+        )
+        step = int(getattr(self.trainer, "global_step", 0) or 0)
+        target = Path(output_dir) / f"preview_step{step:06d}.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(panel).save(target)
+        sample_id = batch.get("sample_id") if isinstance(batch, dict) else None
+        if isinstance(sample_id, (list, tuple)):
+            sample_id = sample_id[0]
+        return {"path": str(target), "sample_id": str(sample_id or f"step{step}")}
+
+    def _log_metrics(
+        self, logits: torch.Tensor, mask: torch.Tensor, *, prefix: str
+    ) -> None:
+        for metric in self.metrics:
+            self.log(type(metric).__name__, metric(logits, mask), prefix=prefix)

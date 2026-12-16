@@ -565,6 +565,7 @@ class Trainer:
 
         # 执行回调的 setup
         self.callback_list.setup(trainer=self, core_module=model, stage="fit")
+        model.record_bus.start()
         self.callback_list.fit_start(trainer=self, core_module=model)
 
         # 阶段4:训练开始
@@ -629,6 +630,8 @@ class Trainer:
         if self._accelerator:
             self._accelerator.end_training()
         self.callback_list.fit_end(trainer=self, core_module=model)
+        model.materialize_logs()
+        model.record_bus.stop()
         self.callback_list.teardown(trainer=self, core_module=model, stage="fit")
         if self._control is not None:
             self._control.mark_finished()
@@ -756,6 +759,7 @@ class Trainer:
             if self._diag_enabled and self._phase_timer is not None:
                 self._phase_timer.mark("nan_done")
 
+            model.materialize_logs()
             model.on_train_batch_end()
             self.callback_list.train_batch_end(
                 trainer=self, core_module=model, outputs={}, batch=batch, batch_idx=step
@@ -779,6 +783,7 @@ class Trainer:
         if hasattr(model, "_step_metrics"):
             model._step_metrics.clear_epoch()
 
+        model.materialize_logs()
         model.on_epoch_end()
         self.callback_list.epoch_end(trainer=self, core_module=model)
         if completed_batches + resume_batch >= self.steps_per_epoch:
@@ -815,6 +820,7 @@ class Trainer:
         self.callback_list.validation_start(trainer=self, core_module=model)
         model.on_validation_epoch_start()
         self.callback_list.validation_epoch_start(trainer=self, core_module=model)
+        model.record_phase = "val"
 
         avg_metrics = {}
 
@@ -832,6 +838,7 @@ class Trainer:
                     else:
                         model.validation_step(batch, step)
 
+                    model.materialize_logs()
                     model.on_validation_batch_end()
                     self.callback_list.validation_batch_end(
                         trainer=self,
@@ -862,8 +869,10 @@ class Trainer:
 
         # 4. 钩子结束
         self.wait_for_everyone()
+        model.materialize_logs()
         model.on_validation_epoch_end()
         self.callback_list.validation_epoch_end(trainer=self, core_module=model)
+        model.record_phase = "train"
         model.on_validation_end()
         self.callback_list.validation_end(trainer=self, core_module=model)
 

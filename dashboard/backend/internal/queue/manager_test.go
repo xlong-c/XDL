@@ -70,7 +70,7 @@ func newTestManager(t *testing.T) (*Manager, *store.Store, config.Config) {
 	workflowCatalogPath := filepath.Join(root, "xdl", "workflow", "node_catalog.json")
 	writeFile(t, workflowCatalogPath, testWorkflowCatalog)
 
-	catalog, err := templates.Load(catalogPath, root, filepath.Join(root, "data"))
+	catalog, err := templates.Open(catalogPath, root, filepath.Join(root, "data"))
 	if err != nil {
 		t.Fatalf("load templates: %v", err)
 	}
@@ -232,5 +232,38 @@ func TestTemplateSubmitStillWorks(t *testing.T) {
 	}
 	if run.TemplateID != "demo" || run.WorkflowID != "" {
 		t.Fatalf("unexpected template run: %+v", run)
+	}
+}
+
+func TestSubmitPinsTemplateAndRejectsStaleRevision(t *testing.T) {
+	manager, _, cfg := newTestManager(t)
+	manager.cpuActive = true // Keep the run queued without starting a worker.
+	ctx := t.Context()
+	if _, err := manager.Submit(ctx, SubmitRequest{TemplateID: "demo", TemplateRevision: "stale"}); err != ErrTemplateChanged {
+		t.Fatalf("stale submission: %v", err)
+	}
+	catalog, _ := manager.catalog.Current()
+	revision := catalog.List()[0].Revision
+	run, err := manager.Submit(ctx, SubmitRequest{TemplateID: "demo", TemplateRevision: revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(cfg.ProjectRoot, "config", "demo.yaml"), "config_version: 1\nedited: true\n")
+	var manifest struct {
+		TemplatePath string `json:"template_path"`
+	}
+	contents, err := os.ReadFile(run.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(contents, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.TemplatePath != filepath.Join(run.OutputDir, "template.yaml") {
+		t.Fatalf("template path not pinned: %s", manifest.TemplatePath)
+	}
+	pinned, err := os.ReadFile(manifest.TemplatePath)
+	if err != nil || string(pinned) != "config_version: 1\n" {
+		t.Fatalf("queued template changed: %s, %v", pinned, err)
 	}
 }

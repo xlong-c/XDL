@@ -82,21 +82,34 @@ class EventSink:
             self._condition.notify_all()
 
     def run(self, stream: TextIO = sys.stdout) -> None:
-        """Drain events to a line-oriented stdout protocol."""
+        """Drain events to a line-oriented stdout protocol.
+
+        One drain writes up to 256 pending lines and flushes once, so a fast
+        training loop costs one pipe flush per batch instead of per event.
+        """
         while True:
             event = self._next_event()
             if event is None:
                 return
-            line = "XDL_EVENT\t" + json.dumps(
-                event.as_dict(), ensure_ascii=True, separators=(",", ":")
-            )
-            stream.write(line + "\n")
+            lines = [self._encode(event)]
+            while len(lines) < 256:
+                extra = self._next_event(block=False)
+                if extra is None:
+                    break
+                lines.append(self._encode(extra))
+            stream.write("\n".join(lines) + "\n")
             stream.flush()
 
-    def _next_event(self) -> DashboardEvent | None:
+    @staticmethod
+    def _encode(event: DashboardEvent) -> str:
+        return "XDL_EVENT\t" + json.dumps(
+            event.as_dict(), ensure_ascii=True, separators=(",", ":")
+        )
+
+    def _next_event(self, block: bool = True) -> DashboardEvent | None:
         with self._condition:
             while not self._reliable and not self._metrics:
-                if self._closed:
+                if self._closed or not block:
                     return None
                 self._condition.wait(timeout=0.5)
             if self._reliable:

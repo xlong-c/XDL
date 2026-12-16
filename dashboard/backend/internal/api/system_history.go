@@ -144,8 +144,8 @@ func aggregateGPUHistory(samples []store.SystemSample, from, to time.Time) []gpu
 
 // hostField 描述一个主机历史字段如何从样本 payload 取值.
 type hostField struct {
-	name  string
-	path  []string
+	name string
+	path []string
 }
 
 var hostFields = []hostField{

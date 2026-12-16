@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from xdl.callbacks import DashboardCallback
+from xdl.trainer.records import Record
 
 
 class FakeTrainer:
@@ -33,9 +34,21 @@ def test_callback_emits_scalar_metrics_and_reliable_lifecycle_events() -> None:
     model = FakeModel()
 
     callback.on_train_start(trainer, model)
-    callback.on_train_batch_end(trainer, model, {}, None, 0)
+    # 消费者模型: train_step 记录按 step 聚合, every_n_steps=2 过滤奇数步.
+    callback._consume(
+        [
+            Record(kind="train_step", tag="train_loss", value=0.25, step=7, epoch=3),
+            Record(kind="train_step", tag="lr", value=1e-3, step=7, epoch=3),
+        ]
+    )
     trainer.global_step = 8
-    callback.on_train_batch_end(trainer, model, {}, None, 1)
+    callback._consume(
+        [
+            Record(kind="train_step", tag="train_loss", value=0.25, step=8, epoch=3),
+            Record(kind="train_step", tag="lr", value=1e-3, step=8, epoch=3),
+            Record(kind="train_step", tag="ignored", value=None, step=8, epoch=3),
+        ]
+    )
     callback.on_train_epoch_end(trainer, model)
 
     assert [event[0] for event in events] == [

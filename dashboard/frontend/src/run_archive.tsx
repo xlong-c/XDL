@@ -1,12 +1,28 @@
 import { useMemo, useState } from 'preact/hooks'
-import { ChevronRight } from 'lucide-preact'
+import { ChevronRight, CircleAlert } from 'lucide-preact'
 import { formatDuration, Run } from './api'
+import { statusLabel, useI18n, type Language } from './i18n'
 
 export type ArchiveSortKey = 'submitted' | 'updated' | 'step' | 'name' | 'status'
 export type ArchiveSort = { key: ArchiveSortKey; dir: 1 | -1 }
 
 export function runLabel(run: Run): string {
   return run.config?.name ?? run.config?.workflow_name ?? run.template_id
+}
+
+/** 设备集语义: 无卡是 cpu, 单卡/多卡显式写 GPU 索引, 避免把 GPU 0 读成 0 张卡. */
+export function devicesLabel(devices: number[] | undefined): string {
+  const list = devices ?? []
+  return list.length ? `GPU ${list.join(', ')}` : 'cpu'
+}
+
+/** Archive 单行结果摘要: 失败给错误信息, 成功给 checkpoint 或 completed. */
+export function outcomeLabel(run: Run, language: Language = 'en'): string {
+  const error = run.error_message?.trim()
+  if (error) return error.replace(/\s+/g, ' ')
+  const checkpoint = run.checkpoint_path?.split('/').filter(Boolean).pop()
+  if (checkpoint) return language === 'zh' ? `检查点 · ${checkpoint}` : `checkpoint · ${checkpoint}`
+  return run.status === 'succeeded' ? (language === 'zh' ? '已完成' : 'completed') : '—'
 }
 
 /** 状态 + 模板 + 名称/id 搜索三重过滤, 'all' 表示不限. */
@@ -46,6 +62,7 @@ const COLUMNS: { key: ArchiveSortKey; label: string }[] = [
 ]
 
 export function RunArchive({ runs, onOpen }: { runs: Run[]; onOpen: (id: string) => void }) {
+  const { l, language } = useI18n()
   const [status, setStatus] = useState('all')
   const [template, setTemplate] = useState('all')
   const [query, setQuery] = useState('')
@@ -54,33 +71,49 @@ export function RunArchive({ runs, onOpen }: { runs: Run[]; onOpen: (id: string)
   const templates = useMemo(() => [...new Set(runs.map((run) => run.template_id))].sort(), [runs])
   const visible = useMemo(() => sortRuns(filterRuns(runs, status, template, query), sort), [runs, status, template, query, sort])
   const toggleSort = (key: ArchiveSortKey) => setSort((current) => current.key === key ? { key, dir: current.dir === 1 ? -1 : 1 } : { key, dir: key === 'name' || key === 'status' ? 1 : -1 })
+  const columnLabel = (key: ArchiveSortKey): string => {
+    switch (key) {
+      case 'status': return l('STATUS', '状态')
+      case 'name': return l('RUN', '运行')
+      case 'step': return l('PROGRESS', '进度')
+      case 'submitted': return l('SUBMITTED', '提交时间')
+      case 'updated': return l('DURATION', '耗时')
+      default: return ''
+    }
+  }
+  const locale = language === 'zh' ? 'zh-CN' : 'en-US'
 
   return <section className="archive-view" aria-label="Run archive">
     <div className="archive-filters">
-      <label className="field"><span>Status</span><select value={status} onChange={(event) => setStatus((event.target as HTMLSelectElement).value)}><option value="all">all</option>{statuses.map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}</select></label>
-      <label className="field"><span>Template</span><select value={template} onChange={(event) => setTemplate((event.target as HTMLSelectElement).value)}><option value="all">all</option>{templates.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
-      <label className="field grow"><span>Search</span><input value={query} onInput={(event) => setQuery((event.target as HTMLInputElement).value)} placeholder="run name or id" /></label>
-      <span className="archive-count">{visible.length} / {runs.length} runs</span>
+      <label className="field"><span>{l('Status', '状态')}</span><select value={status} onChange={(event) => setStatus((event.target as HTMLSelectElement).value)}><option value="all">{l('all', '全部')}</option>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, language)}</option>)}</select></label>
+      <label className="field"><span>{l('Template', '模板')}</span><select value={template} onChange={(event) => setTemplate((event.target as HTMLSelectElement).value)}><option value="all">{l('all', '全部')}</option>{templates.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+      <label className="field grow"><span>{l('Search', '搜索')}</span><input value={query} onInput={(event) => setQuery((event.target as HTMLInputElement).value)} placeholder={l('run name or id', '运行名称或 ID')} /></label>
+      <span className="archive-count">{l(`${visible.length} / ${runs.length} runs`, `${visible.length} / ${runs.length} 条运行`)}</span>
     </div>
+    <div className="archive-table-wrap">
     <table className="archive-table">
       <thead><tr>
-        {COLUMNS.map((column) => <th key={column.key}><button type="button" onClick={() => toggleSort(column.key)} aria-label={`Sort by ${column.label}`}>{column.label}{sort.key === column.key ? (sort.dir === 1 ? ' ↑' : ' ↓') : ''}</button></th>)}
-        <th>DEVICES</th><th>OPEN</th>
+        {COLUMNS.map((column) => <th key={column.key}><button type="button" onClick={() => toggleSort(column.key)} aria-label={l(`Sort by ${column.label}`, `按 ${columnLabel(column.key)} 排序`)}>{columnLabel(column.key)}{sort.key === column.key ? (sort.dir === 1 ? ' ↑' : ' ↓') : ''}</button></th>)}
+        <th>{l('RESULT', '结果')}</th><th>{l('DEVICES', '设备')}</th><th>{l('OPEN', '打开')}</th>
       </tr></thead>
       <tbody>{visible.map((run) => {
         const total = run.total_train_steps ?? 0
         const progress = total > 0 ? Math.min(100, run.last_step / total * 100) : run.status === 'succeeded' ? 100 : 0
+        const outcome = outcomeLabel(run, language)
+        const failedWithReason = Boolean(run.error_message?.trim())
         return <tr key={run.id}>
-          <td><span className={`status-marker ${run.status}`} />{run.status.replaceAll('_', ' ')}</td>
-          <td className="archive-name"><strong>{runLabel(run)}</strong>{run.parent_run_id ? <small> · resume {run.parent_run_id.slice(0, 6)}</small> : null}<small className="archive-id">{run.id.slice(0, 12)}</small></td>
-          <td><span className="archive-progress"><span className="bar"><i style={{ width: `${progress}%` }} /></span><small>{run.last_step.toLocaleString()}{total > 0 ? `/${total.toLocaleString()}` : ''} · ep {run.last_epoch}</small></span></td>
-          <td>{new Date(run.submitted_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
+          <td><span className={`status-marker ${run.status}`} />{statusLabel(run.status, language)}</td>
+          <td className="archive-name"><strong>{runLabel(run)}</strong>{run.parent_run_id ? <small>{l(` · resume ${run.parent_run_id.slice(0, 6)}`, ` · 续训 ${run.parent_run_id.slice(0, 6)}`)}</small> : null}<small className="archive-id">{run.id.slice(0, 12)}</small></td>
+          <td className="archive-result"><span className={`archive-result-text ${failedWithReason ? 'is-error' : ''}`} title={run.error_message ?? run.checkpoint_path ?? outcome}>{failedWithReason && <CircleAlert size={12} aria-hidden="true" />}<span>{outcome}</span></span></td>
+          <td><span className="archive-progress"><span className="bar"><i style={{ width: `${progress}%` }} /></span><small>{run.last_step.toLocaleString()}{total > 0 ? `/${total.toLocaleString()}` : ''}{l(` · ep ${run.last_epoch}`, ` · 第 ${run.last_epoch} 轮`)}</small></span></td>
+          <td>{new Date(run.submitted_at).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
           <td>{formatDuration(run.started_at, run.finished_at)}</td>
-          <td>{(run.devices ?? []).length ? (run.devices ?? []).join(', ') : 'cpu'}</td>
-          <td><button type="button" className="button subtle" aria-label={`Open ${runLabel(run)}`} onClick={() => onOpen(run.id)}><ChevronRight size={13} /> Open</button></td>
+          <td>{devicesLabel(run.devices)}</td>
+          <td><button type="button" className="button subtle" aria-label={l(`Open ${runLabel(run)}`, `打开 ${runLabel(run)}`)} onClick={() => onOpen(run.id)}><ChevronRight size={13} /> {l('Open', '打开')}</button></td>
         </tr>
       })}</tbody>
     </table>
-    {!visible.length && <div className="console-empty">no runs match the filters</div>}
+    </div>
+    {!visible.length && <div className="console-empty">{l('no runs match the filters', '没有符合筛选条件的运行')}</div>}
   </section>
 }

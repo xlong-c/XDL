@@ -7,6 +7,8 @@ import math
 import time
 from typing import Any, Callable, Dict, Mapping
 
+from xdl.trainer.records import Record
+
 from .base import Callback
 
 logger = logging.getLogger(__name__)
@@ -42,10 +44,32 @@ class DashboardCallback(Callback):
         self._sink_failed = False
 
     def setup(self, trainer: Any, core_module: Any, stage: str) -> None:
-        del core_module, stage
+        del stage
         is_main = getattr(trainer, "is_main_process", None)
         self._enabled = bool(is_main() if callable(is_main) else True)
         self._last_metric_emit = 0.0
+        bus = getattr(core_module, "record_bus", None)
+        if bus is not None and self._enabled:
+            bus.subscribe(self._consume)
+
+    def _consume(self, batch: Any) -> None:
+        """总线消费者: 把 train_step 记录按 step 聚合成 metrics 事件 (限频)."""
+        grouped: Dict[int, Dict[str, float]] = {}
+        epochs: Dict[int, int] = {}
+        for record in batch:
+            if record.kind != "train_step" or record.value is None:
+                continue
+            if record.step <= 0 or record.step % self.every_n_steps:
+                continue
+            grouped.setdefault(record.step, {})[record.tag] = record.value
+            epochs[record.step] = record.epoch
+        for step, metrics in grouped.items():
+            self._last_metric_emit = time.monotonic()
+            self._emit(
+                "metrics",
+                {"global_step": step, "epoch": epochs[step], "metrics": metrics},
+                reliable=False,
+            )
 
     def on_train_start(self, trainer: Any, core_module: Any) -> None:
         del core_module
@@ -66,43 +90,15 @@ class DashboardCallback(Callback):
             reliable=True,
         )
 
-    def on_train_batch_end(
-        self,
-        trainer: Any,
-        core_module: Any,
-        outputs: Any,
-        batch: Any,
-        batch_idx: int,
-        dataloader_idx: int = 0,
-    ) -> None:
-        del outputs, batch, batch_idx, dataloader_idx
-        step = int(trainer.global_step)
-        if step <= 0 or step % self.every_n_steps:
-            return
-        self._last_metric_emit = time.monotonic()
-        metrics = self._numeric_metrics(getattr(core_module, "current_metrics", {}))
-        self._emit(
-            "metrics",
-            {
-                "global_step": step,
-                "epoch": int(trainer.current_epoch),
-                "metrics": metrics,
-            },
-            reliable=False,
-        )
-
     def on_train_epoch_end(self, trainer: Any, core_module: Any) -> None:
-        self._emit(
-            "train_epoch_end",
-            {
-                "global_step": int(trainer.global_step),
-                "epoch": int(trainer.current_epoch),
-                "metrics": self._numeric_metrics(
-                    getattr(core_module, "last_epoch_avg", {})
-                ),
-            },
-            reliable=True,
-        )
+        metrics = self._numeric_metrics(getattr(core_module, "last_epoch_avg", {}))
+        payload = {
+            "global_step": int(trainer.global_step),
+            "epoch": int(trainer.current_epoch),
+            "metrics": metrics,
+        }
+        self._emit("train_epoch_end", payload, reliable=True)
+        self._publish_epoch(core_module, "train_epoch", payload)
 
     def on_validation_epoch_end(
         self,
@@ -114,17 +110,29 @@ class DashboardCallback(Callback):
         del outputs, kwargs
         if self._validation_configured(trainer) is False:
             return
-        self._emit(
-            "validation_epoch_end",
-            {
-                "global_step": int(trainer.global_step),
-                "epoch": int(trainer.current_epoch),
-                "metrics": self._numeric_metrics(
-                    getattr(core_module, "last_epoch_avg", {})
-                ),
-            },
-            reliable=True,
-        )
+        metrics = self._numeric_metrics(getattr(core_module, "last_epoch_avg", {}))
+        payload = {
+            "global_step": int(trainer.global_step),
+            "epoch": int(trainer.current_epoch),
+            "metrics": metrics,
+        }
+        self._emit("validation_epoch_end", payload, reliable=True)
+        self._publish_epoch(core_module, "val_epoch", payload)
+
+    def _publish_epoch(
+        self, core_module: Any, kind: str, payload: Dict[str, Any]
+    ) -> None:
+        bus = getattr(core_module, "record_bus", None)
+        if bus is not None:
+            bus.publish(
+                Record(
+                    kind=kind,
+                    step=payload["global_step"],
+                    epoch=payload["epoch"],
+                    payload=payload,
+                    reliable=True,
+                )
+            )
 
     def _validation_configured(self, trainer: Any) -> bool | None:
         if self.validation_configured is not None:

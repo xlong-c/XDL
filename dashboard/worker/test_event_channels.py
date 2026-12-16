@@ -79,3 +79,28 @@ def test_event_sink_emit_does_not_wait_for_slow_stream() -> None:
 
     assert elapsed < 0.1
     assert sink.dropped_metric_events > 0
+
+
+def test_sink_flushes_once_per_drain_batch() -> None:
+    class CountingStream:
+        def __init__(self) -> None:
+            self.flushes = 0
+            self.lines: list[str] = []
+
+        def write(self, value: str) -> int:
+            self.lines.extend(value.splitlines())
+            return len(value)
+
+        def flush(self) -> None:
+            self.flushes += 1
+
+    sink = EventSink()
+    stream = CountingStream()
+    writer = threading.Thread(target=sink.run, kwargs={"stream": stream})
+    writer.start()
+    for step in range(200):
+        sink.emit("metrics", {"global_step": step}, reliable=False)
+    sink.close()
+    writer.join(timeout=2)
+    assert len(stream.lines) == 200
+    assert stream.flushes < 200

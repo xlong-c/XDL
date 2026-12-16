@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { api, formatDuration, MetricPoint, MetricSnapshot, MetricTrend, Run } from './api'
-import { CHART_AXIS } from './run_colors'
+import { CHART_AXIS, CHART_FONT } from './run_colors'
 import { latestLoss } from './run_matrix'
+import { devicesLabel } from './run_archive'
 import type { Theme } from './theme'
+import { useI18n } from './i18n'
 
 export type OverlayEntry = { id: string; name: string; color: string; trends: MetricTrend[] }
 export type OverlaySeries = { label: string; color: string; dash?: number[]; points: boolean; values: (number | null)[] }
@@ -47,12 +49,15 @@ function runName(run: Run): string {
   return run.config?.name ?? run.config?.workflow_name ?? run.template_id
 }
 
-export function ComparePanel({ runs, colors, theme, onExit }: {
+export function ComparePanel({ runs, colors, theme, onExit, onOpenWorkspace, projectId }: {
   runs: Run[]
   colors: Record<string, string>
   theme: Theme
   onExit: () => void
+  onOpenWorkspace?: () => void
+  projectId?: string
 }) {
+  const { l } = useI18n()
   const [snapshots, setSnapshots] = useState<Record<string, MetricSnapshot>>({})
   const [align, setAlign] = useState<'step' | 'epoch'>('step')
   const [issue, setIssue] = useState('')
@@ -67,7 +72,7 @@ export function ComparePanel({ runs, colors, theme, onExit }: {
     setIssue('')
     Promise.all(runs.map(async (run) => {
       try {
-        return [run.id, await api.metrics(run.id, { view: 'overview' }, controller.signal)] as const
+        return [run.id, await api.metrics(run.id, { view: 'overview' }, controller.signal, projectId)] as const
       } catch (error) {
         if (!controller.signal.aborted) setIssue(error instanceof Error ? error.message : 'Unable to load comparison metrics')
         return null
@@ -102,8 +107,8 @@ export function ComparePanel({ runs, colors, theme, onExit }: {
       cursor: { drag: { x: true, y: false, setScale: true } },
       scales: { x: { time: false }, Loss: {} },
       axes: [
-        { stroke: CHART_AXIS[theme].stroke, grid: { stroke: CHART_AXIS[theme].grid } },
-        { scale: 'Loss', label: 'Loss', size: 49, labelSize: 16, stroke: CHART_AXIS[theme].stroke, grid: { stroke: CHART_AXIS[theme].grid } },
+        { stroke: CHART_AXIS[theme].stroke, grid: { stroke: CHART_AXIS[theme].grid }, font: CHART_FONT, labelFont: CHART_FONT },
+        { scale: 'Loss', label: 'Loss', size: 49, labelSize: 16, stroke: CHART_AXIS[theme].stroke, grid: { stroke: CHART_AXIS[theme].grid }, font: CHART_FONT, labelFont: CHART_FONT },
       ],
       series: [{ label: align === 'step' ? 'step' : 'epoch' }, ...latest.current.series.map((item): uPlot.Series => ({
         label: item.label, scale: 'Loss', stroke: item.color, width: item.points ? 1.2 : 1.6,
@@ -121,24 +126,25 @@ export function ComparePanel({ runs, colors, theme, onExit }: {
     plot.current?.setData([overlay.xs, ...overlay.series.map((item) => item.values)])
   }, [overlay])
 
-  return <section className="chart-panel compare-panel" aria-label="Run comparison">
+  return <section className="chart-panel compare-panel" aria-label={l('Run comparison', '运行对比')}>
     <div className="compare-head">
-      <div><div className="eyebrow">CROSS-RUN OVERLAY</div><h2>Comparing {runs.length} runs</h2></div>
+      <div><div className="eyebrow">{l('CROSS-RUN OVERLAY', '跨运行叠加对比')}</div><h2>{l(`Comparing ${runs.length} runs`, `正在对比 ${runs.length} 条运行`)}</h2></div>
       <div className="compare-tools">
-        <div className="metric-tabs" role="group" aria-label="Comparison axis">
-          <button type="button" aria-pressed={align === 'step'} onClick={() => setAlign('step')}>Step</button>
-          <button type="button" aria-pressed={align === 'epoch'} onClick={() => setAlign('epoch')}>Epoch</button>
+        <div className="metric-tabs" role="group" aria-label={l('Comparison axis', '对比坐标轴')}>
+          <button type="button" aria-pressed={align === 'step'} onClick={() => setAlign('step')}>{l('Step', '步数')}</button>
+          <button type="button" aria-pressed={align === 'epoch'} onClick={() => setAlign('epoch')}>{l('Epoch', '轮次')}</button>
         </div>
-        <button type="button" className="button subtle" onClick={() => setRefresh((value) => value + 1)}>Refresh</button>
-        <button type="button" className="button subtle" aria-label="Exit comparison" onClick={onExit}>Exit</button>
+        <button type="button" className="button subtle" onClick={() => setRefresh((value) => value + 1)}>{l('Refresh', '刷新')}</button>
+        {onOpenWorkspace && <button type="button" className="button subtle" aria-label={l('Open comparison workspace', '打开对比工作区')} onClick={onOpenWorkspace}>{l('Workspace', '对比工作区')}</button>}
+        <button type="button" className="button subtle" aria-label={l('Exit comparison', '退出对比')} onClick={onExit}>{l('Exit', '退出')}</button>
       </div>
     </div>
     {issue && <div className="metric-note" role="alert">{issue}</div>}
-    {loading && <div className="metric-note" role="status">Loading comparison…</div>}
-    {overlay.series.length ? <div className="chart-wrap" aria-label="Comparison chart" ref={target} />
-      : <div className="chart-empty"><span>{loading ? 'Loading comparison…' : 'No loss series in the selected runs'}</span></div>}
+    {loading && <div className="metric-note" role="status">{l('Loading comparison…', '正在加载对比…')}</div>}
+    {overlay.series.length ? <div className="chart-wrap" aria-label={l('Comparison chart', '对比图表')} ref={target} />
+      : <div className="chart-empty"><span>{loading ? l('Loading comparison…', '正在加载对比…') : l('No loss series in the selected runs', '所选运行中没有 loss 序列')}</span></div>}
     <table className="compare-table">
-      <thead><tr><th>RUN</th><th>GPUS</th><th>STEPS</th><th>DURATION</th><th>LATEST LOSS</th><th>BEST VAL LOSS</th><th>BEST VAL ACC</th></tr></thead>
+      <thead><tr><th>{l('RUN', '运行')}</th><th>{l('DEVICES', '设备')}</th><th>{l('STEPS', '步数')}</th><th>{l('DURATION', '耗时')}</th><th>{l('LATEST LOSS', '最新 LOSS')}</th><th>{l('BEST VAL LOSS', '最佳验证 LOSS')}</th><th>{l('BEST VAL ACC', '最佳验证准确率')}</th></tr></thead>
       <tbody>{runs.map((run) => {
         const snapshot = snapshots[run.id]
         const loss = latestLoss(snapshot)
@@ -146,7 +152,7 @@ export function ComparePanel({ runs, colors, theme, onExit }: {
         const valAcc = snapshot?.validation?.val_accuracy?.best
         return <tr key={run.id}>
           <td><i style={{ background: colors[run.id] }} />{runName(run)}</td>
-          <td>{(run.devices ?? []).length ? (run.devices ?? []).join(', ') : 'cpu'}</td>
+          <td>{devicesLabel(run.devices)}</td>
           <td>{run.last_step.toLocaleString()}</td>
           <td>{formatDuration(run.started_at, run.finished_at)}</td>
           <td>{loss == null ? '—' : loss.toFixed(3)}</td>

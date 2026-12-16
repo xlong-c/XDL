@@ -53,6 +53,53 @@ export type KindSpec = {
   targets: TargetSpec[]
 }
 
+export type AtomicTypeSpec = {
+  type: string
+  runtime_kind: string
+  version: number
+  implementation_kinds: string[]
+  field_sources: string[]
+  modes: string[]
+}
+
+const CANONICAL_TYPES: Record<string, string> = {
+  dataset: 'data.source',
+  transform: 'data.transform',
+  dataset_split: 'data.split',
+  collate: 'data.collate',
+  dataloader: 'data.batch',
+  model: 'model.construct',
+  loss: 'loss.construct',
+  optimizer: 'optim.construct',
+  scheduler: 'schedule.construct',
+  metric: 'metric.construct',
+  trainer: 'train.loop',
+  checkpoint: 'artifact.checkpoint',
+  callback: 'observe.callback',
+  sink: 'graph.sink',
+  BatchInput: 'batch.input',
+  Select: 'batch.select',
+  Forward: 'model.forward',
+  LossCall: 'loss.evaluate',
+  MetricCall: 'metric.evaluate',
+  WeightedSum: 'loss.combine',
+  StepOutput: 'train.output',
+}
+
+export function canonicalType(kind: string, index?: CatalogIndex): string {
+  const declared = index?.catalog.atomic_types.find((item) => item.runtime_kind === kind)?.type
+  return declared ?? CANONICAL_TYPES[kind] ?? `xdl.${kind}`
+}
+
+export function kindFromCanonicalType(type: string, index?: CatalogIndex): string | null {
+  const declared = index?.catalog.atomic_types.find((item) => item.type === type)?.runtime_kind
+  if (declared) return declared
+  const match = Object.entries(CANONICAL_TYPES).find(([, value]) => value === type)
+  if (match) return match[0]
+  if (type.startsWith('xdl.')) return type.slice(4)
+  return null
+}
+
 export type CatalogLimits = {
   max_nodes: number
   max_edges: number
@@ -69,6 +116,7 @@ export type NodeCatalog = {
   limits: CatalogLimits
   profiles: Record<string, string>
   port_types: Record<string, string>
+  atomic_types: AtomicTypeSpec[]
   kinds: KindSpec[]
   step_kinds?: KindSpec[]
 }
@@ -90,6 +138,7 @@ const KIND_COLORS: Record<string, string> = {
   metric: '#4a9b7a',
   trainer: '#5c83ad',
   checkpoint: '#718194',
+  callback: '#3c8187',
   identity: '#7a6f5c',
   compose: '#9b7f4a',
   merge: '#6b8f5c',
@@ -107,6 +156,7 @@ const KIND_ICONS: Record<string, string> = {
   metric: 'E',
   trainer: 'R',
   checkpoint: 'C',
+  callback: '♢',
   identity: 'I',
   compose: 'X',
   merge: 'G',

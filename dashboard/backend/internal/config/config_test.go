@@ -49,3 +49,21 @@ func TestLoopbackAddressSupportsIPv4AndIPv6(t *testing.T) {
 		t.Fatal("non-loopback address was accepted")
 	}
 }
+
+func TestAllowlistedRootsResolveAgainstProjectRoot(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"project_root":".","tb_roots":["./tb"],"data_roots":["./external"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.DataRoots) != 1 || cfg.DataRoots[0] != filepath.Join(root, "external") {
+		t.Fatalf("data_roots not resolved against project root: %v", cfg.DataRoots)
+	}
+	if len(cfg.TBRoots) != 1 || cfg.TBRoots[0] != filepath.Join(root, "tb") {
+		t.Fatalf("tb_roots not resolved against project root: %v", cfg.TBRoots)
+	}
+}

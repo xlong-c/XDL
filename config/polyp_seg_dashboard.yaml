@@ -1,0 +1,90 @@
+# Polyp 分割 dashboard 试用配置 (Kvasir-SEG 结构: images/ + masks/ 同名对齐).
+# 数据经 data/polyp 软链指向本机数据集 (data/ 整体忽略, 不入库).
+config_version: 1
+
+runtime:
+  device: "cpu"
+  experiment_name: "polyp_seg"
+  data_dir: "./data/polyp"
+  output_dir: "./others/polyp_seg"
+
+trainer:
+  max_epochs: 3
+  batch_size: 8
+
+task:
+  target: "xdl.trainer.example_tasks:UNetSegmentationTask"
+  params:
+    in_channels: 3
+    num_classes: 2
+    base_dim: 16
+    lr: 0.001
+
+dataloader_defaults:
+  batch_size: ${trainer.batch_size}
+  num_workers: 2
+  pin_memory: false
+
+train_dataset:
+  target: "registry:ImageMaskSidecarDataset"
+  params:
+    image_root: ${runtime.data_dir}/TrainDataset/images
+    mask_root: ${runtime.data_dir}/TrainDataset/masks
+    transform:
+      target: "registry:ImageMaskTransform"
+      params:
+        height: 192
+        width: 256
+        random_flip: true
+        normalize: false
+
+val_dataset:
+  target: "registry:ImageMaskSidecarDataset"
+  params:
+    image_root: ${runtime.data_dir}/TestDataset/Kvasir/images
+    mask_root: ${runtime.data_dir}/TestDataset/Kvasir/masks
+    transform:
+      target: "registry:ImageMaskTransform"
+      params:
+        height: 192
+        width: 256
+        random_flip: false
+        normalize: false
+
+train_dataloader:
+  dataset: ${train_dataset}
+  params:
+    shuffle: true
+    drop_last: false
+
+val_dataloader:
+  dataset: ${val_dataset}
+  params:
+    shuffle: false
+    drop_last: false
+
+logging:
+  log_dir: "./others/polyp_seg/logs"
+  enable_console: true
+  enable_tensorboard: false
+  enable_wandb: false
+
+callbacks:
+  - target: "xdl.callbacks:PreviewCallback"
+    params:
+      output_dir: ${runtime.output_dir}/previews
+      every_n_train_steps: 60
+      first_val_batch_only: true
+  - target: "xdl.callbacks:TensorBoardCallback"
+    params:
+      log_dir: "./others/polyp_seg/tb"
+      experiment_name: ${runtime.experiment_name}
+      log_frequency: 4
+
+checkpoint:
+  dirpath: ${runtime.output_dir}/checkpoints
+  save_last: false
+  save_top_k: 1
+  monitor: "val_DiceCoefficient"
+  mode: "max"
+  every_n_epochs: 1

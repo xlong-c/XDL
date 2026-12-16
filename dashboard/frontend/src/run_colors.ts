@@ -11,6 +11,8 @@ export const CHART_AXIS: Record<Theme, { stroke: string; grid: string }> = {
   dark: { stroke: '#9aa4b2', grid: '#262d37' },
 }
 
+export const CHART_FONT = '11px "Cascadia Mono", Consolas, monospace'
+
 /** 按 active run 顺序取色, 越界回绕, 负索引安全. */
 export function runColor(index: number, theme: Theme): string {
   const palette = RUN_PALETTE[theme]

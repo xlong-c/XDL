@@ -1,4 +1,5 @@
 import type { DashboardEvent, MetricPoint, MetricSample, MetricSeries, MetricSnapshot, MetricTrend, SampleKind } from './api'
+import type { Language } from './i18n'
 
 export const RECENT_STEPS = 2000
 export const SERIES_LIMIT = 8
@@ -95,7 +96,15 @@ export function metricTrends(samples: MetricSample[], series: MetricSeries[]): M
   }))
 }
 
-export function validationStatus(snapshot: MetricSnapshot): string {
+export function validationStatus(snapshot: MetricSnapshot, language: Language = 'en'): string {
+  if (language === 'zh') {
+    if (snapshot.last_validation?.sample_kind === 'legacy') return '历史验证 · 配置未知'
+    if (snapshot.last_validation) return Object.keys(snapshot.last_validation.metrics).length
+      ? '已记录验证结果' : '验证已完成，但没有标量指标'
+    if (snapshot.validation_configured === false) return '未配置验证'
+    if (snapshot.validation_configured === true) return '等待首次验证'
+    return '验证配置未知'
+  }
   if (snapshot.last_validation?.sample_kind === 'legacy') return 'Historical validation · configuration unknown'
   if (snapshot.last_validation) return Object.keys(snapshot.last_validation.metrics).length
     ? 'Validation recorded' : 'Validation completed without scalar metrics'

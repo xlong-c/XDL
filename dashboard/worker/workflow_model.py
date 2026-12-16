@@ -49,7 +49,10 @@ class LoadedSnapshot:
 
 
 def load_workflow_file(
-    path: str | Path, *, expected_hash: Optional[str] = None
+    path: str | Path,
+    *,
+    expected_hash: Optional[str] = None,
+    catalog_path: Optional[str] = None,
 ) -> LoadedSnapshot:
     """读取快照文件, 校验结构与可选哈希.
 
@@ -72,7 +75,7 @@ def load_workflow_file(
         ) from exc
     if not isinstance(payload, Mapping):
         raise SnapshotIntegrityError("workflow snapshot must be a JSON object")
-    issues = validate_structure(payload)
+    issues = validate_structure(payload, catalog_path=catalog_path)
     if has_errors(issues):
         raise SnapshotIntegrityError(
             "workflow snapshot failed structural validation: "
@@ -83,7 +86,7 @@ def load_workflow_file(
         raw=raw,
         digest=digest,
         payload=payload,
-        snapshot=parse_snapshot(payload),
+        snapshot=parse_snapshot(payload, catalog_path=catalog_path),
     )
 
 
