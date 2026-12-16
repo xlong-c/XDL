@@ -19,7 +19,7 @@ CONFIG_SCHEMA_VERSION = 1
 class RuntimeConfig:
     """运行时配置."""
 
-    device: str = "cuda"
+    device: str = "auto"
     seed: int = 42
     data_dir: str = "./data"
     output_dir: str = "./others"

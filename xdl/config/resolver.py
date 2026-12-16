@@ -21,7 +21,7 @@ def register_default_resolvers() -> None:
     if not OmegaConf.has_resolver("xdl.join_path"):
         OmegaConf.register_new_resolver(
             "xdl.join_path",
-            lambda *parts: str(Path(*[str(part) for part in parts])),
+            lambda *parts: Path(*[str(part) for part in parts]).as_posix(),
         )
 
     if not OmegaConf.has_resolver("xdl.abspath"):
@@ -124,7 +124,7 @@ def merge_with_schema(
 
     try:
         merged_cfg = OmegaConf.merge(base_cfg, raw_cfg)
-    except OmegaConfBaseException as exc:
+    except (OmegaConfBaseException, TypeError) as exc:
         raise ConfigValidationError(
             f"Failed to merge config with schema: {exc}"
         ) from exc

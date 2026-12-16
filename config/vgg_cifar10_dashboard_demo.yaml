@@ -4,7 +4,7 @@
 config_version: 1
 
 runtime:
-  device: "cuda"
+  device: "auto"
   data_dir: "./data"
   experiment_name: "vgg16_cifar10_dashboard_demo"
   output_dir: "./others"
@@ -111,6 +111,6 @@ checkpoint:
   dirpath: "./others"
   save_last: true
   save_top_k: 1
-  monitor: "Accuracy"
+  monitor: "val_Accuracy"
   mode: "max"
   every_n_epochs: 1

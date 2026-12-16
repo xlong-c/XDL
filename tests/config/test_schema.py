@@ -14,7 +14,7 @@ def test_can_create_structured_schema() -> None:
     cfg = create_structured_config()
 
     assert cfg.config_version == CONFIG_SCHEMA_VERSION
-    assert cfg.runtime.device == "cuda"
+    assert cfg.runtime.device == "auto"
     assert cfg.runtime.data_dir == "./data"
     assert isinstance(ConfigSchemaV1(), ConfigSchemaV1)
 

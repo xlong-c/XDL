@@ -230,10 +230,26 @@ class SystemStatsCallback(Callback):
         try:
             import torch
 
-            if torch.cuda.is_available():
-                for i in range(torch.cuda.device_count()):
-                    mem = torch.cuda.memory_allocated(i) / 1024**3
+            device = getattr(trainer, "device", None)
+            device_type = getattr(device, "type", None)
+            if device_type is None and isinstance(device, str):
+                device_type = device.split(":", 1)[0].lower()
+            if device_type == "xpu":
+                candidates = [getattr(torch, "xpu", None)]
+            elif device_type == "cuda":
+                candidates = [getattr(torch, "cuda", None)]
+            else:
+                candidates = [getattr(torch, "cuda", None), getattr(torch, "xpu", None)]
+            for backend in candidates:
+                is_available = getattr(backend, "is_available", None)
+                if backend is None or not callable(is_available):
+                    continue
+                if not is_available():
+                    continue
+                for i in range(backend.device_count()):
+                    mem = backend.memory_allocated(i) / 1024**3
                     stats[f"gpu{i}_mem_gb"] = mem
+                break
         except Exception:
             pass
 

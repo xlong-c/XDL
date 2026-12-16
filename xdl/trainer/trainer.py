@@ -33,6 +33,7 @@ from xdl.trainer.trainer_state import TrainerState
 from xdl.config.accelerate_config import FSDPConfig, build_fsdp_plugin
 from xdl.errors import TrainingError
 from xdl.utils.memory import global_grad_norm
+from xdl.utils.tools import get_auto_device
 
 from .core_model import CoreModel
 from .control import TrainerControl
@@ -90,7 +91,9 @@ class Trainer:
 
     Args:
         max_epochs: 最大训练轮数
-        device: 使用的设备 ('cpu', 'cuda', 'cuda:0', 'cuda:1', etc.) when not using Accelerate, otherwise follows Accelerate config
+        device: 使用的设备 ('auto', 'cpu', 'cuda', 'cuda:0', 'xpu', 'xpu:0' 等);
+            为 None 或 'auto' 时按 CUDA -> XPU -> CPU 自动选择.
+            使用 Accelerate 时遵循 Accelerate 配置.
         precision: 混合精度训练 (None, '16', 'bf16', '32')
         gradient_accumulation_steps: 梯度累积步数
         grad_clip_max_norm: 梯度裁剪最大范数
@@ -107,7 +110,7 @@ class Trainer:
     def __init__(
         self,
         max_epochs: int = 10,
-        device: Optional[str] = None,  # auto, cuda, cpu
+        device: Optional[str] = None,  # auto, cuda, xpu, cpu
         precision: Optional[str] = None,
         gradient_accumulation_steps: int = 1,
         grad_clip_max_norm: Optional[float] = None,
@@ -230,6 +233,7 @@ class Trainer:
         ckpt_cfg = setup.checkpoint
 
         trainer.setup_logger(
+            experiment_name=runtime_cfg.experiment_name,
             log_dir=log_cfg.log_dir,
             checkpoint_dir=ckpt_cfg.dirpath or "./others/checkpoints",
             monitor=ckpt_cfg.monitor,
@@ -265,14 +269,10 @@ class Trainer:
 
     def _get_device_from_spec(self) -> torch.device:
         """根据 device_spec 选择设备 - 直接使用用户提供的设备规格, 让PyTorch处理错误"""
+        if self.device_spec is None or str(self.device_spec).strip().lower() == "auto":
+            return get_auto_device()
         # 如果用户指定了具体设备, 直接使用, 让PyTorch处理错误
-        if self.device_spec is not None:
-            return torch.device(self.device_spec)
-        # 如果用户没有指定设备或指定为"auto", 使用cuda如果可用, 否则cpu
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        else:
-            return torch.device("cpu")
+        return torch.device(self.device_spec)
 
     def setup_logger(
         self,
@@ -588,7 +588,7 @@ class Trainer:
             if resume_batch == 0 or resume_batch >= self.steps_per_epoch:
                 start_epoch += 1
                 resume_batch = 0
-        model._resume_batch_in_epoch = resume_batch
+        setattr(model, "_resume_batch_in_epoch", resume_batch)
         self.state.global_step = self.global_step
 
         # 训练循环 (现在 epoch 指向的是虚拟 epoch)
@@ -695,7 +695,7 @@ class Trainer:
         if resume_batch:
             for _ in range(resume_batch):
                 next(self._train_iterator)
-            model._resume_batch_in_epoch = 0
+            setattr(model, "_resume_batch_in_epoch", 0)
 
         completed_batches = 0
         for step in range(resume_batch, resume_batch + num_steps):

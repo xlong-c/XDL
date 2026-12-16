@@ -44,11 +44,11 @@ def activation_offload_context(
     min_bytes: int = 32 << 20,
     pinned: bool = True,
 ) -> Iterator[None]:
-    """把反向用的大 CUDA 激活张量临时卸载到 CPU 的上下文管理器.
+    """把反向用的大设备激活张量临时卸载到 CPU 的上下文管理器.
 
     Args:
-        min_bytes: 超过该字节数的 CUDA 张量才卸载; 小张量 (mask/freqs_cis 等)
-            留在 GPU, 避免 CPU 往返改变 stride 后触发算子的对齐检查.
+        min_bytes: 超过该字节数的 CUDA/XPU 张量才卸载; 小张量 (mask/freqs_cis
+            等) 留在设备, 避免 CPU 往返改变 stride 后触发算子的对齐检查.
         pinned: 是否使用 pinned CPU 内存.
 
     卸载使用同步 D2H/H2D 拷贝: 非阻塞拷贝配合 Python GC 存在竞态窗口,
@@ -65,7 +65,7 @@ def activation_offload_context(
     def pack(tensor: Any) -> Any:
         if (
             isinstance(tensor, torch.Tensor)
-            and tensor.device.type == "cuda"
+            and tensor.device.type in ("cuda", "xpu")
             and tensor.numel() * tensor.element_size() >= min_bytes
         ):
             cpu_copy = torch.empty_like(

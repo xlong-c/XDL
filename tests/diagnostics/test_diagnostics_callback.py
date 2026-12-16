@@ -232,6 +232,43 @@ def test_reserved_memory_sawtooth_via_callback(
     assert tracker.summary().sawtooth_count >= 1
 
 
+def test_reserved_memory_sawtooth_on_xpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "xdl.diagnostics.gpu_sampler.GpuSampler",
+        FakeSampler,
+    )
+    reserved = {"value": 100 * 1024 * 1024}
+
+    class FakeXpu:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def memory_reserved() -> int:
+            return reserved["value"]
+
+    monkeypatch.setattr(torch, "xpu", FakeXpu())
+
+    callback = DiagnosticsCallback(report_dir=str(tmp_path / "diag"), deep_dive=False)
+    trainer = FakeTrainer()
+    trainer.device = "xpu"
+    core_module = FakeCoreModule()
+    callback.on_train_start(trainer, core_module)
+
+    tracker = callback._memory_tracker
+    assert tracker is not None
+    reserved["value"] = 200 * 1024 * 1024
+    _run_steps(callback, trainer, core_module, n=1)
+    reserved["value"] = 50 * 1024 * 1024
+    _run_steps(callback, trainer, core_module, n=1)
+    callback.on_train_end(trainer, core_module)
+
+    assert tracker.summary().sawtooth_count >= 1
+
+
 def test_skips_deep_dive_when_profiler_callback_present(tmp_path: Path) -> None:
     class TorchProfilerCallback:
         pass

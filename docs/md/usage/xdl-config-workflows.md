@@ -34,6 +34,60 @@ YAML
   -> TrainSetupModel / Trainer.from_setup()
 ```
 
+## 设备配置与 Intel XPU
+
+`runtime.device` 直接决定配置训练使用的设备:
+
+- `"auto"`: 按 `CUDA -> XPU -> CPU` 自动选择, 项目内置训练配置默认使用 `auto`.
+- `"xpu"` / `"xpu:0"`: 显式使用 Intel GPU, 设备规格交给 PyTorch 校验.
+- `"cpu"` / `"cuda:0"` 等: 继续使用原有的显式设备语义.
+
+调用 `setup_from_yaml(path, device="xpu")` 可以覆盖 YAML 中的 `runtime.device`;
+不传 `device` 时使用 YAML 配置. 只要安装的是官方 XPU wheel 且
+`torch.xpu.is_available()` 为 True, 配置构建, 模型迁移, batch 迁移, 优化器更新,
+日志和 checkpoint 都在同一个训练循环内完成, 不需要为 XPU 另写训练入口.
+
+```python
+from xdl.config import setup_from_yaml
+from xdl.trainer import Trainer
+
+setup = setup_from_yaml("config/vgg_cifar10.yaml")
+trainer = Trainer.from_setup(setup)
+assert trainer.device.type == "xpu"  # 仅 Intel XPU 且无 CUDA 的主机
+
+model = setup.create_model()
+trainer.fit(model, setup.train_loader, setup.val_loader)
+```
+
+配置模型的训练语义:
+
+- `TrainSetupModel.training_step()` 复用 `manual_optimization_step()`, 因此
+  `trainer.gradient_accumulation_steps` 和 `trainer.grad_clip_max_norm` 对配置训练生效.
+- 配置中的 scheduler 在每个训练 epoch 结束时步进一次. `MultiStepLR.milestones`
+  使用 epoch 计数, 不是 batch 计数.
+- 指标名为 `train_loss`, `train_<MetricClass>` 和 `val_loss`, `val_<MetricClass>`;
+  `checkpoint.monitor` 必须与实际验证指标同名, 例如 `val_Accuracy`.
+- `logging.enable_tensorboard: true` 需要安装 `tensorboard`. 未安装时项目会显式告警并跳过
+  TensorBoard 写入, 不中断训练.
+
+## CIFAR-10 XPU 验证
+
+`config/vgg_cifar10.yaml` 是完整的 CIFAR-10 配置. 首次运行会将数据下载到
+`runtime.data_dir` 下的 `data/` 目录. 在仅安装 XPU wheel 的 Intel Arc 主机上:
+
+```python
+from xdl.config import setup_from_yaml
+from xdl.trainer import Trainer
+
+setup = setup_from_yaml("config/vgg_cifar10.yaml")
+trainer = Trainer.from_setup(setup)
+model = setup.create_model()
+trainer.fit(model, setup.train_loader, setup.val_loader)
+```
+
+仓库自动化用例 `tests/config/test_xpu_config.py` 覆盖 `auto` 与显式 `xpu` 两条配置路径,
+以及 scheduler, metric 和 `val_Accuracy` checkpoint. 没有 XPU 的环境会自动跳过该用例.
+
 ## `target + params`
 
 配置主链路遵循:

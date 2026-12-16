@@ -73,11 +73,15 @@ from xdl.trainer import CoreModel, Trainer, TrainSetupModel
 ```python
 from xdl.trainer import CoreModel, Trainer
 
-trainer = Trainer(max_epochs=10, device="cuda", gradient_accumulation_steps=4)
+trainer = Trainer(max_epochs=10, device="auto", gradient_accumulation_steps=4)
 # 在 model.configure_optimizers() 内部可直接通过 self.trainer 拿到步数:
 # total_steps = self.trainer.total_optimizer_steps (即微步数 // accumulation_steps)
 trainer.fit(model, train_loader, val_loader)
 ```
+
+`device=None` 或 `device="auto"` 按 `CUDA -> XPU -> CPU` 自动选择设备,
+也可以显式传 `device="xpu"` / `device="xpu:0"`. 使用 Accelerate 时设备由
+Accelerate 配置决定.
 
 ### `TBSMCoreModel`
 
@@ -111,7 +115,7 @@ model = TBSMCoreModel(
     gen_lr=1e-5,
     t_sampling=[],  # uniform time; use [1.0] for pure-noise input
 )
-Trainer(max_epochs=100, device="cuda").fit(model, train_loader, val_loader)
+Trainer(max_epochs=100, device="auto").fit(model, train_loader, val_loader)
 samples = model.sample(noise, labels)
 ```
 
@@ -249,7 +253,7 @@ trainer = Trainer(
 ```
 
 `ActivationOffloadCallback` 用 `saved_tensors_hooks` 包住每个训练步, 只搬运
-超过阈值的 CUDA 张量, 小张量留在 GPU 避免 stride/对齐语义被破坏; 卸载使用
+超过阈值的 CUDA/XPU 张量, 小张量留在设备避免 stride/对齐语义被破坏; 卸载使用
 同步拷贝, 避免非阻塞 D2H/H2D 的竞态. 训练步异常时回调通过 `on_exception`
 自动清理上下文.
 

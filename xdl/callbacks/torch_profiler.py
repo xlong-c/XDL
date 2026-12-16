@@ -33,6 +33,7 @@ class TorchProfilerCallback(Callback):
         with_flops: bool = False,
         with_modules: bool = False,
         use_cuda: bool = True,
+        use_xpu: bool = True,
         worker_name: Optional[str] = None,
         enabled: bool = True,
         priority: int = 999,
@@ -51,6 +52,7 @@ class TorchProfilerCallback(Callback):
         self.with_flops = with_flops
         self.with_modules = with_modules
         self.use_cuda = use_cuda
+        self.use_xpu = use_xpu
         self.worker_name = worker_name
         self.enabled = enabled
         self.on_trace_ready = on_trace_ready
@@ -160,14 +162,18 @@ class TorchProfilerCallback(Callback):
 
     def _build_activities(self, torch: Any) -> List[Any]:
         activities = [torch.profiler.ProfilerActivity.CPU]
-        cuda_available = bool(
-            self.use_cuda
-            and hasattr(torch, "cuda")
-            and callable(getattr(torch.cuda, "is_available", None))
-            and torch.cuda.is_available()
+        accelerators = (
+            (self.use_cuda, "cuda", "CUDA"),
+            (self.use_xpu, "xpu", "XPU"),
         )
-        if cuda_available:
-            activities.append(torch.profiler.ProfilerActivity.CUDA)
+        for enabled, module_name, activity_name in accelerators:
+            if not enabled:
+                continue
+            module = getattr(torch, module_name, None)
+            is_available = getattr(module, "is_available", None)
+            activity = getattr(torch.profiler.ProfilerActivity, activity_name, None)
+            if callable(is_available) and is_available() and activity is not None:
+                activities.append(activity)
         return activities
 
     def _stop_profiler(self) -> None:

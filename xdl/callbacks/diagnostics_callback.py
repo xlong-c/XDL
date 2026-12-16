@@ -260,7 +260,7 @@ class DiagnosticsCallback(Callback):
         del batch_idx
         step = int(getattr(trainer, "global_step", 0) or 0)
 
-        self._sample_reserved_memory(step)
+        self._sample_reserved_memory(step, trainer)
 
         if self._deep_dive is not None and self._deep_dive.active():
             self._deep_dive.step()
@@ -268,16 +268,33 @@ class DiagnosticsCallback(Callback):
         if step % max(1, self.window) == 0:
             self._maybe_start_deep_dive(step)
 
-    def _sample_reserved_memory(self, step: int) -> None:
+    def _sample_reserved_memory(
+        self, step: int, trainer: Optional["Trainer"] = None
+    ) -> None:
         tracker = self._memory_tracker
         if tracker is None:
             return
         try:
             import torch
 
-            if not torch.cuda.is_available():
+            device = getattr(trainer, "device", None) if trainer is not None else None
+            device_type = getattr(device, "type", None)
+            if device_type is None and isinstance(device, str):
+                device_type = device.split(":", 1)[0].lower()
+            if device_type == "xpu":
+                candidates = [getattr(torch, "xpu", None)]
+            elif device_type == "cuda":
+                candidates = [getattr(torch, "cuda", None)]
+            else:
+                candidates = [getattr(torch, "cuda", None), getattr(torch, "xpu", None)]
+            for backend in candidates:
+                is_available = getattr(backend, "is_available", None)
+                if backend is None or not callable(is_available):
+                    continue
+                if not is_available():
+                    continue
+                tracker.observe(int(backend.memory_reserved()), step=step)
                 return
-            tracker.observe(int(torch.cuda.memory_reserved()), step=step)
         except Exception as exc:  # pragma: no cover - backend dependent
             logger.debug("Reserved memory sample failed: %s", exc)
 

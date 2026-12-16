@@ -1,5 +1,6 @@
 """xdl.utils.memory 工具函数测试."""
 
+import pytest
 import torch
 
 from xdl.utils.memory import (
@@ -46,6 +47,23 @@ def test_activation_offload_context_keeps_cpu_tensors_untouched() -> None:
     tensor = torch.randn(4, 4)
     with activation_offload_context(min_bytes=1):
         assert tensor.device.type == "cpu"
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
+    reason="Intel XPU not available",
+)
+def test_activation_offload_context_round_trip_on_xpu() -> None:
+    x = torch.randn(64, 64, device="xpu", requires_grad=True)
+
+    with activation_offload_context(min_bytes=1, pinned=True):
+        y = (x * x).sum()
+    y.backward()
+    torch.xpu.synchronize()
+
+    expected = 2 * x.detach().cpu()
+    assert x.grad is not None
+    assert torch.allclose(x.grad.cpu(), expected)
 
 
 def test_global_grad_norm_computes_finite_norm() -> None:

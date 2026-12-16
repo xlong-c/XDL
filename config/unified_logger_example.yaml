@@ -86,6 +86,6 @@ checkpoint:
   dirpath: "./others"
   save_last: true
   save_top_k: 3
-  monitor: "val_accuracy"
+  monitor: "val_Accuracy"
   mode: "max"
   every_n_epochs: 1

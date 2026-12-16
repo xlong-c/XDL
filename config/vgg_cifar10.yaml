@@ -3,7 +3,7 @@
 config_version: 1
 
 runtime:
-  device: "cuda"
+  device: "auto"
   data_dir: "./data"
   experiment_name: "vgg16_cifar10"
   output_dir: "./others"
@@ -74,12 +74,14 @@ train_dataloader:
   params:
     shuffle: true
     drop_last: true
+    persistent_workers: true
 
 val_dataloader:
   dataset: ${val_dataset}
   params:
     shuffle: false
     drop_last: false
+    persistent_workers: true
 
 optimization:
   optimizer:
@@ -115,6 +117,6 @@ checkpoint:
   dirpath: "./others"
   save_last: true
   save_top_k: 3
-  monitor: "Accuracy"
+  monitor: "val_Accuracy"
   mode: "max"
   every_n_epochs: 1

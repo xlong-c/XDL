@@ -385,11 +385,23 @@ def test_official_unified_logger_example_builds() -> None:
     assert type(setup.scheduler).__name__ == "StepLR"
     assert type(setup.loss_fn).__name__ == "CrossEntropyLoss"
     assert setup.train_loader is not None
+    assert setup.checkpoint.monitor == "val_Accuracy"
+
+    trainer = Trainer.from_setup(setup)
+    tensorboard_callbacks = [
+        callback
+        for callback in trainer.callbacks
+        if type(callback).__name__ == "TensorBoardCallback"
+    ]
+    assert len(tensorboard_callbacks) == 1
+    assert tensorboard_callbacks[0].experiment_name == setup.runtime.experiment_name
 
 
 def test_official_vgg_config_matches_schema_and_model_definition() -> None:
     cfg = load_config_with_schema("config/vgg_cifar100.yaml", resolve=True)
 
+    assert cfg.runtime.device == "auto"
+    assert cfg.checkpoint.monitor == "val_Accuracy"
     assert cfg.model.target == "registry:vgg16_bn"
     assert cfg.trainer.max_epochs == 100
     assert cfg.train_dataset.target == "torchvision.datasets:CIFAR100"

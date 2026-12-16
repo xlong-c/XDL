@@ -63,6 +63,11 @@ case $MODE in
         python3 -m pip install torch torchvision --extra-index-url https://download.pytorch.org/whl/cpu
         python3 -m pip install -e ".[all]"
         ;;
+    "xpu")
+        log "正在安装针对 Intel XPU 的依赖..."
+        python3 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/xpu
+        python3 -m pip install -e ".[dev,safetensors]"
+        ;;
     "dev")
         log "正在安装开发环境依赖..."
         python3 -m pip install -e ".[all,dev]"

@@ -1,10 +1,22 @@
 import random
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 import torch
 import yaml
 from torch import nn
+
+
+def get_auto_device() -> torch.device:
+    """选择默认训练设备: 优先 CUDA, 其次 XPU, 最后回退 CPU."""
+
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    xpu = getattr(torch, "xpu", None)
+    is_available = getattr(xpu, "is_available", None)
+    if callable(is_available) and is_available():
+        return torch.device("xpu")
+    return torch.device("cpu")
 
 
 def path_win2wsl(win_path: str) -> str:
@@ -23,7 +35,8 @@ def resolve_dtype(dtype_name: str, device_name: str) -> torch.dtype:
 
     name = dtype_name.lower()
     if name in ("auto", "default"):
-        return torch.bfloat16 if device_name.startswith("cuda") else torch.float32
+        device_type = device_name.split(":", 1)[0].lower()
+        return torch.bfloat16 if device_type in ("cuda", "xpu") else torch.float32
     mapping = {
         "fp32": torch.float32,
         "float32": torch.float32,
@@ -44,6 +57,45 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    xpu = getattr(torch, "xpu", None)
+    is_available = getattr(xpu, "is_available", None)
+    if xpu is not None and callable(is_available) and is_available():
+        xpu.manual_seed_all(seed)
+
+
+def get_device_rng_state(device: torch.device) -> torch.Tensor:
+    """读取指定设备的 PyTorch RNG 状态."""
+
+    if device.type == "cuda":
+        return torch.cuda.get_rng_state(device)
+    if device.type == "xpu":
+        xpu = getattr(torch, "xpu", None)
+        get_state = getattr(xpu, "get_rng_state", None)
+        if not callable(get_state):
+            raise RuntimeError("当前 PyTorch 不支持 XPU RNG 状态")
+        return cast(torch.Tensor, get_state(device))
+    if device.type == "cpu":
+        return torch.get_rng_state()
+    raise ValueError(f"不支持的 RNG 设备类型: {device.type}")
+
+
+def set_device_rng_state(device: torch.device, rng_state: torch.Tensor) -> None:
+    """恢复指定设备的 PyTorch RNG 状态."""
+
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(rng_state, device)
+        return
+    if device.type == "xpu":
+        xpu = getattr(torch, "xpu", None)
+        set_state = getattr(xpu, "set_rng_state", None)
+        if not callable(set_state):
+            raise RuntimeError("当前 PyTorch 不支持 XPU RNG 状态")
+        set_state(rng_state, device)
+        return
+    if device.type == "cpu":
+        torch.set_rng_state(rng_state)
+        return
+    raise ValueError(f"不支持的 RNG 设备类型: {device.type}")
 
 
 def save_yaml(payload: Mapping[str, Any], path: Path) -> None:

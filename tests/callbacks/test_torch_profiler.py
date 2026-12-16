@@ -30,6 +30,7 @@ class FakeProfilerNamespace:
     class ProfilerActivity:
         CPU = "cpu"
         CUDA = "cuda"
+        XPU = "xpu"
 
     def __init__(self) -> None:
         self.schedules: List[Dict[str, int]] = []
@@ -54,6 +55,12 @@ class FakeProfilerNamespace:
 
 
 class FakeCuda:
+    @staticmethod
+    def is_available() -> bool:
+        return True
+
+
+class FakeXpu:
     @staticmethod
     def is_available() -> bool:
         return True
@@ -110,6 +117,27 @@ def test_torch_profiler_callback_skips_cuda_when_unavailable(
     callback.on_train_end(trainer=object(), core_module=object())
 
     assert profiler.instances[0].config["activities"] == ["cpu"]
+
+
+def test_torch_profiler_callback_includes_xpu_when_available(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    profiler = FakeProfilerNamespace()
+    fake_torch = types.SimpleNamespace(
+        profiler=profiler,
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        xpu=FakeXpu(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    callback = TorchProfilerCallback(
+        log_dir=str(tmp_path),
+        use_xpu=True,
+    )
+    callback.on_train_start(trainer=object(), core_module=object())
+    callback.on_train_end(trainer=object(), core_module=object())
+
+    assert profiler.instances[0].config["activities"] == ["cpu", "xpu"]
 
 
 def test_torch_profiler_callback_validates_schedule() -> None:

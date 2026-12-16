@@ -11,6 +11,7 @@ from typing import List, Callable, Union, Literal
 import numpy as np
 from torch import nn
 from xdl.utils.weight import update_ema
+from xdl.utils.tools import get_device_rng_state, set_device_rng_state
 
 
 class TwinFlow(torch.nn.Module):
@@ -211,9 +212,9 @@ class TwinFlow(torch.nn.Module):
         c: List[torch.Tensor],
         e: List[torch.Tensor],
     ):
-        torch.cuda.set_rng_state(rng_state)
+        set_device_rng_state(x_t.device, rng_state)
         refer_x, refer_z, refer_v, _ = self.forward(model, x_t, t, tt, **dict(c=e))
-        torch.cuda.set_rng_state(rng_state)
+        set_device_rng_state(x_t.device, rng_state)
         predc_x, predc_z, predc_v, _ = self.forward(model, x_t, t, tt, **dict(c=c))
         return refer_x, refer_z, refer_v, predc_x, predc_z, predc_v
 
@@ -248,7 +249,7 @@ class TwinFlow(torch.nn.Module):
         pred = 0
         ts = [t * (1 - i / (N)) + tt * (i / (N)) for i in range(N + 1)]
         for t_c, t_n in zip(ts[:-1], ts[1:]):
-            torch.cuda.set_rng_state(rng_state)
+            set_device_rng_state(x_t.device, rng_state)
             hx, hz, F_c, _ = self.forward(model, x_t, t_c, t_n, **dict(c=c))
             x_t = self.alpha_in(t_n) * hz + self.gamma_in(t_n) * hx
             pred = pred + F_c * (t_c - t_n)
@@ -355,7 +356,8 @@ class TwinFlow(torch.nn.Module):
         with torch.no_grad():
             x_t, t, tt, c, e, target, sample_masks = self.prepare_inputs(model, x, c, e)
 
-        loss, rng_state = 0, torch.cuda.get_rng_state()
+        loss = 0
+        rng_state = get_device_rng_state(x_t.device)
         x_wc_t, z_wc_t, F_th_t, den_t = self.forward(model, x_t, t, tt, **dict(c=c))
 
         # Start update the state of ema model

@@ -4,10 +4,10 @@ The recorder watches aggregate diagnostics signals and, once a trigger has
 persisted for ``consecutive_required`` evaluations, captures a short
 ``torch.profiler`` window. The chrome trace is exported as
 ``deep_dive_<step>.json.gz`` under ``out_dir`` and a compact summary is derived
-from ``key_averages()`` (top CUDA kernels plus explicit sync-source counts).
+from ``key_averages()`` (top accelerator kernels plus explicit sync-source counts).
 
-Everything degrades gracefully: if ``torch.profiler`` is missing or CUDA is
-unavailable the recorder reports ``active() == False`` and never raises.
+Everything degrades gracefully: if ``torch.profiler`` is missing or accelerator
+profiling is unavailable the recorder still records CPU activity and never raises.
 """
 
 from __future__ import annotations
@@ -119,8 +119,12 @@ class DeepDiveRecorder:
             return
         try:
             activities = [torch.profiler.ProfilerActivity.CPU]
-            if getattr(torch.cuda, "is_available", lambda: False)():
-                activities.append(torch.profiler.ProfilerActivity.CUDA)
+            for module_name, activity_name in (("cuda", "CUDA"), ("xpu", "XPU")):
+                module = getattr(torch, module_name, None)
+                is_available = getattr(module, "is_available", None)
+                activity = getattr(torch.profiler.ProfilerActivity, activity_name, None)
+                if callable(is_available) and is_available() and activity is not None:
+                    activities.append(activity)
             schedule = torch.profiler.schedule(
                 wait=self.wait,
                 warmup=self.warmup,

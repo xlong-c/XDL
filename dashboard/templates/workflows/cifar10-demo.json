@@ -10,7 +10,7 @@
       "params": {
         "save_last": true,
         "save_top_k": 1,
-        "monitor": "Accuracy",
+        "monitor": "val_Accuracy",
         "mode": "max",
         "every_n_epochs": 1
       },

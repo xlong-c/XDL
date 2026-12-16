@@ -48,21 +48,24 @@ class TrainSetupModel(CoreModel):
     def training_step(self, batch: Any, batch_idx: int) -> None:
         x, y = batch
         opt = self.optimizers[0]
-        opt.zero_grad()
 
         out = self.model(x)
         loss = self.loss_fn(out, y)
-        self.manual_backward(loss)
-        opt.step()
-
-        if self._schedules:
-            for sch in self._schedules:
-                sch.step()
+        # 复用 CoreModel 的手动优化模板: 支持 Trainer 的梯度累积边界,
+        # 并通过 Trainer 包装的 optimizer 自动应用 grad_clip_max_norm.
+        self.manual_optimization_step(loss, optimizer=opt, model=self.model)
 
         self.log("train_loss", loss.item())
         for metric in self._metrics:
             value = metric(out, y)
             self.log(f"train_{type(metric).__name__}", value)
+
+    def on_epoch_end(self) -> None:
+        """每个训练 epoch 结束时推进一次配置中的学习率调度器."""
+        if self.optimizer_step <= 0:
+            return
+        for scheduler in self._schedules:
+            scheduler.step()
 
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         x, y = batch
