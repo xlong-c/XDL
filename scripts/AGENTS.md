@@ -13,12 +13,15 @@
 - `check_dependency_config.py`：依赖配置检查
 - `offline_bundle.py`：离线资源处理
 - `normalize_punctuation.py`: 文档/注释标点归一化工具,将常见全角标点替换成半角标点
+- `ci_check.py`: 本地一键门禁, 按 xdl-ci.yml 顺序跑 ruff format / ruff check / pyright / pytest; 解释器优先 `XDL_CI_PYTHON`, 其次 conda xdl 环境, pyright 自动带 `--pythonpath`
 
 ## 常用命令
 
 ```bash
 python scripts/build_wheel.py
 XDL_BUILD_CLEAN=1 python scripts/build_wheel.py
+python scripts/ci_check.py
+XDL_CI_SKIP_TESTS=1 python scripts/ci_check.py
 XDL_PUNCT_CHECK=1 XDL_PUNCT_PATHS=docs/md/README.md python scripts/normalize_punctuation.py
 XDL_PUNCT_PATHS=docs/md/README.md python scripts/normalize_punctuation.py
 ```
