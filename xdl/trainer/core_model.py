@@ -242,21 +242,27 @@ class CoreModel(Module):
         return self._batch_data
 
     @property
-    def current_metrics(self):
+    def current_metrics(self) -> Dict[str, float]:
+        """当前指标; 物化 pending 日志, 保证 log() 后立即可读."""
+        self.materialize_logs()
         return self._step_metrics.current
 
     @property
-    def mean_metrics(self):
+    def mean_metrics(self) -> Dict[str, float]:
+        """历史均值; 物化 pending 日志, 保证 log() 后立即可读."""
+        self.materialize_logs()
         return self._step_metrics.avg
 
     @property
-    def epoch_avg(self):
-        """获取当前 epoch 的平均指标"""
+    def epoch_avg(self) -> Dict[str, float]:
+        """获取当前 epoch 的平均指标 (先物化 pending 日志)."""
+        self.materialize_logs()
         return self._step_metrics.epoch_avg
 
     @property
-    def last_epoch_avg(self):
-        """获取上一个 epoch 的平均指标"""
+    def last_epoch_avg(self) -> Dict[str, float]:
+        """获取上一个 epoch 的平均指标 (先物化 pending 日志)."""
+        self.materialize_logs()
         return self._step_metrics.last_epoch_avg
 
     # ========== 核心方法(用户必须重写) ==========
@@ -899,6 +905,7 @@ class CoreModel(Module):
         self, custom_values: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """获取用于checkpoint命名的值字典"""
+        self.materialize_logs()
         values = {"step": self._total_train_steps, "epoch": self._current_epoch}
         values.update(self._step_metrics.current_values)
         if custom_values:
