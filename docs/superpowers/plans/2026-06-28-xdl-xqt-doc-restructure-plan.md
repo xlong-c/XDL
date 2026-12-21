@@ -31,7 +31,7 @@
 - `docs/html/style-showcase.html` 的视觉系统设计本身
 - `docs/html/dataset-structure.html` 的页面重绘
 - `learn/`, `research/`, `tools/`, `examples/`, `infer/` 等目录的文档治理
-- 子目录 `AGENTS.md` / `CLAUDE.md` 的全面重组
+- 子目录 `AGENTS.md` 的全面重组
 
 这些内容如果后续需要调整,应单独立项,不要并入本次 XDL / XQT 文档重构.
 

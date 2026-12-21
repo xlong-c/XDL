@@ -12,7 +12,6 @@
 - `md/`: 长期维护的 Markdown 工作文档. 面向 agents,强调入口,边界,约束,检查清单和源码关联.
 - `html/assets/`: `third_party/research/` HTML 页面共用的样式与主题资产,不含独立阅读页.
 - `AGENTS.md`: 当前文件,只保存目录级执行规则.
-- `CLAUDE.md`: 兼容指针,不承载独立内容.
 
 `docs/` 根目录不新增普通长期文档. 新增 MD 放入 `docs/md/`;HTML 调研页放 `third_party/research/`.
 

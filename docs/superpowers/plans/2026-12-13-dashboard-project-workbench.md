@@ -1,7 +1,5 @@
 # XDL Dashboard 项目与实验工作台实施计划 / Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** 让用户打开已有训练项目, 选定代码和产物两个目录, 在脚本, 配置与图之间工作, 能从一次运行追溯到当时的实验定义和权重.
 
 **Architecture:** 保留一套全局调度器和资源监控. 项目持有实验, 每次运行绑定不可变快照和独立产物路径. 可编辑图以 Workflow IR 为准, 现有 Python 源文件保留原文, 只通过明确的导入和差异确认同步.

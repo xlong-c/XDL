@@ -1,7 +1,5 @@
 # XDL Workflow Editor Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** Add the blank-canvas node workflow editor to the real XDL Dashboard frontend without removing the existing run monitoring view.
 
 **Architecture:** Keep workflow draft state in a dedicated Preact component and persist it to localStorage. Nodes use explicit `inputs` references and absolute canvas coordinates; the inspector edits node metadata and connections. Preflight runs entirely in the browser, while queueing maps the assembled workflow to an existing catalog template and submits through the current `/api/runs` API.

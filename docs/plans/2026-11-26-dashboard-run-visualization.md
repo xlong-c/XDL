@@ -1,7 +1,5 @@
 # XDL Dashboard 训练可视化 Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** 让用户在同一个 run 里判断训练 loss 怎么变, 最近一次验证结果如何, 当前 step 生成了哪些图片, 并能在刷新或重连后复查.
 
 **Architecture:** 沿用 `CoreModel.log`, Trainer 回调, Python worker, Go, SQLite, SSE 和现有运行详情页. 指标按采样粒度读取, 预览制作由任务负责, 图表和图片使用同一个 run 的全局训练微步关联.

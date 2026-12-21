@@ -1,7 +1,5 @@
 # Dashboard Atomic Workflow Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** Make the atomic workflow graph the persisted and executable Dashboard contract, then verify it with a real CPU workflow run.
 
 **Architecture:** Preserve `WorkflowSnapshot.version: 1` and introduce `node_graph_version: 2` for canonical atomic nodes. Go validates and persists the envelope without copying the component catalog. Python validates atomic fields and references, then explicitly lowers supported nodes into the existing XDL workflow runtime while preserving the `Trainer` lifecycle. The frontend edits and submits the atomic shape and displays validation and run events from the API.

@@ -1,7 +1,5 @@
 # XDL Dashboard 独立训练与重启接管 Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use `executing-plans` to implement this plan task-by-task.
-
 **Goal:** Linux/WSL 上让 Go HTTP/队列服务真正退出, 已启动的训练不停; 新服务按原 run ID 恢复显示,设备占用和控制.
 
 **Architecture:** `Go HTTP/队列服务 -> 每 run 独立会话中的 supervisor -> Python worker/launcher`. supervisor 持有 worker 管道, 将日志,事件,指标和终态写入 SQLite. 新服务从原数据库和 run 目录恢复, 不重新启动训练.

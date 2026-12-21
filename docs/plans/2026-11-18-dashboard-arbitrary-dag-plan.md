@@ -1,7 +1,5 @@
 # Dashboard 任意 DAG 工作流实现计划
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** 将 dashboard 的节点画布从本地 UI 草稿升级为可持久化,可校验,可编译并能真实启动训练的有类型 DAG 工作流系统.
 
 **Architecture:** 前端编辑统一的 Workflow IR, Go dashboard 负责快照持久化,队列和资源调度, Python compiler 负责 XDL 语义校验和配置生成. 现有 schema v1 作为标准训练图的兼容后端; 超出固定训练角色的 DAG 进入独立的 XDL workflow runtime, 不修改 `setup_from_yaml()` 的稳定入口.

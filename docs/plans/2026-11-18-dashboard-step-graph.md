@@ -1,7 +1,5 @@
 # Dashboard DAG 节点和训练步子图 Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** 明确装配图的节点契约, 接入必要的中间节点, 并在 Dashboard 编辑实际驱动 XDL 训练的 batch 计算图.
 
 **Architecture:** 快照增加可选 `step_graph` (独立 ID 和端口命名空间), 只有 `dag-runtime` 可以执行它. 它引用外层组件, 但每条边只在所属图内连接; 一个 `CoreModel` 适配器调用已编译的计算图并独占梯度和优化生命周期. 旧快照及 schema v1 不变.

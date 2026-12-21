@@ -1,7 +1,5 @@
 # Training Inspector Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** 从项目脚本查看训练逻辑, 配置一次运行并查看实际指标.
 
 **Architecture:** 项目文件经 Go 校验后发给 Python AST 分析器. 用户确认后保存入口快照, 由现有队列与独立 worker 调用原脚本和 Trainer, 沿用 DashboardCallback.
