@@ -249,6 +249,8 @@ class TensorBoardCallback(Callback):
 
     def _write_hparams(self, hparams: Dict[str, Any]) -> None:
         """有 tensorboard 走 add_hparams; 原生回退写为 hparams/ 标量 (数据不丢)."""
+        if self.writer is None:
+            return
         if hasattr(self.writer, "add_hparams"):
             self.writer.add_hparams(hparams, {})
             return
