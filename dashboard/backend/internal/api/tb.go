@@ -1,6 +1,8 @@
 package api
 
 import (
+	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,30 +25,58 @@ var tbCache = struct {
 	entries map[string]tbCacheEntry
 }{entries: make(map[string]tbCacheEntry)}
 
-// tbResolve 校验 dir 落在 config tb_roots 白名单内, 返回清理后的绝对路径.
-func (s *Server) tbResolve(dir string) (string, bool) {
-	if dir == "" || len(s.cfg.TBRoots) == 0 {
-		return "", false
+var errInvalidTBDir = errors.New("dir must be inside a configured tb_roots entry")
+
+// tbOpenDir pins the requested logdir below a configured root. A lexical check
+// alone would allow symlinks inside tb_roots to escape the whitelist.
+func (s *Server) tbOpenDir(dir string) (string, *os.Root, error) {
+	if dir == "" {
+		return "", nil, errInvalidTBDir
 	}
 	clean, err := filepath.Abs(filepath.Clean(dir))
 	if err != nil {
-		return "", false
+		return "", nil, errInvalidTBDir
 	}
+	var missing bool
 	for _, root := range s.cfg.TBRoots {
 		rootClean, err := filepath.Abs(filepath.Clean(root))
 		if err != nil {
 			continue
 		}
-		if clean == rootClean || strings.HasPrefix(clean+string(filepath.Separator), rootClean+string(filepath.Separator)) {
-			return clean, true
+		rel, err := filepath.Rel(rootClean, clean)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
 		}
+		base, err := os.OpenRoot(rootClean)
+		if err != nil {
+			missing = missing || errors.Is(err, fs.ErrNotExist)
+			continue
+		}
+		dir, err := base.OpenRoot(rel)
+		base.Close()
+		if err == nil {
+			return clean, dir, nil
+		}
+		missing = missing || errors.Is(err, fs.ErrNotExist)
 	}
-	return "", false
+	if missing {
+		return "", nil, fs.ErrNotExist
+	}
+	return "", nil, errInvalidTBDir
 }
 
 func (s *Server) tbRead(dir string) ([]tbreader.Run, error) {
+	dir, root, err := s.tbOpenDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return s.tbReadRoot(dir, root)
+}
+
+func (s *Server) tbReadRoot(dir string, root *os.Root) ([]tbreader.Run, error) {
 	mod := time.Time{}
-	entries, err := os.ReadDir(dir)
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +92,7 @@ func (s *Server) tbRead(dir string) ([]tbreader.Run, error) {
 	if ok && cached.mod.Equal(mod) {
 		return cached.runs, nil
 	}
-	runs, err := tbreader.ReadDir(dir, 800)
+	runs, err := tbreader.ReadRoot(root, filepath.Base(dir), 800)
 	if err != nil {
 		return nil, err
 	}
@@ -73,12 +103,12 @@ func (s *Server) tbRead(dir string) ([]tbreader.Run, error) {
 }
 
 func (s *Server) handleTBRuns(writer http.ResponseWriter, request *http.Request) {
-	dir, ok := s.tbResolve(request.URL.Query().Get("dir"))
+	dir, root, ok := s.tbRequestDir(writer, request.URL.Query().Get("dir"))
 	if !ok {
-		writeError(writer, http.StatusBadRequest, "invalid_tb_dir", "dir must be inside a configured tb_roots entry")
 		return
 	}
-	runs, err := s.tbRead(dir)
+	defer root.Close()
+	runs, err := s.tbReadRoot(dir, root)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "tb_read_failed", err.Error())
 		return
@@ -101,12 +131,12 @@ func (s *Server) handleTBRuns(writer http.ResponseWriter, request *http.Request)
 }
 
 func (s *Server) handleTBSnapshot(writer http.ResponseWriter, request *http.Request) {
-	dir, ok := s.tbResolve(request.URL.Query().Get("dir"))
+	dir, root, ok := s.tbRequestDir(writer, request.URL.Query().Get("dir"))
 	if !ok {
-		writeError(writer, http.StatusBadRequest, "invalid_tb_dir", "dir must be inside a configured tb_roots entry")
 		return
 	}
-	runs, err := s.tbRead(dir)
+	defer root.Close()
+	runs, err := s.tbReadRoot(dir, root)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "tb_read_failed", err.Error())
 		return
@@ -148,6 +178,19 @@ func (s *Server) handleTBSnapshot(writer http.ResponseWriter, request *http.Requ
 		out = append(out, item)
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"dir": dir, "runs": out})
+}
+
+func (s *Server) tbRequestDir(writer http.ResponseWriter, value string) (string, *os.Root, bool) {
+	dir, root, err := s.tbOpenDir(value)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			writeError(writer, http.StatusNotFound, "tb_dir_not_found", "TensorBoard logdir not found")
+		} else {
+			writeError(writer, http.StatusBadRequest, "invalid_tb_dir", errInvalidTBDir.Error())
+		}
+		return "", nil, false
+	}
+	return dir, root, true
 }
 
 func splitCSV(value string) []string {

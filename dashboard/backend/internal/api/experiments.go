@@ -182,6 +182,8 @@ func (s *Server) handleExperimentPath(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusOK, map[string]any{"runs": response})
 	case len(parts) == 2 && parts[1] == "runs" && request.Method == http.MethodPost:
 		s.handleSubmitExperimentRun(writer, request, experiment)
+	case len(parts) == 2 && parts[1] == "summary" && request.Method == http.MethodGet:
+		s.handleExperimentSummary(writer, request, project, experiment)
 	case len(parts) == 2 && parts[1] == "export" && request.Method == http.MethodPost:
 		s.handleExportExperiment(writer, request, project, experiment)
 	case len(parts) == 2 && parts[1] == "export" && request.Method == http.MethodGet:

@@ -32,6 +32,7 @@ from .artifact_reporting import preview_reporter
 from .config_builder import build_template_config
 from .control_file import ControlFileWatcher
 from .event_sink import EventSink
+from .failure_digest import StderrTail
 from .workflow_compiler import CompileOptions, compile_workflow
 from .workflow_model import (
     COMPILER_VERSION,
@@ -56,7 +57,9 @@ def is_workflow_manifest(manifest: Mapping[str, Any]) -> bool:
     return manifest.get("kind") == WORKFLOW_MANIFEST_KIND
 
 
-def run_worker(manifest: Dict[str, Any], event_sink: EventSink) -> int:
+def run_worker(
+    manifest: Dict[str, Any], event_sink: EventSink, *, report_error: bool = True
+) -> int:
     """Build XDL setup and execute the configured training lifecycle."""
     config_path = Path(str(manifest["config_path"])).expanduser().resolve()
     control_path = Path(str(manifest["control_path"])).expanduser().resolve()
@@ -143,15 +146,12 @@ def run_worker(manifest: Dict[str, Any], event_sink: EventSink) -> int:
             checkpoint_path=None,
             error=str(exc),
         )
-        event_sink.emit(
-            "worker_error",
-            {
-                "error_type": type(exc).__name__,
-                "message": str(exc),
-                "traceback": traceback.format_exc(),
-            },
-            reliable=True,
-        )
+        if report_error:
+            event_sink.emit(
+                "worker_error",
+                {"error_type": type(exc).__name__, "message": str(exc)[:4096]},
+                reliable=True,
+            )
         raise
     finally:
         watcher.stop()
@@ -315,10 +315,6 @@ def main() -> int:
         logger.error("%s must name the worker manifest", MANIFEST_ENV)
         return 2
 
-    # Verbose LR observations use INFO; keep the event protocol on stdout.
-    logging.basicConfig(stream=sys.stderr)
-    logging.getLogger(LearningRateMonitor.__module__).setLevel(logging.INFO)
-
     event_stream = sys.stdout
     sink = EventSink()
     writer = threading.Thread(
@@ -330,20 +326,40 @@ def main() -> int:
     writer.start()
 
     exit_code = 0
+    stderr = StderrTail(sys.stderr)
     try:
-        manifest = _load_manifest(manifest_path)
-        # Trainer and user components may print freely; stdout remains a clean
-        # JSONL event protocol for the Go parent process.
-        with contextlib.redirect_stdout(sys.stderr):
-            exit_code = run_worker(manifest, sink)
-    except BaseException as exc:
-        sink.emit(
-            "worker_error",
-            {"error_type": type(exc).__name__, "message": str(exc)},
-            reliable=True,
-        )
-        traceback.print_exc(file=sys.stderr)
-        exit_code = 1
+        # User output stays outside the event protocol, and Python stderr remains
+        # visible even when its diagnostic copy is truncated.
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stderr):
+            logging.basicConfig(stream=stderr)
+            logging.getLogger(LearningRateMonitor.__module__).setLevel(logging.INFO)
+            try:
+                manifest = _load_manifest(manifest_path)
+                exit_code = run_worker(manifest, sink, report_error=False)
+            except BaseException as exc:
+                traceback.print_exc(file=stderr)
+                digest: dict[str, Any] = {
+                    "exception_type": type(exc).__name__[:256],
+                    "stderr_tail": stderr.text(),
+                }
+                if (last_batch := sink.last_batch()) is not None:
+                    digest["last_batch"] = last_batch
+                message = str(exc)[:4096]
+                sink.emit(
+                    "run_state",
+                    {
+                        "state": "failed",
+                        "message": message,
+                        "failure_digest": digest,
+                    },
+                    reliable=True,
+                )
+                sink.emit(
+                    "worker_error",
+                    {"error_type": digest["exception_type"], "message": message},
+                    reliable=True,
+                )
+                exit_code = 1
     finally:
         sink.close()
         writer.join(timeout=5.0)

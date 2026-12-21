@@ -10,9 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/xlong-c/xdl-dashboard/internal/events"
-	"github.com/xlong-c/xdl-dashboard/internal/queue"
-	"github.com/xlong-c/xdl-dashboard/internal/runner"
+	"github.com/xlong-c/xdl-dashboard/internal/config"
 	"github.com/xlong-c/xdl-dashboard/internal/store"
 )
 
@@ -66,17 +64,8 @@ func tbEvent(step int64, tag string, value float32) []byte {
 }
 
 func TestTBEndpointsWhitelistAndSnapshot(t *testing.T) {
-	server, db, cfg := newTestServer(t, nil)
 	root := t.TempDir()
-	cfg.TBRoots = []string{root}
-	hub := events.NewHub(64)
-	workers := runner.New(cfg, db, hub)
-	manager := queue.New(cfg, db, server.catalog, server.workflows, workers, hub, nil)
-	replaced, serverErr := NewServer(cfg, db, manager, server.catalog, server.workflows, nil, hub)
-	if serverErr != nil {
-		t.Fatal(serverErr)
-	}
-	server = replaced
+	server := &Server{cfg: config.Config{TBRoots: []string{root}}}
 	runDir := filepath.Join(root, "run-x")
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -124,14 +113,8 @@ func TestTBEndpointsWhitelistAndSnapshot(t *testing.T) {
 	if point.GlobalStep != 1 || point.Value == nil || *point.Value != 1 || point.CreatedAt.IsZero() {
 		t.Fatalf("point: %+v", point)
 	}
-	empty := newTestServerNoRoots(t)
+	empty := &Server{}
 	if bad := do(t, empty, http.MethodGet, "/api/tb/runs?dir="+root, nil); bad.Code != http.StatusBadRequest {
 		t.Fatalf("no roots configured: %d", bad.Code)
 	}
-}
-
-func newTestServerNoRoots(t *testing.T) *Server {
-	t.Helper()
-	server, _, _ := newTestServer(t, nil)
-	return server
 }

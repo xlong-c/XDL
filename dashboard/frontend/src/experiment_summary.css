@@ -1,0 +1,8 @@
+.experiment-summary .summary-trends { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; }
+.experiment-summary .summary-trend { display: flex; min-width: 0; flex-direction: column; gap: 4px; padding: 8px; border: 1px solid currentColor; border-radius: 6px; overflow-wrap: anywhere; }
+.experiment-summary .summary-trend svg { width: 100%; height: 55px; }
+.experiment-summary .summary-table-scroll { overflow-x: auto; }
+.experiment-summary table { border-collapse: collapse; width: 100%; text-align: left; }
+.experiment-summary th, .experiment-summary td { padding: 7px; border-bottom: 1px solid currentColor; vertical-align: top; }
+.experiment-summary td code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.experiment-summary mark { background: transparent; color: inherit; text-decoration: underline; font-weight: 700; }

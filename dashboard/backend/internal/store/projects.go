@@ -302,6 +302,18 @@ func (s *Store) ListRunsByProject(ctx context.Context, projectID, experimentID s
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
+	return s.listProjectRuns(ctx, projectID, experimentID, limit)
+}
+
+// ExperimentRuns returns the complete history for a single experiment.
+func (s *Store) ExperimentRuns(ctx context.Context, projectID, experimentID string) ([]Run, error) {
+	if experimentID == "" {
+		return nil, fmt.Errorf("experiment ID is required")
+	}
+	return s.listProjectRuns(ctx, projectID, experimentID, 0)
+}
+
+func (s *Store) listProjectRuns(ctx context.Context, projectID, experimentID string, limit int) ([]Run, error) {
 	query := `SELECT
 		id, COALESCE(parent_run_id, ''), template_id, status, submitted_at,
 		updated_at, started_at, finished_at, config_json, config_path,
@@ -316,8 +328,11 @@ func (s *Store) ListRunsByProject(ctx context.Context, projectID, experimentID s
 		query += ` AND experiment_id = ?`
 		args = append(args, experimentID)
 	}
-	query += ` ORDER BY submitted_at DESC LIMIT ?`
-	args = append(args, limit)
+	query += ` ORDER BY submitted_at DESC, id DESC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list project runs: %w", err)

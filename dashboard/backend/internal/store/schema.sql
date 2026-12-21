@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_events_alerts ON events(id) WHERE event_type = 'alert';
+CREATE INDEX IF NOT EXISTS idx_events_run_alerts ON events(run_id) WHERE event_type = 'alert';
 
 CREATE TABLE IF NOT EXISTS metric_samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,6 +109,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     kind TEXT NOT NULL,
     relative_path TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    size_bytes INTEGER,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     UNIQUE(run_id, relative_path)
 );

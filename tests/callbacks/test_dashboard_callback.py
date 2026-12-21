@@ -85,6 +85,32 @@ def test_callback_disables_broken_sink_without_raising() -> None:
     assert attempts == 1
 
 
+def test_first_bad_loss_survives_step_sampling_once() -> None:
+    events: list[tuple[str, Dict[str, Any], bool]] = []
+    callback = DashboardCallback(
+        lambda kind, payload, reliable: events.append((kind, payload, reliable)),
+        every_n_steps=4,
+    )
+    for step in (3, 4, 5):
+        callback._consume(
+            [
+                Record(
+                    kind="train_step",
+                    tag="train_loss",
+                    value=float("inf"),
+                    step=step,
+                    epoch=1,
+                ),
+                Record(kind="train_step", tag="lr", value=0.001, step=step, epoch=1),
+            ]
+        )
+    assert [(payload["global_step"], reliable) for _, payload, reliable in events] == [
+        (3, True),
+        (4, False),
+    ]
+    assert events[0][1]["metrics"] == {"train_loss": float("inf"), "lr": 0.001}
+
+
 def test_dashboard_reports_validation_configuration() -> None:
     events: list[Dict[str, Any]] = []
     for configured in (True, False):

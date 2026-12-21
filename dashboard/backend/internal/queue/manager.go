@@ -49,6 +49,7 @@ type WorkflowSubmitRequest struct {
 	// ExpectedProject/ExpectedExperiment 由 API 层按当前请求作用域填入, 客户端不能覆盖.
 	ExpectedProject    string `json:"-"`
 	ExpectedExperiment string `json:"-"`
+	RerunSourceID      string `json:"-"`
 }
 
 // WorkflowManifestKind 标记 manifest 描述的是 workflow run.
@@ -74,15 +75,16 @@ type Manager struct {
 	hub       *events.Hub
 	gpu       system.GPUProvider
 
-	mu          sync.Mutex
-	pending     []store.Run
-	active      map[string]store.Run
-	deviceOwner map[int]string
-	cpuActive   bool
-	supervisor  Supervisor
-	stopped     bool
-	launches    sync.WaitGroup
-	controlMu   sync.Mutex
+	mu           sync.Mutex
+	pending      []store.Run
+	active       map[string]store.Run
+	deviceOwner  map[int]string
+	cpuActive    bool
+	supervisor   Supervisor
+	stopped      bool
+	launches     sync.WaitGroup
+	controlMu    sync.Mutex
+	checkpointMu sync.Mutex
 }
 
 func New(cfg config.Config, database *store.Store, catalog *templates.Store, workflows *workflow.Catalog, jobRunner *runner.Runner, hub *events.Hub, gpu system.GPUProvider) *Manager {
@@ -312,12 +314,16 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 		"template_path":         sourcePath,
 		"control_path":          controlPath,
 		"overrides":             parameters,
+		"resolved_parameters":   parameters,
 		"allowed_paths":         catalogItem.AllowedOverride,
 		"system_overrides":      systemOverrides,
 		"use_accelerate":        launcher == "accelerate",
 		"resume_checkpoint":     resumeCheckpoint,
 		"metrics_interval_s":    m.cfg.MetricsInterval.Seconds(),
 		"metrics_every_n_steps": 1,
+	}
+	if experiment, err := m.database.GetExperiment(ctx, request.ExperimentID); err == nil {
+		manifest["experiment_revision"] = experiment.Revision
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -348,7 +354,7 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 		ControlPath: controlPath, OutputDir: runDir, CheckpointPath: resumeCheckpoint,
 		Launcher: launcher, Devices: devices,
 	}
-	if err := m.database.InsertRun(ctx, run); err != nil {
+	if err := m.insertQueuedRun(ctx, run); err != nil {
 		return store.Run{}, err
 	}
 	m.mu.Lock()
@@ -477,6 +483,17 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 	if request.ParentRunID != "" && parent.WorkflowID != workflowID {
 		return store.Run{}, errors.New("checkpoint recovery must use the parent run workflow")
 	}
+	lineage := request.ParentRunID
+	if request.RerunSourceID != "" {
+		if request.ParentRunID != "" || request.ResumeCheckpoint != "" {
+			return store.Run{}, errors.New("rerun cannot resume a checkpoint")
+		}
+		source, err := m.Get(ctx, request.RerunSourceID)
+		if err != nil || source.ProjectID != project.ID || source.WorkflowID != workflowID {
+			return store.Run{}, errors.New("rerun must use the source run workflow in the same project")
+		}
+		lineage = source.ID
+	}
 
 	id, err := newID()
 	if err != nil {
@@ -530,6 +547,7 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 		"workflow_path":          snapshotPath,
 		"workflow_catalog_path":  m.cfg.WorkflowCatalog,
 		"workflow_snapshot_hash": snapshotHash,
+		"resolved_parameters":    snapshotParameters(snapshot.Nodes),
 		"execution_profile":      snapshot.ExecutionProfile,
 		"config_path":            configPath,
 		"control_path":           controlPath,
@@ -542,6 +560,9 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 		"resume_checkpoint":      resumeCheckpoint,
 		"metrics_interval_s":     m.cfg.MetricsInterval.Seconds(),
 		"metrics_every_n_steps":  1,
+	}
+	if experiment, err := m.database.GetExperiment(ctx, item.ExperimentID); err == nil && experiment.WorkflowID == workflowID {
+		manifest["experiment_revision"] = experiment.Revision
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -565,8 +586,11 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 		"project_root":           project.ProjectRoot,
 		"output_root":            project.OutputRoot,
 	}
+	if request.RerunSourceID != "" {
+		configJSON["rerun_from_run_id"] = request.RerunSourceID
+	}
 	run := store.Run{
-		ID: id, ParentRunID: request.ParentRunID, TemplateID: "",
+		ID: id, ParentRunID: lineage, TemplateID: "",
 		ProjectID: project.ID, ExperimentID: item.ExperimentID,
 		Status: store.StatusQueued, SubmittedAt: now, UpdatedAt: now,
 		ConfigJSON: configJSON, ConfigPath: configPath, ManifestPath: manifestPath,
@@ -583,7 +607,7 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 }
 
 func (m *Manager) enqueue(ctx context.Context, run store.Run, payload map[string]any) (store.Run, error) {
-	if err := m.database.InsertRun(ctx, run); err != nil {
+	if err := m.insertQueuedRun(ctx, run); err != nil {
 		return store.Run{}, err
 	}
 	m.mu.Lock()
@@ -706,18 +730,7 @@ func (m *Manager) reserveLocked(run store.Run) {
 }
 
 func (m *Manager) canStartLocked(run store.Run) bool {
-	if m.cfg.MaxParallelRuns > 0 && len(m.active) >= m.cfg.MaxParallelRuns {
-		return false
-	}
-	if len(run.Devices) == 0 && m.cpuActive {
-		return false
-	}
-	for _, device := range run.Devices {
-		if _, busy := m.deviceOwner[device]; busy {
-			return false
-		}
-	}
-	return true
+	return canAllocate(run, m.cfg.MaxParallelRuns, len(m.active), m.cpuActive, m.deviceOwner)
 }
 
 func (m *Manager) launch(run store.Run) {

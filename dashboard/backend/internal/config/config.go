@@ -34,6 +34,8 @@ type Config struct {
 	EventBuffer         int           `json:"event_buffer"`
 	MaxParallelRuns     int           `json:"max_parallel_runs"`
 	TBRoots             []string      `json:"tb_roots"`
+	Peers               []Peer        `json:"peers"`
+	Alerts              Alerts        `json:"alerts"`
 }
 
 func Default() Config {
@@ -213,7 +215,10 @@ func (c Config) Validate() error {
 	if c.ProjectRoot == "" || c.PythonExecutable == "" {
 		return errors.New("project_root and python_executable are required")
 	}
-	return nil
+	if _, err := c.PeerEndpoints(); err != nil {
+		return err
+	}
+	return c.Alerts.validate()
 }
 
 func isLoopbackAddress(address string) bool {

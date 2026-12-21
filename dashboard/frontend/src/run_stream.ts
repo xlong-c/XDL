@@ -14,6 +14,7 @@ export function useRunStream(
 ) {
   const [snapshot, setSnapshot] = useState<MetricSnapshot | null>(null)
   const [logs, setLogs] = useState<DashboardEvent[]>([])
+  const [logRevision, setLogRevision] = useState(0)
   const [state, setState] = useState<RunStreamState>('loading')
   const [retry, setRetry] = useState(0)
 
@@ -39,7 +40,7 @@ export function useRunStream(
     }
     const mergeLogs = (incoming: DashboardEvent[]) => {
       if (controller.signal.aborted) return
-      setLogs((current) => [...new Map([...current, ...incoming].map((item) => [item.id, item])).values()]
+      setLogs((current) => [...new Map([...current, ...incoming].filter((item) => item.run_id === runId).map((item) => [item.id, item])).values()]
         .sort((a, b) => a.id - b.id).slice(-250))
     }
     const resync = () => {
@@ -82,6 +83,7 @@ export function useRunStream(
           }
           opened = true
           syncing = false
+          setLogRevision((current) => current + 1)
           setState('live')
           refreshArtifacts()
         }
@@ -108,5 +110,5 @@ export function useRunStream(
     }
   }, [runId, onState, refreshRuns, refreshArtifacts, projectId, retry])
 
-  return { snapshot, logs, state, retry: () => setRetry((value) => value + 1) }
+  return { snapshot, logs, logRevision, state, retry: () => setRetry((value) => value + 1) }
 }

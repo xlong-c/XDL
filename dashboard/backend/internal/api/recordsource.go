@@ -8,7 +8,7 @@ import (
 )
 
 // RecordSource 是面板读取记录的统一契约: 只读, 不管写入.
-// native (SQLite, 第一公民) 与 tfevents (外部工具桥) 各有一个实现,
+// native (SQLite), peer (HTTP) 和 tfevents (外部工具桥) 均提供实现,
 // 上层视图 (对比工作区等) 只依赖本接口, 不关心记录来自哪里.
 type RecordSource interface {
 	// Series 返回可用序列键: native 为 "kind:name", tfevents 为 tag.
@@ -36,7 +36,24 @@ type nativeSource struct {
 }
 
 func (n nativeSource) Series(ctx context.Context) ([]string, error) {
-	snapshot, err := n.db.MetricSnapshot(ctx, n.runID, store.MetricQuery{Overview: true})
+	return overviewRecordSource{n.snapshot}.Series(ctx)
+}
+
+func (n nativeSource) Trends(ctx context.Context, keys []string, from, to int64, maxPoints int) ([]SourceTrend, error) {
+	return overviewRecordSource{n.snapshot}.Trends(ctx, keys, from, to, maxPoints)
+}
+
+func (n nativeSource) snapshot(ctx context.Context, query store.MetricQuery) (store.MetricSnapshot, error) {
+	return n.db.MetricSnapshot(ctx, n.runID, query)
+}
+
+// overviewRecordSource adapts native metric snapshots to the shared scalar interface.
+type overviewRecordSource struct {
+	snapshot func(context.Context, store.MetricQuery) (store.MetricSnapshot, error)
+}
+
+func (s overviewRecordSource) Series(ctx context.Context) ([]string, error) {
+	snapshot, err := s.snapshot(ctx, store.MetricQuery{Overview: true})
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +64,7 @@ func (n nativeSource) Series(ctx context.Context) ([]string, error) {
 	return keys, nil
 }
 
-func (n nativeSource) Trends(ctx context.Context, keys []string, from, to int64, maxPoints int) ([]SourceTrend, error) {
+func (s overviewRecordSource) Trends(ctx context.Context, keys []string, from, to int64, maxPoints int) ([]SourceTrend, error) {
 	query := store.MetricQuery{Overview: true}
 	if from >= 0 && to >= from {
 		f, t := int(from), int(to)
@@ -60,7 +77,7 @@ func (n nativeSource) Trends(ctx context.Context, keys []string, from, to int64,
 		}
 		query.Series = append(query.Series, store.MetricSeries{Kind: kind, Name: name})
 	}
-	snapshot, err := n.db.MetricSnapshot(ctx, n.runID, query)
+	snapshot, err := s.snapshot(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +92,17 @@ func (n nativeSource) Trends(ctx context.Context, keys []string, from, to int64,
 				Step: int64(point.GlobalStep), Epoch: point.Epoch,
 				Value: *point.Value, Wall: float64(point.CreatedAt.UnixNano()) / 1e9,
 			})
+		}
+		if maxPoints > 0 && len(points) > maxPoints {
+			bounded := make([]SourcePoint, 0, maxPoints)
+			if maxPoints == 1 {
+				bounded = append(bounded, points[len(points)-1])
+			} else {
+				for i := 0; i < maxPoints; i++ {
+					bounded = append(bounded, points[i*(len(points)-1)/(maxPoints-1)])
+				}
+			}
+			points = bounded
 		}
 		trends = append(trends, SourceTrend{Key: trend.Kind + ":" + trend.Name, Points: points})
 	}
@@ -159,5 +187,6 @@ func splitSeriesKey(key string) (string, string, bool) {
 
 var (
 	_ RecordSource = nativeSource{}
+	_ RecordSource = overviewRecordSource{}
 	_ RecordSource = tbSource{}
 )

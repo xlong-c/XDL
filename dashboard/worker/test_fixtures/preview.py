@@ -55,3 +55,8 @@ class VisualizationTask(CoreModel):
             if monotonic() >= deadline:
                 raise TimeoutError(f"browser did not release fixture gate {name}")
             sleep(0.01)
+
+
+class FailingVisualizationTask(VisualizationTask):
+    def training_step(self, batch: Any, batch_idx: int) -> None:
+        raise ValueError("intentional CPU fixture failure")

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/xlong-c/xdl-dashboard/internal/store"
 )
 
 func TestProjectRescanIsIdempotentAndReadOnly(t *testing.T) {
@@ -118,7 +120,42 @@ func TestRerunUsesFrozenSnapshot(t *testing.T) {
 	}
 	copied := decodeBody(t, rerun)
 	if copied["id"] == original["id"] || copied["workflow_id"] != original["workflow_id"] ||
-		copied["workflow_snapshot_hash"] != original["workflow_snapshot_hash"] {
+		copied["workflow_snapshot_hash"] != original["workflow_snapshot_hash"] || copied["parent_run_id"] != original["id"] ||
+		copied["config"].(map[string]any)["rerun_from_run_id"] != original["id"] || copied["config"].(map[string]any)["resume_from"] != nil {
 		t.Fatalf("rerun did not reuse the frozen snapshot: original=%+v rerun=%+v", original, copied)
+	}
+}
+
+func TestFailedRunDetailReadsPersistedFailureDigest(t *testing.T) {
+	server, database, _ := newTestServer(t, nil)
+	run := fixtureRun(t, database, "failed-digest")
+	id := run.ID
+	path := "/api/runs/" + id + "?project_id=" + run.ProjectID
+	if err := database.UpdateRunStatus(t.Context(), id, store.StatusFailed, "legacy error"); err != nil {
+		t.Fatal(err)
+	}
+	if legacy := decodeBody(t, do(t, server, http.MethodGet, path, nil)); legacy["failure_digest"] != nil || legacy["error_message"] != "legacy error" {
+		t.Fatalf("legacy failed run: %+v", legacy)
+	}
+	if _, err := database.RecordEvent(t.Context(), store.Event{
+		RunID: id, Type: "run_state", Reliable: true,
+		Payload: map[string]any{"state": "failed", "failure_digest": map[string]any{
+			"exception_type": "RuntimeError", "stderr_tail": "Traceback\nRuntimeError: synthetic",
+			"last_batch": map[string]int{"global_step": 9, "epoch": 1},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	response := do(t, server, http.MethodGet, path, nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("detail: %d %s", response.Code, response.Body.String())
+	}
+	digest, ok := decodeBody(t, response)["failure_digest"].(map[string]any)
+	if !ok || digest["exception_type"] != "RuntimeError" || digest["last_batch"].(map[string]any)["global_step"] != float64(9) {
+		t.Fatalf("missing or invalid digest: %s", response.Body.String())
+	}
+	list := do(t, server, http.MethodGet, "/api/runs?project_id="+run.ProjectID, nil)
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "failure_digest") {
+		t.Fatalf("list must not include traceback: %d %s", list.Code, list.Body.String())
 	}
 }

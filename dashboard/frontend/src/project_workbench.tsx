@@ -5,6 +5,8 @@ import {
 } from 'lucide-preact'
 import { api, Experiment, Project, ProjectFileContent, ProjectFileEntry, Run } from './api'
 import { ConversionViews } from './conversion_views'
+import { ExperimentSummaryPanel } from './experiment_summary'
+import { TemplateDefaultsEditor } from './template_defaults_editor'
 import { formatBytes } from './api'
 import { filterProjectEntries, visibleTreeRows } from './project_tree'
 import { statusLabel, useI18n } from './i18n'
@@ -19,7 +21,7 @@ type ProjectWorkbenchProps = {
   onNotice: (message: string) => void
 }
 
-type Panel = 'experiment' | 'file' | 'convert'
+type Panel = 'experiment' | 'file' | 'convert' | 'summary' | 'templates'
 
 export function ProjectWorkbench({ project, experiment, onSelectExperiment, onScript, onOpenGraph, onOpenRun, onNotice }: ProjectWorkbenchProps) {
   const { l, language } = useI18n()
@@ -288,8 +290,10 @@ export function ProjectWorkbench({ project, experiment, onSelectExperiment, onSc
           {experiments.map((item) => <option key={item.id} value={item.id}>{item.name} · {l('rev', '修订')} {item.revision}</option>)}
         </select>
         <button type="button" className={panel === 'experiment' ? 'active' : ''} onClick={() => setPanel('experiment')}><NotebookPen size={14} /> {l('Experiment', '实验')}</button>
+        {experiment && <button type="button" className={panel === 'summary' ? 'active' : ''} onClick={() => setPanel('summary')}>{l('Summary', '摘要')}</button>}
         <button type="button" className={panel === 'file' ? 'active' : ''} disabled={!file} onClick={() => setPanel('file')}><FileText size={14} /> {file?.path.split('/').pop() ?? l('File', '文件')}</button>
         {experiment?.workflow_id && <button type="button" className={panel === 'convert' ? 'active' : ''} onClick={() => setPanel('convert')}><Code2 size={14} /> YAML / Python</button>}
+        <button type="button" className={panel === 'templates' ? 'active' : ''} onClick={() => setPanel('templates')}><Code2 size={14} /> {l('Templates', '模板')}</button>
         <span className="workbench-tab-grow" />
         {experiment && <>
           {experiment.workflow_id && <span className="workflow-chip"><GitBranch size={12} /> {experiment.workflow_snapshot_hash?.slice(0, 8)}</span>}
@@ -298,7 +302,8 @@ export function ProjectWorkbench({ project, experiment, onSelectExperiment, onSc
 
       {error && <div className="form-error workbench-error" role="alert"><CircleAlert size={14} /> {error}<button type="button" className="icon-button" onClick={() => setError('')}><X size={14} /></button></div>}
 
-      {panel === 'file' && file ? <FileViewer file={file} /> : panel === 'convert' && experiment ? <ConversionViews project={project} experiment={experiment} files={sourceFiles} onExperimentSaved={onSelectExperiment} onNotice={onNotice} /> : <div className="workbench-scroll">
+      {panel === 'templates' ? <div className="workbench-scroll"><TemplateDefaultsEditor /></div>
+        : panel === 'file' && file ? <FileViewer file={file} /> : panel === 'summary' && experiment ? <div className="workbench-scroll"><ExperimentSummaryPanel key={`${project.id}/${experiment.id}`} experiment={experiment} projectId={project.id} onOpenRun={onOpenRun} /></div> : panel === 'convert' && experiment ? <ConversionViews project={project} experiment={experiment} files={sourceFiles} onExperimentSaved={onSelectExperiment} onNotice={onNotice} /> : <div className="workbench-scroll">
         {!experiment ? <div className="workbench-hero">
           <div className="workbench-hero-mark"><GitBranch size={24} /></div>
           <div className="eyebrow">{l('PROJECT → EXPERIMENT → RUN', '项目 → 实验 → 运行')}</div>

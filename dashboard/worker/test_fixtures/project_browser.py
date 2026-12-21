@@ -125,7 +125,7 @@ def main() -> None:
         page.goto(URL, wait_until="domcontentloaded")
         expect(page.locator(".project-chip")).to_be_visible(timeout=15000)
         if page.evaluate("document.documentElement.dataset.theme") != "dark":
-            page.locator(".top-actions .icon-button").first.click()
+            page.get_by_role("button", name="切换到深色主题").click()
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
 
         # V02: dual-directory picker, ~600px, field errors keep values.
@@ -151,7 +151,7 @@ def main() -> None:
             "button", name="细胞 A", exact=False
         ).first.click()
         expect(page.locator(".project-chip")).to_contain_text("细胞 A", timeout=10000)
-        page.get_by_role("button", name="Projects").click()
+        page.get_by_role("navigation").get_by_role("button", name="项目").click()
         expect(page.locator(".project-workbench")).to_be_visible(timeout=10000)
         page.locator(".experiment-item").filter(has_text="Baseline").click()
         expect(page.get_by_role("heading", name="Baseline", exact=True)).to_be_visible()
@@ -168,11 +168,11 @@ def main() -> None:
         assert gap >= 10, f"target/port gap {gap}"
         assert row_gap >= 22, f"port row gap {row_gap}"
         if page.evaluate("document.documentElement.dataset.theme") != "dark":
-            page.locator(".top-actions .icon-button").first.click()
+            page.get_by_role("button", name="切换到深色主题").click()
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
         screenshot(page, "V03-workflow-dark-1440.png")
         if page.evaluate("document.documentElement.dataset.theme") != "light":
-            page.locator(".top-actions .icon-button").first.click()
+            page.get_by_role("button", name="切换到浅色主题").click()
         expect(page.locator("html")).to_have_attribute("data-theme", "light")
         screenshot(page, "V03-workflow-light-1440.png")
         assert_no_overflow(page, "1440 light")
@@ -266,7 +266,7 @@ def main() -> None:
             expect(page.locator(".project-chip")).to_contain_text(name, timeout=10000)
 
         def open_a_graph() -> None:
-            page.get_by_role("button", name="Projects").click()
+            page.get_by_role("navigation").get_by_role("button", name="项目").click()
             expect(page.locator(".project-workbench")).to_be_visible()
             page.locator(".experiment-item").filter(has_text="Baseline").click()
             page.get_by_role("button", name="打开工作流").click()
@@ -290,7 +290,7 @@ def main() -> None:
         print("project drafts OK", flush=True)
 
         # V04: YAML view shares experiment title and revision.
-        page.get_by_role("button", name="Projects").click()
+        page.get_by_role("navigation").get_by_role("button", name="项目").click()
         expect(page.locator(".project-workbench")).to_be_visible()
         page.locator(".experiment-item").filter(has_text="Baseline").click()
         page.get_by_role("button", name="YAML / Python").click()
@@ -306,7 +306,7 @@ def main() -> None:
             "B", exact=True
         ).first.click()
         expect(page.locator(".project-chip")).to_contain_text("B", timeout=10000)
-        page.get_by_role("button", name="Projects").click()
+        page.get_by_role("navigation").get_by_role("button", name="项目").click()
         expect(page.locator(".project-workbench")).to_be_visible()
         for width, height, name in (
             (1280, 800, "V06-1280.png"),

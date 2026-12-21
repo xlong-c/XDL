@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xlong-c/xdl-dashboard/internal/alerts"
 	"github.com/xlong-c/xdl-dashboard/internal/config"
 	"github.com/xlong-c/xdl-dashboard/internal/events"
 	"github.com/xlong-c/xdl-dashboard/internal/runartifact"
@@ -188,7 +189,11 @@ func (r *Runner) buildCommand(run store.Run) (*exec.Cmd, error) {
 		if len(run.Devices) < 1 {
 			return nil, errors.New("accelerate requires at least one device")
 		}
-		args = append(args, "accelerate.commands.launch", "--num_processes", strconv.Itoa(len(run.Devices)), "-m", worker)
+		args = append(args, "accelerate.commands.launch")
+		if len(run.Devices) > 1 {
+			args = append(args, "--multi_gpu")
+		}
+		args = append(args, "--num_processes", strconv.Itoa(len(run.Devices)), "-m", worker)
 	default:
 		return nil, fmt.Errorf("unsupported launcher %q", run.Launcher)
 	}
@@ -252,6 +257,9 @@ func (r *Runner) handleStructuredEvent(runID, raw string) error {
 	}
 	if value.Type == "" {
 		return errors.New("worker event type is empty")
+	}
+	if value.Type == "alert" {
+		return errors.New("alert is a reserved server event type")
 	}
 	if value.Type == "artifact_ready" {
 		return r.indexPreview(runID, value.Payload)
@@ -348,11 +356,12 @@ func (r *Runner) indexPreview(runID string, payload map[string]any) error {
 	}
 	defer file.Close()
 	modified := info.ModTime().UTC()
+	size := info.Size()
 	metadata["modified_at"] = modified.Format(time.RFC3339Nano)
-	metadata["size_bytes"] = info.Size()
+	metadata["size_bytes"] = size
 	metadata["extension"] = runartifact.Extension(relative)
 	if err := r.store.RecordArtifact(ctx, store.Artifact{
-		RunID: runID, Kind: "preview", RelativePath: relative, CreatedAt: modified, Metadata: metadata,
+		RunID: runID, Kind: "preview", RelativePath: relative, CreatedAt: modified, SizeBytes: &size, Metadata: metadata,
 	}); err != nil {
 		return err
 	}
@@ -383,11 +392,13 @@ func (r *Runner) publishAt(runID, eventType string, payload map[string]any, reli
 		}
 		return nil
 	}
-	id, err := r.store.RecordEvent(context.Background(), store.Event{RunID: runID, Type: eventType, CreatedAt: created, Payload: payload, Reliable: reliable})
+	event := store.Event{RunID: runID, Type: eventType, CreatedAt: created, Payload: payload, Reliable: reliable}
+	id, committed, err := r.recordWithAlerts(event)
 	if err != nil {
 		return err
 	}
 	r.hub.Publish(events.Event{ID: id, RunID: runID, Type: eventType, CreatedAt: created, Payload: payload, Reliable: reliable})
+	alerts.Publish(r.hub, committed)
 	return nil
 }
 
@@ -427,18 +438,28 @@ func (r *Runner) flushBatch() int {
 	}
 	batch := make([]store.Event, 0, len(items))
 	progress := make(map[string]store.ProgressUpdate)
+	var candidates []store.Event
 	for _, item := range items {
-		batch = append(batch, store.Event{RunID: item.runID, Type: item.eventType, CreatedAt: item.created, Payload: item.payload, Reliable: false})
+		event := store.Event{RunID: item.runID, Type: item.eventType, CreatedAt: item.created, Payload: item.payload, Reliable: false}
+		batch = append(batch, event)
+		if candidate, ok := alerts.Candidate(r.cfg.Alerts, event); ok {
+			candidates = append(candidates, candidate)
+		}
 		if item.progress != nil {
-			progress[item.runID] = *item.progress
+			if current, exists := progress[item.runID]; exists {
+				progress[item.runID] = store.ProgressUpdate{Step: max(current.Step, item.progress.Step), Epoch: max(current.Epoch, item.progress.Epoch)}
+			} else {
+				progress[item.runID] = *item.progress
+			}
 		}
 	}
-	ids, err := r.store.RecordEventsBatch(context.Background(), batch, progress)
+	ids, committed, err := r.store.RecordEventBatchWithAlerts(context.Background(), batch, progress, candidates)
 	if err != nil {
 		ids = make([]int64, len(items))
 		for i, event := range batch {
-			if id, single := r.store.RecordEvent(context.Background(), event); single == nil {
+			if id, findings, single := r.recordWithAlerts(event); single == nil {
 				ids[i] = id
+				committed = append(committed, findings...)
 			} else {
 				r.batchError = single
 			}
@@ -455,6 +476,7 @@ func (r *Runner) flushBatch() int {
 		}
 		r.hub.Publish(events.Event{ID: ids[i], RunID: item.runID, Type: item.eventType, CreatedAt: item.created, Payload: item.payload, Reliable: false})
 	}
+	alerts.Publish(r.hub, committed)
 	return len(items)
 }
 

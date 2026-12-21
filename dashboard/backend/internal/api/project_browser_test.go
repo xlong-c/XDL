@@ -56,7 +56,7 @@ func TestProjectBrowser(t *testing.T) {
 		"XDL_VIS_ROOT="+t.TempDir(),
 		"XDL_VIS_OUT="+filepath.Join(root, "artifacts", "project-workbench-visual"),
 		"XDL_VIS_SNAPSHOT="+filepath.Join(root, "dashboard", "templates", "workflows", "synthetic-cpu-demo.json"),
-		"PYTHONPATH="+root,
+		"PYTHONPATH="+root+string(os.PathListSeparator)+os.Getenv("PYTHONPATH"),
 	)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("project browser acceptance failed: %v\n%s", err, output)

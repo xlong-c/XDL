@@ -4,9 +4,10 @@ import 'uplot/dist/uPlot.min.css'
 import { api, formatDuration, MetricPoint, MetricSnapshot, MetricTrend, Run, TbRunInfo, TbRunSnapshot } from './api'
 import { CHART_AXIS, CHART_FONT, runColor } from './run_colors'
 import { seriesKey } from './run_metrics'
-import { devicesLabel, runLabel } from './run_archive'
+import { devicesLabel, recordIdLabel, runLabel, RunSourceBadge } from './run_archive'
 import type { Theme } from './theme'
 import { statusLabel, useI18n } from './i18n'
+import { TbArtifactPanel } from './tb_artifact_panel'
 
 export const WORKSPACE_LIMIT = 8
 export type AxisKind = 'step' | 'epoch' | 'relative' | 'wall'
@@ -41,7 +42,7 @@ export function reconcileCompareSelection(runs: Run[], ids: string[], limit = WO
 // 同名 run 用短 id 消歧.
 export function displayLabel(run: Run, counts: Map<string, number>): string {
   const name = runLabel(run)
-  return (counts.get(name) ?? 0) > 1 ? `${name} · ${run.id.slice(0, 6)}` : name
+  return (counts.get(name) ?? 0) > 1 ? `${name} · ${recordIdLabel(run.id).slice(0, 6)}` : name
 }
 
 export function emaSmooth(values: (number | null)[], weight: number): (number | null)[] {
@@ -293,7 +294,12 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
     const name = runLabel(run)
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
   }
-  const label = (run: Run): string => displayLabel(run, nameCounts)
+  const label = (run: Run): string => run.source
+    ? `[${run.source}] ${displayLabel(run, nameCounts).replace(/[,"\r\n]/g, ' ')}`
+    : displayLabel(run, nameCounts)
+  const overviewFor = (id: string, signal: AbortSignal, series?: string[]) => runs.find((run) => run.id === id)?.source
+    ? api.peerMetrics(id, series ? { series } : {}, signal)
+    : api.metrics(id, series ? { view: 'overview', series } : { view: 'overview' }, signal, projectId)
   const liveSelected = selected.filter((id) => activeRuns.some((run) => run.id === id))
   const selectedKey = liveSelected.join(',')
   const availableTags = useMemo(() => [...new Set(liveSelected.flatMap((id) => meta.current.get(id)?.available_series.map((item) => item.name) ?? []))].sort(), [liveSelected, selectedKey])
@@ -307,17 +313,13 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
     const controller = new AbortController()
     const missing = liveSelected.filter((id) => !meta.current.has(id))
     if (!missing.length) return
-    Promise.all(missing.map(async (id) => {
-      try {
-        return [id, await api.metrics(id, { view: 'overview' }, controller.signal, projectId)] as const
-      } catch {
-        return null
-      }
-    })).then((results) => {
-      if (controller.signal.aborted) return
-      for (const item of results) if (item) meta.current.set(item[0], item[1])
-      setVersion((value) => value + 1)
-    })
+    for (const id of missing) {
+      void overviewFor(id, controller.signal).then((snapshot) => {
+        if (controller.signal.aborted) return
+        meta.current.set(id, snapshot)
+        setVersion((value) => value + 1)
+      }).catch(() => { /* A failed source must not delay the remaining records. */ })
+    }
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedKey])
@@ -328,20 +330,16 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
     const controller = new AbortController()
     const missing = liveSelected.filter((id) => meta.current.has(id) && !cache.current.has(`${id}|${tagsKey}`))
     if (!missing.length || !effectiveTags.length) return
-    Promise.all(missing.map(async (id) => {
+    for (const id of missing) {
       const keys = (meta.current.get(id)?.available_series ?? [])
         .filter((item) => effectiveTags.includes(item.name))
         .map(seriesKey)
-      try {
-        return [id, await api.metrics(id, { view: 'overview', series: keys }, controller.signal, projectId)] as const
-      } catch {
-        return null
-      }
-    })).then((results) => {
-      if (controller.signal.aborted) return
-      for (const item of results) if (item) cache.current.set(`${item[0]}|${tagsKey}`, item[1])
-      setVersion((value) => value + 1)
-    })
+      void overviewFor(id, controller.signal, keys).then((snapshot) => {
+        if (controller.signal.aborted) return
+        cache.current.set(`${id}|${tagsKey}`, snapshot)
+        setVersion((value) => value + 1)
+      }).catch(() => { /* A failed source must not delay the remaining records. */ })
+    }
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedKey, tagsKey, metaKey])
@@ -392,6 +390,7 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
     return [...current, id]
   })
   const visible = matchRuns(activeRuns, query, status)
+  const charts = useRef<HTMLDivElement>(null)
   const statuses = [...new Set(activeRuns.map((run) => run.status))].sort()
   const snapshotFor = (id: string) => (source === 'native' ? cache.current.get(`${id}|${tagsKey}`) : meta.current.get(id))
   const entriesFor = (tag: string) => liveSelected.map((id, index) => {
@@ -414,12 +413,16 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
       <input className="cw-search" value={query} onInput={(event) => setQuery((event.target as HTMLInputElement).value)} placeholder={l('regex or name, e.g. resnet.*', '正则或名称，例如 resnet.*')} aria-label={l('Filter runs', '筛选运行')} />
       <select className="cw-status" value={status} onChange={(event) => setStatus((event.target as HTMLSelectElement).value)} aria-label={l('Filter status', '按状态筛选')}><option value="all">{l('all statuses', '全部状态')}</option>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, language)}</option>)}</select>
       {source === 'tfevents' && !loadedDir && <div className="console-empty">{l('Load a TensorBoard logdir inside the configured tb_roots.', '加载 tb_roots 允许范围内的 TensorBoard 日志目录。')}</div>}
-      <div className="cw-list">{visible.map((run) => {
+      <div className="cw-list" onKeyDown={(event) => {
+        if (event.key !== 'Enter' || event.isComposing || !selected.length) return
+        event.preventDefault()
+        charts.current?.focus()
+      }}>{visible.map((run) => {
         const index = selected.indexOf(run.id)
         return <label className="cw-item" key={run.id}>
           <input type="checkbox" checked={index >= 0} onChange={() => toggle(run.id)} aria-label={l(`Select ${label(run)}`, `选择 ${label(run)}`)} />
           <i style={{ background: index >= 0 ? runColor(index, theme) : 'var(--line)' }} />
-          <span className="cw-name">{label(run)}</span>
+          <span className="cw-name">{displayLabel(run, nameCounts)}</span><RunSourceBadge run={run} />
           <small>{statusLabel(run.status, language)}</small>
         </label>
       })}</div>
@@ -427,6 +430,8 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
         <button type="button" className="button subtle" onClick={() => updateSelected(visible.filter(selectable).slice(0, WORKSPACE_LIMIT).map((run) => run.id))}>{l('Select visible', '选择可见项')}</button>
         <button type="button" className="button subtle" onClick={() => updateSelected([])}>{l('Clear', '清空')}</button>
       </div>
+      {source === 'tfevents' && loadedDir && <TbArtifactPanel key={loadedDir} dir={loadedDir}
+        runs={tbInfos.filter((info) => liveSelected.includes(`tb:${loadedDir}:${info.name}`)).map((info) => info.name)} />}
     </aside>
     <div className="cw-main">
       <div className="cw-controls">
@@ -440,7 +445,7 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
       </div>
       {!selected.length && <div className="console-empty">{source === 'tfevents' && !loadedDir ? l('Load a logdir, then select runs to overlay.', '加载日志目录后选择运行进行叠加对比。') : l('Select runs on the left to overlay their recorded metrics. Read-only: nothing here writes to runs.', '在左侧选择运行以叠加对比已记录的指标。只读视图，不会写入任何运行状态。')}</div>}
       {selected.length > 0 && !effectiveTags.length && <div className="console-empty">{l('No scalar tags recorded in the selected runs yet.', '所选运行尚未记录任何标量 tag。')}</div>}
-      <div className="cw-charts">{effectiveTags.map((tag) => <WorkspaceChart key={tag} tag={tag} entries={entriesFor(tag)} axis={axis} smoothing={smoothing} logY={logY} theme={theme} labelOf={label} />)}</div>
+      <div className="cw-charts" ref={charts} tabIndex={-1} role="region" aria-label={l('Comparison charts', '对比图表')}>{effectiveTags.map((tag) => <WorkspaceChart key={tag} tag={tag} entries={entriesFor(tag)} axis={axis} smoothing={smoothing} logY={logY} theme={theme} labelOf={label} />)}</div>
       {selected.length > 0 && <table className="compare-table cw-table">
         <thead><tr><th>{l('RUN', '运行')}</th><th>{l('STATUS', '状态')}</th><th>{l('DEVICES', '设备')}</th><th>{l('STEPS', '步数')}</th><th>{l('DURATION', '耗时')}</th>{effectiveTags.map((tag) => <th key={tag}>{tag} · {l('LAST / BEST', '最新 / 最佳')}</th>)}</tr></thead>
         <tbody>{liveSelected.map((id, index) => {

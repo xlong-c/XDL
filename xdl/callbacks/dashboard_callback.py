@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from typing import Any, Callable, Dict, Mapping
 
@@ -13,6 +14,7 @@ from .base import Callback
 
 logger = logging.getLogger(__name__)
 EventSink = Callable[[str, Dict[str, Any], bool], None]
+_LOSS_TOKEN = re.compile(r"(?:^|[_/.: -])loss(?:$|[_/.: -])", re.IGNORECASE)
 
 
 class DashboardCallback(Callback):
@@ -42,12 +44,14 @@ class DashboardCallback(Callback):
         self._last_metric_emit = 0.0
         self._enabled = True
         self._sink_failed = False
+        self._reported_non_finite_loss = False
 
     def setup(self, trainer: Any, core_module: Any, stage: str) -> None:
         del stage
         is_main = getattr(trainer, "is_main_process", None)
         self._enabled = bool(is_main() if callable(is_main) else True)
         self._last_metric_emit = 0.0
+        self._reported_non_finite_loss = False
         bus = getattr(core_module, "record_bus", None)
         if bus is not None and self._enabled:
             bus.subscribe(self._consume)
@@ -56,19 +60,36 @@ class DashboardCallback(Callback):
         """总线消费者: 把 train_step 记录按 step 聚合成 metrics 事件 (限频)."""
         grouped: Dict[int, Dict[str, float]] = {}
         epochs: Dict[int, int] = {}
+        first_bad_step = None
+        if not self._reported_non_finite_loss:
+            for record in batch:
+                if (
+                    record.kind == "train_step"
+                    and record.value is not None
+                    and not math.isfinite(record.value)
+                    and _LOSS_TOKEN.search(record.tag)
+                ):
+                    first_bad_step = record.step
+                    self._reported_non_finite_loss = True
+                    break
         for record in batch:
             if record.kind != "train_step" or record.value is None:
                 continue
-            if record.step <= 0 or record.step % self.every_n_steps:
+            if record.step != first_bad_step and (
+                record.step <= 0 or record.step % self.every_n_steps
+            ):
                 continue
-            grouped.setdefault(record.step, {})[record.tag] = record.value
+            metrics = grouped.setdefault(record.step, {})
+            previous = metrics.get(record.tag)
+            if previous is None or math.isfinite(previous):
+                metrics[record.tag] = record.value
             epochs[record.step] = record.epoch
         for step, metrics in grouped.items():
             self._last_metric_emit = time.monotonic()
             self._emit(
                 "metrics",
                 {"global_step": step, "epoch": epochs[step], "metrics": metrics},
-                reliable=False,
+                reliable=step == first_bad_step,
             )
 
     def on_train_start(self, trainer: Any, core_module: Any) -> None:
@@ -124,6 +145,16 @@ class DashboardCallback(Callback):
     ) -> None:
         bus = getattr(core_module, "record_bus", None)
         if bus is not None:
+            # The worker wire encoder labels dropped non-finite values, but
+            # other record-bus users retain their original finite-only epochs.
+            payload = {
+                **payload,
+                "metrics": {
+                    tag: value
+                    for tag, value in payload["metrics"].items()
+                    if math.isfinite(value)
+                },
+            }
             bus.publish(
                 Record(
                     kind=kind,
@@ -205,9 +236,7 @@ class DashboardCallback(Callback):
         for key, value in metrics.items():
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
-            numeric = float(value)
-            if math.isfinite(numeric):
-                result[str(key)] = numeric
+            result[str(key)] = float(value)
         return result
 
 

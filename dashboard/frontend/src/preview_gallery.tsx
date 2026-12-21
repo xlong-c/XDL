@@ -5,8 +5,13 @@ import { useI18n } from './i18n'
 
 const filename = (image: Artifact) => image.path.split('/').pop() ?? image.path
 
-export function PreviewGallery({ images, copyPath }: { images: Artifact[]; copyPath: (path: string) => void }) {
+export function PreviewGallery({ images, copyPath, describeImage }: {
+  images: Artifact[]
+  copyPath?: (path: string) => void
+  describeImage?: (image: Artifact) => string
+}) {
   const { l, language } = useI18n()
+  const caption = describeImage ?? ((image: Artifact) => imageCaption(image, language))
   const [activePath, setActivePath] = useState('')
   const [comparePath, setComparePath] = useState('')
   const [shown, setShown] = useState(8)
@@ -28,9 +33,9 @@ export function PreviewGallery({ images, copyPath }: { images: Artifact[]; copyP
         <PreviewImage image={image} onOpen={() => { setComparePath(''); setActivePath(image.path) }} />
         <figcaption>
           <strong title={image.path}>{filename(image)}</strong>
-          <span>{imageCaption(image, language)}</span>
+          <span>{caption(image)}</span>
           {sampleId(image) && <span>{l('Sample', '样本')} {sampleId(image)}</span>}
-          <button className="button subtle artifact-button" type="button" onClick={() => copyPath(image.path)} aria-label={l(`Copy path for ${filename(image)}`, `复制 ${filename(image)} 的路径`)}>{l('Copy path', '复制路径')}</button>
+          {copyPath && <button className="button subtle artifact-button" type="button" onClick={() => copyPath(image.path)} aria-label={l(`Copy path for ${filename(image)}`, `复制 ${filename(image)} 的路径`)}>{l('Copy path', '复制路径')}</button>}
         </figcaption>
       </figure>)}
     </div>
@@ -38,18 +43,18 @@ export function PreviewGallery({ images, copyPath }: { images: Artifact[]; copyP
     <dialog className="preview-dialog" ref={dialog} aria-labelledby="preview-title" onClose={() => setActivePath('')}>
       {active && <>
         <header>
-          <div><h3 id="preview-title">{filename(active)}</h3><small>{sampleId(active) ? `${l('Sample', '样本')} ${sampleId(active)}` : imageCaption(active, language)}</small></div>
+          <div><h3 id="preview-title">{filename(active)}</h3><small>{sampleId(active) ? `${l('Sample', '样本')} ${sampleId(active)}` : caption(active)}</small></div>
           <button className="button subtle" type="button" onClick={() => dialog.current?.close()}>{l('Close', '关闭')}</button>
         </header>
         {options.length > 0 && <label className="preview-compare">{l('Compare same sample', '对比同一样本')} <select value={comparePath} onChange={(event) => setComparePath(event.currentTarget.value)}>
           <option value="">{l('Single image', '单张图像')}</option>
-          {options.map((item) => <option value={item.path} key={item.path}>{imageCaption(item, language)} · {filename(item)}</option>)}
+          {options.map((item) => <option value={item.path} key={item.path}>{caption(item)} · {filename(item)}</option>)}
         </select></label>}
         <div className={`preview-large-grid${compare ? ' comparing' : ''}`}>
           {[active, ...(compare ? [compare] : [])].map((image) => <figure key={image.path}>
             <PreviewImage image={image} />
-            <figcaption><strong>{filename(image)}</strong><span>{imageCaption(image, language)}</span>
-              <button className="button subtle artifact-button" type="button" onClick={() => copyPath(image.path)}>{l('Copy path', '复制路径')}</button>
+            <figcaption><strong>{filename(image)}</strong><span>{caption(image)}</span>
+              {copyPath && <button className="button subtle artifact-button" type="button" onClick={() => copyPath(image.path)}>{l('Copy path', '复制路径')}</button>}
             </figcaption>
           </figure>)}
         </div>

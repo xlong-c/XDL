@@ -5,9 +5,11 @@ package tbreader
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -45,6 +47,15 @@ func maskedCRC(data []byte) uint32 {
 
 // readFrame 读一个 TFRecord 帧并校验两处 masked CRC32C.
 func readFrame(r *bufio.Reader) ([]byte, error) {
+	return readFrameInto(r, nil, maxFrameBytes)
+}
+
+const maxFrameBytes = 64 << 20
+
+var errFrameLimit = errors.New("tfevents: frame too large for read budget")
+var errReadBudget = errors.New("tfevents: scan budget exhausted")
+
+func readFrameInto(r *bufio.Reader, reuse []byte, limit uint64) ([]byte, error) {
 	var header [12]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, err
@@ -53,10 +64,16 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 	if binary.LittleEndian.Uint32(header[8:12]) != maskedCRC(header[0:8]) {
 		return nil, fmt.Errorf("tfevents: length crc mismatch")
 	}
-	if length > 64<<20 {
-		return nil, fmt.Errorf("tfevents: frame too large (%d)", length)
+	if length > maxFrameBytes {
+		return nil, fmt.Errorf("%w (%d)", errFrameLimit, length)
 	}
-	payload := make([]byte, length)
+	if length > limit {
+		return nil, errReadBudget
+	}
+	if cap(reuse) < int(length) {
+		reuse = make([]byte, length)
+	}
+	payload := reuse[:length]
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return nil, err
 	}
@@ -72,6 +89,13 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 
 // walk 遍历 protobuf wire 字段; wire0/1/5 的数值放在 num, wire2 的字节放在 data.
 func walk(b []byte, visit func(field int, wire byte, data []byte, num uint64)) error {
+	return walkOffsets(b, func(field int, wire byte, data []byte, num uint64, _ int) {
+		visit(field, wire, data, num)
+	})
+}
+
+func walkOffsets(b []byte, visit func(field int, wire byte, data []byte, num uint64, offset int)) error {
+	size := len(b)
 	for len(b) > 0 {
 		key, n := binary.Uvarint(b)
 		if n <= 0 {
@@ -79,6 +103,9 @@ func walk(b []byte, visit func(field int, wire byte, data []byte, num uint64)) e
 		}
 		b = b[n:]
 		field, wire := int(key>>3), byte(key&7)
+		if key>>3 == 0 || key>>3 >= 1<<29 {
+			return fmt.Errorf("tfevents: invalid protobuf field number")
+		}
 		switch wire {
 		case 0:
 			v, n := binary.Uvarint(b)
@@ -86,12 +113,12 @@ func walk(b []byte, visit func(field int, wire byte, data []byte, num uint64)) e
 				return fmt.Errorf("tfevents: bad varint")
 			}
 			b = b[n:]
-			visit(field, wire, nil, v)
+			visit(field, wire, nil, v, 0)
 		case 1:
 			if len(b) < 8 {
 				return fmt.Errorf("tfevents: short fixed64")
 			}
-			visit(field, wire, nil, binary.LittleEndian.Uint64(b[:8]))
+			visit(field, wire, nil, binary.LittleEndian.Uint64(b[:8]), 0)
 			b = b[8:]
 		case 2:
 			l, n := binary.Uvarint(b)
@@ -99,13 +126,13 @@ func walk(b []byte, visit func(field int, wire byte, data []byte, num uint64)) e
 				return fmt.Errorf("tfevents: short length-delimited")
 			}
 			b = b[n:]
-			visit(field, wire, b[:l], 0)
+			visit(field, wire, b[:l], 0, size-len(b))
 			b = b[l:]
 		case 5:
 			if len(b) < 4 {
 				return fmt.Errorf("tfevents: short fixed32")
 			}
-			visit(field, wire, nil, uint64(binary.LittleEndian.Uint32(b[:4])))
+			visit(field, wire, nil, uint64(binary.LittleEndian.Uint32(b[:4])), 0)
 			b = b[4:]
 		default:
 			return fmt.Errorf("tfevents: unsupported wire type %d", wire)
@@ -178,8 +205,8 @@ func summaryScalars(summary []byte, emit func(tag string, value float64)) error 
 }
 
 // parseFile 提取一个 tfevents 文件里的全部 scalar 采样.
-func parseFile(path string) (map[string][]Point, error) {
-	file, err := os.Open(path)
+func parseFile(root *os.Root, path string) (map[string][]Point, error) {
+	file, err := openEventFile(root, path)
 	if err != nil {
 		return nil, err
 	}
@@ -256,10 +283,42 @@ func isEventFile(name string) bool {
 	return strings.HasPrefix(name, "events.out.tfevents.")
 }
 
+func openEventFile(root *os.Root, path string) (*os.File, error) {
+	if !filepath.IsLocal(path) || !isEventFile(filepath.Base(path)) {
+		return nil, fs.ErrInvalid
+	}
+	info, err := root.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fs.ErrInvalid
+	}
+	file, err := root.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		file.Close()
+		return nil, fs.ErrInvalid
+	}
+	return file, nil
+}
+
 // ReadDir 把 logdir 的子目录当 run (TB 惯例); logdir 自身含 event 文件时视为单 run.
 // 每 tag 按 step 排序并降采样到 maxPoints.
 func ReadDir(dir string, maxPoints int) ([]Run, error) {
-	entries, err := os.ReadDir(dir)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return ReadRoot(root, filepath.Base(filepath.Clean(dir)), maxPoints)
+}
+
+func ReadRoot(root *os.Root, selfName string, maxPoints int) ([]Run, error) {
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
@@ -267,10 +326,10 @@ func ReadDir(dir string, maxPoints int) ([]Run, error) {
 		maxPoints = 800
 	}
 	var runs []Run
-	var selfFiles []string
+	var selfFiles bool
 	for _, entry := range entries {
 		if entry.IsDir() {
-			run, err := readRun(filepath.Join(dir, entry.Name()), entry.Name(), maxPoints)
+			run, err := readRun(root, entry.Name(), entry.Name(), maxPoints)
 			if err != nil {
 				return nil, err
 			}
@@ -279,12 +338,12 @@ func ReadDir(dir string, maxPoints int) ([]Run, error) {
 			}
 			continue
 		}
-		if isEventFile(entry.Name()) {
-			selfFiles = append(selfFiles, entry.Name())
+		if entry.Type().IsRegular() && isEventFile(entry.Name()) {
+			selfFiles = true
 		}
 	}
-	if len(selfFiles) > 0 {
-		run, err := readRun(dir, filepath.Base(dir), maxPoints)
+	if selfFiles {
+		run, err := readRun(root, ".", selfName, maxPoints)
 		if err != nil {
 			return nil, err
 		}
@@ -294,18 +353,18 @@ func ReadDir(dir string, maxPoints int) ([]Run, error) {
 	return runs, nil
 }
 
-func readRun(dir, name string, maxPoints int) (Run, error) {
-	entries, err := os.ReadDir(dir)
+func readRun(root *os.Root, dir, name string, maxPoints int) (Run, error) {
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(dir))
 	if err != nil {
 		return Run{}, err
 	}
 	merged := make(map[string][]Point)
 	run := Run{Name: name}
 	for _, entry := range entries {
-		if entry.IsDir() || !isEventFile(entry.Name()) {
+		if !entry.Type().IsRegular() || !isEventFile(entry.Name()) {
 			continue
 		}
-		series, err := parseFile(filepath.Join(dir, entry.Name()))
+		series, err := parseFile(root, filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return Run{}, fmt.Errorf("run %s: %w", name, err)
 		}

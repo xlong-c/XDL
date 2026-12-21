@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Callable
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import Page, Route, expect, sync_playwright
@@ -17,6 +18,7 @@ HISTORY = "browser-history-20001"
 VALIDATION = "browser-validation"
 PREVIEW = "browser-preview"
 TYPED = "browser-typed"
+FAILED = "browser-failed"
 
 
 def request(path: str, *, post: bool = False) -> dict[str, Any]:
@@ -37,6 +39,38 @@ def select(page: Page, run: str) -> None:
     page.locator(".run-item").filter(has_text=run).click()
     expect(page.get_by_role("heading", name=run, exact=True)).to_be_visible()
     expect(page.get_by_role("region", name="Validation summary")).to_be_visible()
+
+
+def test_failure_digest(page: Page) -> None:
+    page.locator(".run-item").filter(has_text=FAILED).click()
+    expect(page.get_by_role("heading", name=FAILED, exact=True)).to_be_visible()
+    digest = page.locator(".failure-digest")
+    expect(digest.locator("summary")).to_contain_text("ValueError", timeout=25000)
+    expect(digest.locator("pre")).to_contain_text("Traceback (most recent call last)")
+    expect(digest.locator("pre")).to_contain_text("intentional CPU fixture failure")
+    print("CPU failure: worker traceback surfaced in Overview Facts", flush=True)
+
+
+def test_worker_log_history(page: Page) -> None:
+    select(page, HISTORY)
+    panel = page.locator(".worker-log")
+    lines = panel.get_by_label("Worker log entries").locator(".log-line")
+    expect(lines).to_have_count(100)
+    expect(lines.last).to_contain_text("100000")
+    search = panel.get_by_role("searchbox", name="Find")
+    search.fill("cursor-sentinel")
+    current = panel.locator(".worker-log-current")
+    expect(current).to_contain_text("oldest", timeout=45000)
+    expect(search).to_be_focused()
+    request("/fixture/log", post=True)
+    expect(panel.get_by_text("1/2 matches", exact=True)).to_be_visible()
+    expect(current).to_contain_text("oldest")
+    expect(search).to_be_focused()
+    search.press("Shift+Enter")
+    expect(current).to_contain_text("live")
+    search.fill("")
+    expect(lines).to_have_count(100)
+    print("Worker log: 100,000 rows, 100 mounted, pinned through SSE", flush=True)
 
 
 def event_trial(run: str, kind: str, gate: Path, visible: Callable[[], None]) -> None:
@@ -110,7 +144,7 @@ def test_live(page: Page) -> None:
         event_trial(PREVIEW, "artifact_ready", preview_root / gate, preview_visible)
         expect(page.locator(".run-subline .status-word")).to_have_text("running")
     with page.expect_response(
-        lambda response: response.url.endswith(f"/api/runs/{PREVIEW}/artifacts")
+        lambda response: urlsplit(response.url).path == f"/api/runs/{PREVIEW}/artifacts"
     ):
         request("/fixture/duplicate-preview", post=True)
     expect(gallery.locator("figure.preview-card")).to_have_count(3)
@@ -158,7 +192,11 @@ def test_typed_snapshot(page: Page) -> None:
         committed.update(request("/fixture/typed", post=True))
         route.fulfill(response=snapshot)
 
-    page.route(f"**/api/runs/{TYPED}/metrics?view=recent", hold_snapshot, times=1)
+    page.route(
+        re.compile(rf"/api/runs/{TYPED}/metrics\?view=recent(?:&|$)"),
+        hold_snapshot,
+        times=1,
+    )
     select(page, TYPED)
     metrics = page.get_by_role("region", name="Training metrics")
     expect(metrics).to_have_attribute("data-event-id", str(committed["id"]))
@@ -187,7 +225,7 @@ def test_typed_snapshot(page: Page) -> None:
     gallery.get_by_role("button", name="Retry image").click()
     expect(gallery.get_by_role("img", name="old.png")).to_be_visible()
     with page.expect_response(
-        lambda response: response.url.endswith(f"/api/runs/{TYPED}/artifacts")
+        lambda response: urlsplit(response.url).path == f"/api/runs/{TYPED}/artifacts"
     ):
         page.get_by_role("button", name="Refresh", exact=True).click()
     gallery.get_by_role("button", name="Open old.png").click()
@@ -267,7 +305,30 @@ def test_composer_and_compare(page: Page) -> None:
     dialog.get_by_label("Run name").press("Escape")
     expect(dialog).to_have_count(0)
     expect(trigger).to_be_focused()
-    page.get_by_role("navigation").get_by_role("button", name="Compare").click()
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_role("dialog", name="Command palette")
+    search = palette.get_by_role("searchbox")
+    expect(search).to_be_focused()
+    search.fill("Compare")
+    search.press("Enter")
+    expect(palette).to_have_count(0)
+    picker = page.get_by_role("region", name="Experiment comparison")
+    picker.get_by_role("button", name="Clear").click()
+    filter_runs = picker.get_by_role("textbox", name="Filter runs")
+    filter_runs.focus()
+    filter_runs.press("ControlOrMeta+k")
+    expect(palette).to_have_count(0)
+    page.keyboard.press("Tab")
+    expect(picker.get_by_label("Filter status")).to_be_focused()
+    for index in range(3):
+        page.keyboard.press("Tab")
+        check = picker.locator(".cw-list").get_by_role("checkbox").nth(index)
+        expect(check).to_be_focused()
+        page.keyboard.press("Space")
+        expect(check).to_be_checked()
+    page.keyboard.press("Enter")
+    expect(picker.get_by_role("region", name="Comparison charts")).to_be_focused()
+    print("Compare keyboard: palette, input guard, three runs, chart focus", flush=True)
     page.get_by_role("button", name="Select visible").click()
     chart = page.locator(".cw-chart").filter(
         has=page.get_by_label("train_loss comparison chart")
@@ -291,13 +352,17 @@ def main() -> None:
         browser = playwright.chromium.launch(
             executable_path=os.getenv("XDL_VIS_CHROMIUM")
         )
-        page = browser.new_page(viewport={"width": 1440, "height": 1080})
+        page = browser.new_page(
+            viewport={"width": 1440, "height": 1080}, locale="en-US"
+        )
         page.on("pageerror", lambda error: print(f"browser error: {error}", flush=True))
         page.goto(URL, wait_until="domcontentloaded")
         test_live(page)
+        test_composer_and_compare(page)
         test_typed_snapshot(page)
         test_history(page)
-        test_composer_and_compare(page)
+        test_worker_log_history(page)
+        test_failure_digest(page)
         browser.close()
 
 

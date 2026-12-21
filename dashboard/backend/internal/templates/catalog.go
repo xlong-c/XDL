@@ -47,11 +47,12 @@ type CatalogItem struct {
 }
 
 type Catalog struct {
-	dataRoot    string
-	dataRoots   []string
-	sources     map[string][]byte
-	definitions map[string]Definition
-	items       map[string]CatalogItem
+	dataRoot       string
+	dataRoots      []string
+	sources        map[string][]byte
+	definitionYAML map[string][]byte
+	definitions    map[string]Definition
+	items          map[string]CatalogItem
 }
 
 type catalogFile struct {
@@ -72,11 +73,12 @@ func load(catalogPath, projectRoot, dataRoot string, dataRoots []string) (*Catal
 		return nil, errors.New("template catalog requires a positive version and a templates array")
 	}
 	catalog := &Catalog{
-		dataRoots:   append([]string(nil), dataRoots...),
-		sources:     make(map[string][]byte),
-		dataRoot:    dataRoot,
-		definitions: make(map[string]Definition),
-		items:       make(map[string]CatalogItem),
+		dataRoots:      append([]string(nil), dataRoots...),
+		sources:        make(map[string][]byte),
+		definitionYAML: make(map[string][]byte),
+		dataRoot:       dataRoot,
+		definitions:    make(map[string]Definition),
+		items:          make(map[string]CatalogItem),
 	}
 	for _, item := range file.Templates {
 		if item.ID == "" || item.Definition == "" || item.SourceConfig == "" {
@@ -120,21 +122,24 @@ func load(catalogPath, projectRoot, dataRoot string, dataRoots []string) (*Catal
 		if err := validateDefinition(definition, item); err != nil {
 			return nil, err
 		}
-		itemData, err := json.Marshal(item)
-		if err != nil {
-			return nil, err
-		}
-		revision := sha256.New()
-		for _, data := range [][]byte{itemData, definitionData, sourceData} {
-			digest := sha256.Sum256(data)
-			revision.Write(digest[:])
-		}
-		definition.Revision = fmt.Sprintf("%x", revision.Sum(nil))
+		definition.Revision = definitionRevision(item, definitionData, sourceData)
 		catalog.sources[item.ID] = sourceData
+		catalog.definitionYAML[item.ID] = definitionData
 		catalog.items[item.ID] = item
 		catalog.definitions[item.ID] = definition
 	}
 	return catalog, nil
+}
+
+func definitionRevision(item CatalogItem, definitionData, sourceData []byte) string {
+	// CatalogItem has only JSON-serializable fields.
+	itemData, _ := json.Marshal(item)
+	revision := sha256.New()
+	for _, data := range [][]byte{itemData, definitionData, sourceData} {
+		digest := sha256.Sum256(data)
+		revision.Write(digest[:])
+	}
+	return fmt.Sprintf("%x", revision.Sum(nil))
 }
 
 func decodeYAML(data []byte, destination any) error {
@@ -333,8 +338,12 @@ func validateDefinition(definition Definition, item CatalogItem) error {
 func validateField(field Field, value any) error {
 	switch field.Type {
 	case "string", "data_directory":
-		if _, ok := value.(string); !ok {
+		text, ok := value.(string)
+		if !ok {
 			return errors.New("must be a string")
+		}
+		if len(field.Options) > 0 && !contains(field.Options, text) {
+			return errors.New("must be a listed option")
 		}
 	case "boolean":
 		if _, ok := value.(bool); !ok {
@@ -342,7 +351,7 @@ func validateField(field Field, value any) error {
 		}
 	case "integer":
 		number, ok := numericValue(value)
-		if !ok || math.Trunc(number) != number {
+		if !ok || math.Trunc(number) != number || number < float64(math.MinInt) || number >= -float64(math.MinInt) {
 			return errors.New("must be an integer")
 		}
 		if err := validateRange(field, number); err != nil {

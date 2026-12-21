@@ -81,7 +81,7 @@ func TestExportTfeventsRoundTrip(t *testing.T) {
 }
 
 func TestRecordSourceContract(t *testing.T) {
-	server, db, cfg := newTestServer(t, nil)
+	server, db, _ := newTestServer(t, nil)
 	ctx := context.Background()
 	if err := db.InsertRun(ctx, store.Run{ID: "src-run"}); err != nil {
 		t.Fatal(err)
@@ -110,7 +110,7 @@ func TestRecordSourceContract(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	cfg.TBRoots = []string{root}
+	server.cfg.TBRoots = []string{root}
 	runDir := filepath.Join(root, "tb-run")
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)

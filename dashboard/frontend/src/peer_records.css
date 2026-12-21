@@ -1,0 +1,12 @@
+.peer-source-badge {
+  display: inline-block;
+  max-width: 10ch;
+  padding: 1px 5px;
+  overflow: hidden;
+  vertical-align: middle;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font: 10px var(--mono);
+}

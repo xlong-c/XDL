@@ -46,7 +46,7 @@ func TestRunArtifactReady(t *testing.T) {
 	for _, item := range items {
 		switch item.Path {
 		case "previews/sample.png":
-			if item.Kind != "preview" || item.Metadata["sample_id"] != "sample" || item.Metadata["global_step"] != float64(32) || item.Metadata["epoch"] != float64(1) || item.SizeBytes == 0 {
+			if item.Kind != "preview" || item.Metadata["sample_id"] != "sample" || item.Metadata["global_step"] != float64(32) || item.Metadata["epoch"] != float64(1) || item.SizeBytes == nil || *item.SizeBytes == 0 {
 				t.Fatalf("scan removed event metadata: %+v", item)
 			}
 		case "old.webp":
@@ -54,7 +54,7 @@ func TestRunArtifactReady(t *testing.T) {
 				t.Fatalf("invalid legacy fallback: %+v", item)
 			}
 		case "checkpoints/epoch_1":
-			if item.Kind != "checkpoint" || item.URL != "" || item.SizeBytes == 0 {
+			if item.Kind != "checkpoint" || item.URL != "" || item.SizeBytes == nil || *item.SizeBytes == 0 {
 				t.Fatalf("invalid checkpoint: %+v", item)
 			}
 		default:
@@ -179,7 +179,7 @@ func assertRecordedCheckpoint(t *testing.T, server *Server, runID, checkpoint, r
 		t.Fatalf("run checkpoint_path = %v, want %q", run["checkpoint_path"], checkpoint)
 	}
 	for _, item := range indexed.Artifacts {
-		if item.Path == relative && item.Kind == "checkpoint" && item.ResumeAllowed != nil && *item.ResumeAllowed && item.SizeBytes > 0 {
+		if item.Path == relative && item.Kind == "checkpoint" && item.ResumeAllowed != nil && *item.ResumeAllowed && item.SizeBytes != nil && *item.SizeBytes > 0 {
 			return indexed.Artifacts
 		}
 	}

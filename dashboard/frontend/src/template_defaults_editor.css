@@ -1,0 +1,10 @@
+.template-defaults-editor textarea,
+.template-defaults-preview pre {
+  font-family: var(--mono);
+}
+
+.template-defaults-preview pre {
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

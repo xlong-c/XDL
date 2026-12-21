@@ -1,21 +1,24 @@
 import { render } from 'preact'
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
-import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, Copy, FileText, FolderKanban, FolderOpen, Gauge, GitBranch, GitCompare, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, Terminal, X } from 'lucide-preact'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, FileText, FolderKanban, FolderOpen, Gauge, GitBranch, GitCompare, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, X } from 'lucide-preact'
 import './styles.css'
-import { api, Artifact, DashboardEvent, Experiment, formatBytes, formatDuration, Project, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
+import { api, DashboardEvent, Experiment, formatBytes, formatDuration, Project, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
 import { ScriptInspector } from './script_inspector'
 import { WorkflowEditor } from './workflow_editor'
 import { RunMetricsPanel } from './run_metrics_panel'
 import { useRunStream } from './run_stream'
+import { WorkerLogPanel } from './worker_log_panel'
 import { applyTheme, initialTheme, Theme } from './theme'
-import { PreviewGallery } from './preview_gallery'
-import { imageArtifacts } from './run_artifacts'
+import { ArtifactPanel } from './artifact_panel'
 import { GpuTelemetry, GpuOwner } from './gpu_telemetry'
 import { ACTIVE_STATUSES, COMPARE_LIMIT, RunMatrix } from './run_matrix'
 import { ComparePanel } from './compare_panel'
 import { runColor } from './run_colors'
 import { RunArchive } from './run_archive'
+import { runLabel } from './run_archive'
+import { CommandPalette, useCommandShortcut, type DashboardView, type PaletteCommand } from './command_palette'
 import { HostSignals } from './host_signals'
+import { AlertBanner, AlertBell, useHealthAlerts } from './health_alerts'
 import { CompareWorkspace, defaultCompareSelection, reconcileCompareSelection, WORKSPACE_LIMIT } from './compare_workspace'
 import { ProjectPicker } from './project_picker'
 import { ProjectWorkbench } from './project_workbench'
@@ -33,7 +36,9 @@ function storedWorkspaceSelection(projectId: string, runs: Run[]): string[] {
       const parsed: unknown = JSON.parse(raw)
       if (Array.isArray(parsed)) {
         const ids = parsed.filter((id): id is string => typeof id === 'string')
-        const valid = reconcileCompareSelection(runs, ids, WORKSPACE_LIMIT)
+        // Peer records arrive independently of the local project refresh.
+        const local = new Set(runs.map((run) => run.id))
+        const valid = [...new Set(ids)].filter((id) => local.has(id) || id.startsWith('peer/')).slice(0, WORKSPACE_LIMIT)
         if (valid.length || ids.length === 0) return valid
       }
     } catch {
@@ -64,16 +69,50 @@ function Dashboard() {
   const { l, language, setLanguage } = useI18n()
   const [templates, setTemplates] = useState<Template[]>([])
   const [runs, setRuns] = useState<Run[]>([])
+  const [peerRuns, setPeerRuns] = useState<Run[]>([])
+  const [unavailablePeers, setUnavailablePeers] = useState<string[]>([])
+  const [peerRequestFailed, setPeerRequestFailed] = useState(false)
+  const federatedRuns = useMemo(() => {
+    const local = new Set(runs.map((run) => run.id))
+    return [...runs, ...peerRuns.filter((run) => !local.has(run.id))]
+  }, [runs, peerRuns])
   const [selectedId, setSelectedId] = useState<string>('')
   const [resuming, setResuming] = useState(false)
   const resumeRequest = useRef(false)
+  const [rerunning, setRerunning] = useState('')
+  const rerunPending = useRef(false)
   const [system, setSystem] = useState<SystemSnapshot>({})
   const [showComposer, setShowComposer] = useState(false)
   const composerOpening = useRef(false)
   const [catalogError, setCatalogError] = useState('')
   const [systemOnline, setSystemOnline] = useState(false)
   const [notice, setNotice] = useState('')
-  const [view, setView] = useState<'overview' | 'projects' | 'scripts' | 'workflow' | 'archive' | 'host' | 'compare'>('overview')
+  const [view, setView] = useState<DashboardView>('overview')
+  const observingPeers = view === 'archive' || view === 'compare'
+  useEffect(() => {
+    if (!observingPeers) return
+    const controller = new AbortController()
+    let timer: number | undefined
+    const refresh = async () => {
+      try {
+        const response = await api.peerRuns(controller.signal)
+        if (controller.signal.aborted) return
+        setPeerRuns(response.runs)
+        setUnavailablePeers(response.unavailable)
+        setPeerRequestFailed(false)
+      } catch {
+        if (controller.signal.aborted) return
+        setPeerRuns([])
+        setUnavailablePeers([])
+        setPeerRequestFailed(true)
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(refresh, 5_000)
+      }
+    }
+    void refresh()
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [observingPeers])
+  const [showCommands, setShowCommands] = useState(false)
   const [entry, setEntry] = useState('')
   const [theme, setTheme] = useState<Theme>(initialTheme)
   const [compareIds, setCompareIds] = useState<string[]>([])
@@ -83,10 +122,15 @@ function Dashboard() {
   const [projectId, setProjectId] = useState<string>(() => window.localStorage.getItem('xdl.current.project') ?? '')
   const [experiment, setExperiment] = useState<Experiment | null>(null)
   const [showProjectPicker, setShowProjectPicker] = useState(false)
+  const openCommands = useCallback(() => setShowCommands(true), [])
+  useCommandShortcut(openCommands, showCommands || showComposer || showProjectPicker)
 
   useEffect(() => { applyTheme(theme) }, [theme])
 
   const currentProject = projects.find((project) => project.id === projectId) ?? projects[0]
+  const healthAlerts = useHealthAlerts(currentProject?.id)
+  const activeProject = useRef(currentProject?.id)
+  activeProject.current = currentProject?.id
   const selectedRun = runs.find((run) => run.id === selectedId) ?? runs[0]
   const selectedTemplate = templates.find((template) => template.id === selectedRun?.template_id)
 
@@ -209,6 +253,29 @@ function Dashboard() {
     }
   }
 
+  const openRun = (id: string) => {
+    setSelectedId(id)
+    setView('overview')
+  }
+
+  const rerunFromArchive = async (id: string) => {
+    const scope = currentProject?.id
+    if (!scope || rerunPending.current || !runs.some((run) => run.id === id)) return
+    rerunPending.current = true
+    setRerunning(id)
+    try {
+      const run = await api.rerun(id, scope)
+      if (activeProject.current !== scope) return
+      setRuns((current) => [run, ...current.filter((item) => item.id !== run.id)])
+      openRun(run.id)
+    } catch (error) {
+      if (activeProject.current === scope) setNotice(error instanceof Error ? error.message : l('Failed to rerun', '重跑失败'))
+    } finally {
+      rerunPending.current = false
+      setRerunning('')
+    }
+  }
+
   const onlineRuns = runs.filter((run) => ACTIVE.has(run.status)).length
   const activeRuns = runs.filter((run) => ACTIVE.has(run.status))
   const runColors: Record<string, string> = Object.fromEntries(activeRuns.map((run, index) => [run.id, runColor(index, theme)]))
@@ -248,6 +315,15 @@ function Dashboard() {
     setView('projects')
   }
 
+  const destinations: [DashboardView, string, string][] = [
+    ['overview', 'Overview', '概览'], ['projects', 'Projects', '项目'], ['scripts', 'Training scripts', '训练脚本'],
+    ['workflow', 'Workflow editor', '工作流编辑器'], ['compare', 'Compare', '对比'], ['archive', 'Run archive', '运行归档'], ['host', 'Host signals', '主机信号'],
+  ]
+  const commands: PaletteCommand[] = destinations.map(([id, en, zh]) => ({ id, label: l(en, zh), keywords: `${en} ${zh}`, action: () => setView(id) }))
+  if (selectedRun?.status === 'running') commands.push({ id: 'pause', label: l('Pause focused run', '暂停当前运行'), action: () => void runAction('pause') })
+  if (selectedRun?.status === 'paused') commands.push({ id: 'resume', label: l('Resume focused run', '继续当前运行'), action: () => void runAction('resume') })
+  for (const run of runs) commands.push({ id: `run:${run.id}`, label: `${runLabel(run)} · ${run.id.slice(0, 6)}`, keywords: run.id, action: () => openRun(run.id) })
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand-mark"><span className="brand-glyph">X</span><div><strong>XDL</strong><small>{l('training observatory', '训练观测台')}</small></div></div>
@@ -256,7 +332,7 @@ function Dashboard() {
         <button className={`nav-item ${view === 'projects' ? 'active' : ''}`} aria-current={view === 'projects' ? 'page' : undefined} onClick={() => setView('projects')}><FolderKanban size={16} /> {l('Projects', '项目')} <span className="nav-count muted">{projects.length || ''}</span></button>
         <button className={`nav-item ${view === 'scripts' ? 'active' : ''}`} aria-current={view === 'scripts' ? 'page' : undefined} onClick={() => {setEntry(''); setView('scripts')}}><GitBranch size={16} /> {l('Training scripts', '训练脚本')}</button>
         <button className={`nav-item ${view === 'compare' ? 'active' : ''}`} onClick={() => setView('compare')}><GitCompare size={16} /> {l('Compare', '对比')} <span className="nav-count muted">{workspaceIds.length || ''}</span></button>
-        <button className={`nav-item ${view === 'archive' ? 'active' : ''}`} onClick={() => setView('archive')}><Layers3 size={16} /> {l('Run archive', '运行归档')} <span className="nav-count muted">{runs.length}</span></button>
+        <button className={`nav-item ${view === 'archive' ? 'active' : ''}`} onClick={() => setView('archive')}><Layers3 size={16} /> {l('Run archive', '运行归档')} <span className="nav-count muted">{federatedRuns.length}</span></button>
         <button className={`nav-item ${view === 'host' ? 'active' : ''}`} onClick={() => setView('host')}><Activity size={16} /> {l('Host signals', '主机信号')} <span className={`signal-dot ${systemOnline ? 'online' : ''}`} /></button>
       </nav>
       <div className="sidebar-footer"><div className="tiny-label">{l('CONTROL PLANE', '控制平面')}</div><div className="ssh-line"><span className="signal-dot online" /> {l('loopback / SSH', '本机回环 / SSH')}</div><div className="version">{l('dashboard 0.1 / xdl runtime', 'dashboard 0.1 / xdl 运行时')}</div></div>
@@ -266,6 +342,7 @@ function Dashboard() {
       <header className="topbar">
         <div>{view === 'scripts' ? <><div className="eyebrow">{l('TRAINING INSPECTOR', '训练检查器')}</div><h1>{currentProject?.name} <span className="slash">/</span> {l('Training scripts', '训练脚本')}</h1></> : view === 'projects' ? <><div className="eyebrow">{l('PROJECT WORKBENCH', '项目工作台')}</div><h1>{currentProject?.name ?? l('Projects', '项目')} <span className="slash">/</span> {l('experiments', '实验')}</h1></> : view === 'workflow' ? <><div className="eyebrow">{l('WORKFLOW BUILDER', '工作流构建器')}</div><h1>{experiment?.name ?? l('Blank canvas', '空白画布')} <span className="slash">/</span> {l('training graph', '训练图')}</h1></> : view === 'compare' ? <><div className="eyebrow">{l('EXPERIMENT COMPARISON', '实验对比')}</div><h1>{l('Compare', '对比')} <span className="slash">/</span> {l('recorded metrics', '已记录指标')}</h1></> : view === 'archive' ? <><div className="eyebrow">{l('RUN ARCHIVE', '运行归档')}</div><h1>{l('All runs', '全部运行')} <span className="slash">/</span> {l('history', '历史')}</h1></> : view === 'host' ? <><div className="eyebrow">{l('HOST TELEMETRY', '主机遥测')}</div><h1>{l('Host signals', '主机信号')} <span className="slash">/</span> {l('live + history', '实时 + 历史')}</h1></> : <><div className="eyebrow">{l('LOCAL TRAINING CONTROL', '本地训练控制')}</div><h1>{l('Run room', '运行室')} <span className="slash">/</span> {l('overview', '概览')}</h1></>}</div>
         <div className="top-actions">
+          <AlertBell feed={healthAlerts} onOpenRun={openRun} />
           <button type="button" className="project-chip" onClick={() => setShowProjectPicker(true)} title={currentProject?.project_root ?? l('Select project', '选择项目')}>
             <FolderKanban size={15} />
             <span><strong>{currentProject?.name ?? l('Select project', '选择项目')}</strong><small>{experiment?.name ?? (currentProject ? l('No experiment selected', '未选择实验') : l('Create or open a project', '新建或打开项目'))}</small></span>
@@ -277,6 +354,7 @@ function Dashboard() {
           <button type="button" className="lang-toggle" title={l('Switch to Chinese', '切换到英文')} aria-label={l('Switch language to Chinese', '切换界面语言为英文')} onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}>
             <span className={language === 'zh' ? 'active' : ''}>中</span><i>/</i><span className={language === 'en' ? 'active' : ''}>EN</span>
           </button>
+          <button type="button" className="button subtle" title={l('Command palette (Ctrl/⌘+K)', '命令面板 (Ctrl/⌘+K)')} aria-label={l('Open command palette', '打开命令面板')} onClick={openCommands}>Ctrl/⌘ K</button>
           <div className="clock-chip"><span className="signal-dot online" />{systemOnline ? l('LIVE TELEMETRY', '实时遥测') : l('CONNECTING', '连接中')}</div>
           {view === 'workflow' ? <>
             <button className="button subtle" onClick={() => setView('overview')}><Gauge size={15} /> {l('Open monitor', '打开监控')}</button>
@@ -292,6 +370,7 @@ function Dashboard() {
       </header>
 
       {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title={l('Dismiss', '关闭')} onClick={() => setNotice('')}><X size={15} /></button></div>}
+      {observingPeers && (peerRequestFailed || unavailablePeers.length > 0) && <div className="notice" role="status"><CircleAlert size={15} /> {peerRequestFailed ? l('Remote records unavailable', '远端记录暂不可用') : `${l('Unavailable peers', '暂不可用的远端')}: ${unavailablePeers.join(', ')}`}</div>}
 
       {view === 'projects' ? (currentProject
         ? <ProjectWorkbench
@@ -312,7 +391,8 @@ function Dashboard() {
           scope={currentProject ? { projectId: currentProject.id, experimentId: experiment?.id, revision: experiment?.revision } : undefined}
           initialSnapshot={experiment?.workflow}
           onExperimentSaved={setExperiment}
-        /> : view === 'compare' ? <CompareWorkspace key={currentProject?.id ?? 'none'} runs={runs} selectedIds={workspaceIds} onSelectedChange={changeWorkspaceIds} theme={theme} onNotice={setNotice} projectId={currentProject?.id} /> : view === 'archive' ? <RunArchive runs={runs} onOpen={(id) => { setSelectedId(id); setView('overview') }} /> : view === 'host' ? <HostSignals system={system} online={systemOnline} /> : <>
+        /> : view === 'compare' ? <CompareWorkspace key={currentProject?.id ?? 'none'} runs={federatedRuns} selectedIds={workspaceIds} onSelectedChange={changeWorkspaceIds} theme={theme} onNotice={setNotice} projectId={currentProject?.id} /> : view === 'archive' ? <RunArchive runs={federatedRuns} onOpen={openRun} onRerun={(id) => void rerunFromArchive(id)} rerunning={rerunning} /> : view === 'host' ? <HostSignals system={system} online={systemOnline} /> : <>
+        <AlertBanner alert={healthAlerts.alerts[0]} onOpenRun={openRun} />
         <ConsoleStatus run={selectedRun} />
         <RunMatrix runs={runs} compareIds={compareIds} onToggleCompare={toggleCompare} onSelect={setSelectedId} theme={theme} projectId={currentProject?.id} />
         <section className="console-grid">
@@ -332,6 +412,7 @@ function Dashboard() {
         </section>
       </>}
     </main>
+    {showCommands && <CommandPalette commands={commands} onClose={() => setShowCommands(false)} />}
     {showProjectPicker && <ProjectPicker projects={projects} onClose={() => setShowProjectPicker(false)} onCreated={projectCreated} onNotice={setNotice} />}
     {showComposer && <RunComposer templates={templates} catalogError={catalogError} gpus={system.gpus ?? []} projectId={currentProject?.id} experimentId={experiment?.id} onClose={() => setShowComposer(false)} onCreated={(run) => { setShowComposer(false); setSelectedId(run.id); refreshRuns() }} />}
   </div>
@@ -381,6 +462,19 @@ function HostBox({ system }: { system: SystemSnapshot }) {
 
 function RunRail({ runs, selectedId, onSelect, onNew }: { runs: Run[]; selectedId: string; onSelect: (id: string) => void; onNew: () => void }) {
   const { l, language } = useI18n()
+  const queued = runs.filter((run) => run.status === 'queued')
+  const ordered = [
+    ...queued.sort((a, b) => (a.queue_position ?? Number.MAX_SAFE_INTEGER) - (b.queue_position ?? Number.MAX_SAFE_INTEGER)),
+    ...runs.filter((run) => run.status !== 'queued'),
+  ]
+  const etaLabel = (run: Run) => {
+    if (!run.estimated_start) return null
+    const start = new Date(run.estimated_start)
+    if (!Number.isFinite(start.getTime())) return null
+    const sameDay = start.toDateString() === new Date().toDateString()
+    const time = start.toLocaleString(language, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(!sameDay && { month: 'short', day: 'numeric' }) })
+    return run.devices?.length ? l(`~${time} GPU start`, `预计 ${time} 开卡`) : l(`~${time} CPU start`, `预计 ${time} 启动 CPU`)
+  }
   const progress = (run: Run) => {
     const total = run.total_train_steps
     if (total && total > 0) return Math.min(100, Math.max(0, run.last_step / total * 100))
@@ -389,9 +483,11 @@ function RunRail({ runs, selectedId, onSelect, onNew }: { runs: Run[]; selectedI
   return <aside className="run-rail" id="runs">
     <div className="rail-head"><div><div className="eyebrow">{l('WORK QUEUE', '工作队列')}</div><h2>{l('Runs', '运行')}</h2></div><button className="icon-button accent" title={l('Create a new run', '新建运行')} onClick={onNew}><ListPlus size={17} /></button></div>
     <div className="run-filter"><span>{l('ALL RUNS', '全部运行')}</span><span>{runs.length.toString().padStart(2, '0')}</span></div>
-    <div className="run-list">{runs.length ? runs.map((run) => <button className={`run-item ${run.id === selectedId ? 'selected' : ''}`} key={run.id} onClick={() => onSelect(run.id)}>
+    {queued.length > 0 && <div className="run-filter">{l('Scan order; non-overlapping resources may start first. Times are estimates, not reservations.', '按检查顺序显示；资源不相交可先启动。时间为估算，不是预约。')}</div>}
+    <div className="run-list">{ordered.length ? ordered.map((run) => <button className={`run-item ${run.id === selectedId ? 'selected' : ''}`} key={run.id} onClick={() => onSelect(run.id)}>
       <div className="run-item-top"><span className={`status-marker ${run.status}`} /><strong>{run.config?.workflow_name ?? run.config?.name ?? run.template_id}{run.parent_run_id ? l(` · resume ${run.parent_run_id.slice(0, 6)}`, ` · 续训 ${run.parent_run_id.slice(0, 6)}`) : ''}</strong><ChevronRight size={14} /></div>
       <div className="run-item-meta"><span>{statusLabel(run.status, language)}</span><span>{l(`${run.last_step} steps / epoch ${run.last_epoch}`, `${run.last_step} 步 / 第 ${run.last_epoch} 轮`)}</span></div>
+      {run.status === 'queued' && run.queue_position !== undefined && <div className="run-item-meta"><span>{l(`${run.queue_position - 1} ahead`, `前面还有 ${run.queue_position - 1} 个`)}</span><span>{etaLabel(run)}</span></div>}
       <div className="run-progress"><span style={{ width: `${progress(run)}%` }} /></div>
     </button>) : <div className="empty-list">{l('No runs yet', '暂无运行记录')}</div>}</div>
     <button className="rail-new" onClick={onNew}><Plus size={15} /> {l('queue a run', '排队新运行')}</button>
@@ -456,26 +552,28 @@ function RunPanels({ run, template, applyRunState, refreshRuns, onAction, runs, 
           ? <ComparePanel runs={compareRuns} colors={colors} theme={theme} onExit={onExitCompare} onOpenWorkspace={onOpenWorkspace} projectId={projectId} />
           : <RunMetricsPanel runId={run.id} snapshot={stream.snapshot} state={stream.state} onRetry={stream.retry} theme={theme} projectId={projectId} />}
       </div>
-      <LogPanel logs={stream.logs} />
+      <WorkerLogPanel key={`${projectId ?? ''}:${run.id}`} runId={run.id} projectId={projectId} logs={stream.logs} logRevision={stream.logRevision} />
     </div>
     <div className="console-col console-right">
-      <RunFacts run={run} template={template} />
+      <RunFacts run={run} template={template} projectId={projectId} />
       <RunRail runs={runs} selectedId={selectedId} onSelect={onSelect} onNew={onNew} />
       <ArtifactPanel run={run} revision={revision} onResume={onResume} resuming={resuming} projectId={projectId} />
     </div>
   </>
 }
 
-function LogPanel({ logs }: { logs: DashboardEvent[] }) {
-  const { l } = useI18n()
-  return <section className="log-panel console-log">
-    <div className="panel-head compact"><div><div className="eyebrow">{l('STREAM / STDOUT + STDERR', '输出流 / STDOUT + STDERR')}</div><h3>{l('Worker log', '工作进程日志')}</h3></div><Terminal size={16} /></div>
-    <div className="log-body">{logs.length ? logs.map((log) => <div className="log-line" key={`${log.id}-${log.created_at}`}><time>{new Date(log.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span className={log.payload.stream === 'stderr' ? 'stderr' : ''}>{String(log.payload.message ?? '')}</span></div>) : <div className="log-empty">{l('No worker output', '暂无工作进程输出')}</div>}</div>
-  </section>
-}
-
-function RunFacts({ run, template }: { run: Run; template?: Template }) {
+function RunFacts({ run, template, projectId }: { run: Run; template?: Template; projectId?: string }) {
   const { l, language } = useI18n()
+  const [detail, setDetail] = useState<Run>()
+  useEffect(() => {
+    if (run.status !== 'failed') return
+    const controller = new AbortController()
+    void api.run(run.id, projectId, controller.signal).then((value) => {
+      if (!controller.signal.aborted) setDetail(value)
+    }).catch(() => { /* Older runs and unavailable details keep the error fallback. */ })
+    return () => controller.abort()
+  }, [run.id, run.status, run.updated_at, projectId])
+  const digest = run.failure_digest ?? detail?.failure_digest
   return <section className="facts-panel">
     <div className="panel-head compact"><div><div className="eyebrow">{l('RUN RECORD', '运行记录')}</div><h3>{l('Facts', '详情')}</h3></div><Archive size={16} /></div>
     <dl>
@@ -488,92 +586,11 @@ function RunFacts({ run, template }: { run: Run; template?: Template }) {
       <div><dt>{l('Output', '输出目录')}</dt><dd title={run.output_dir}>{run.output_dir.split('/').pop()}</dd></div>
     </dl>
     {run.error_message && <div className="fact-error"><CircleAlert size={14} />{run.error_message}</div>}
-  </section>
-}
-
-function ArtifactPanel({ run, revision, onResume, resuming, projectId }: {
-  run: Run
-  revision: number
-  onResume: (path: string) => void
-  resuming: boolean
-  projectId?: string
-}) {
-  const { l } = useI18n()
-  const [artifacts, setArtifacts] = useState<Artifact[] | null>(null)
-  const [error, setError] = useState('')
-  const [retry, setRetry] = useState(0)
-  const [copyMessage, setCopyMessage] = useState('')
-  const requested = useRef(0)
-  const refresh = useRef<() => void>(() => undefined)
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer = 0
-    let inFlight = false
-    const schedule = () => {
-      if (controller.signal.aborted || inFlight || timer) return
-      timer = window.setTimeout(load, 120)
-    }
-    const load = async () => {
-      timer = 0
-      inFlight = true
-      const version = requested.current
-      try {
-        const result = await api.artifacts(run.id, controller.signal, projectId)
-        if (!controller.signal.aborted) {
-          setArtifacts(result.artifacts)
-          setError('')
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : l('Request failed', '请求失败'))
-      } finally {
-        inFlight = false
-        if (requested.current > version) schedule()
-      }
-    }
-    refresh.current = schedule
-    return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [run.id, projectId])
-  useEffect(() => {
-    requested.current += 1
-    refresh.current()
-  }, [run.id, revision, retry])
-
-  const copyPath = async (relativePath: string) => {
-    const path = `${run.output_dir.replace(/\/$/, '')}/${relativePath}`
-    try {
-      await navigator.clipboard.writeText(path)
-      setCopyMessage(l('Path copied', '路径已复制'))
-    } catch {
-      setCopyMessage(l(`Could not copy. Path: ${path}`, `复制失败。路径：${path}`))
-    }
-  }
-
-  const checkpoints = artifacts?.filter((item) => item.kind === 'checkpoint') ?? []
-  const totalBytes = checkpoints.reduce((total, item) => total + (item.size_bytes ?? 0), 0)
-  return <section className="facts-panel artifact-panel" id="artifacts">
-    <div className="panel-head compact"><div><div className="eyebrow">{l('OUTPUT / CHECKPOINTS', '输出 / 检查点')}</div><h3>{l('Artifacts', '产物')}</h3></div><button className="button subtle artifact-button" type="button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> {l('Refresh', '刷新')}</button></div>
-    {!artifacts && !error && <div className="artifact-feedback" role="status">{l('Loading artifacts…', '正在加载产物…')}</div>}
-    {error && <div className="artifact-feedback">
-      <div className="fact-error" role="alert"><CircleAlert size={14} /><span>{l('Unable to load artifacts.', '产物加载失败。')} {error}</span></div>
-      <button className="button subtle artifact-button" onClick={() => setRetry((value) => value + 1)}><RotateCcw size={13} /> {l('Retry', '重试')}</button>
-    </div>}
-    {artifacts && <>
-      <div className="artifact-summary">{l(`${checkpoints.length} checkpoints`, `${checkpoints.length} 个检查点`)} <span>{formatBytes(totalBytes)}</span></div>
-      {checkpoints.length ? <ul className="artifact-list">{checkpoints.map((item) => {
-        const name = item.path.split('/').pop()
-        return <li key={`${item.kind}:${item.path}`}>
-          <span className="status-marker" />
-          <span title={item.path}>{name}</span>
-          <small>{item.kind === 'checkpoint' ? formatBytes(item.size_bytes) : item.kind}</small>
-          <div className="artifact-actions">
-            <button className="button subtle artifact-button" aria-label={l(`Copy path for ${name}`, `复制 ${name} 的路径`)} onClick={() => copyPath(item.path)}><Copy size={13} /> {l('Copy path', '复制路径')}</button>
-            {item.kind === 'checkpoint' && item.resume_allowed && !run.config?.script_path && !ACTIVE.has(run.status) && <button className="button subtle artifact-button" aria-label={l(`Resume from ${name}`, `从 ${name} 恢复`)} disabled={resuming} onClick={() => onResume(item.path)}><RotateCcw size={13} /> {l('Resume', '恢复')}</button>}
-          </div>
-        </li>
-      })}</ul> : <div className="artifact-feedback">{l('No indexed checkpoints', '暂无已索引的检查点')}</div>}
-      <PreviewGallery images={imageArtifacts(artifacts)} copyPath={copyPath} />
-    </>}
-    {copyMessage && <div className="artifact-feedback" role="status">{copyMessage}</div>}
+    {digest && <details className="failure-digest" open>
+      <summary>{l('Failure digest', '失败诊断')} · <code>{digest.exception_type}</code></summary>
+      {digest.last_batch && <small>{l('Last reported batch', '最后上报批次')} · {l('step', '步')} {digest.last_batch.global_step ?? '—'} · {l('epoch', '轮')} {digest.last_batch.epoch ?? '—'}</small>}
+      <pre tabIndex={0}>{digest.stderr_tail.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')}</pre>
+    </details>}
   </section>
 }
 

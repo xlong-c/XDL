@@ -60,6 +60,7 @@ type Run struct {
 	LastEpoch       int
 	TotalTrainSteps int
 	ErrorMessage    string
+	FailureDigest   *FailureDigest
 
 	// workflow 关联字段; 模板 run 保持为空.
 	WorkflowID           string
@@ -96,6 +97,7 @@ type Artifact struct {
 	Kind         string
 	RelativePath string
 	CreatedAt    time.Time
+	SizeBytes    *int64
 	Metadata     map[string]any
 }
 
@@ -198,6 +200,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		"project_id":    "TEXT NOT NULL DEFAULT 'default'",
 		"experiment_id": "TEXT NOT NULL DEFAULT ''",
 	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns(ctx, "artifacts", map[string]string{"size_bytes": "INTEGER"}); err != nil {
 		return err
 	}
 	if err := s.ensureColumns(ctx, "metric_samples", map[string]string{
@@ -558,7 +563,7 @@ func insertEvent(ctx context.Context, writer interface {
 	return result.LastInsertId()
 }
 
-// ProgressUpdate 是批事务里折叠的 run 进度 (每 run 取最后一条, MAX 单调语义不变).
+// ProgressUpdate 是批事务里折叠的 run 进度 (每 run 分别取最大 step 和 epoch).
 type ProgressUpdate struct {
 	Step  int
 	Epoch int
@@ -567,12 +572,18 @@ type ProgressUpdate struct {
 // RecordEventsBatch 把一批事件放进单个事务: 逐条 insertEvent (+metric 样本),
 // 再对每个 run 做一次进度 UPDATE. 返回与入参顺序对应的事件 ID.
 func (s *Store) RecordEventsBatch(ctx context.Context, events []Event, progress map[string]ProgressUpdate) ([]int64, error) {
+	ids, _, err := s.RecordEventBatchWithAlerts(ctx, events, progress, nil)
+	return ids, err
+}
+
+// RecordEventBatchWithAlerts commits source events, rollups and resulting alerts together.
+func (s *Store) RecordEventBatchWithAlerts(ctx context.Context, events []Event, progress map[string]ProgressUpdate, alerts []Event) ([]int64, []Event, error) {
 	if len(events) == 0 {
-		return []int64{}, nil
+		return []int64{}, nil, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
 	ids := make([]int64, 0, len(events))
@@ -582,12 +593,12 @@ func (s *Store) RecordEventsBatch(ctx context.Context, events []Event, progress 
 	for _, event := range events {
 		id, err := insertEvent(ctx, evWriter, event)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if kind := MetricKind(event.Type); kind != "" {
 			metrics, err := insertMetricEvent(ctx, sampleWriter, event, kind, id)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			collectRollup(deltas, event.RunID, kind, metrics, payloadInt(event.Payload["global_step"]), payloadInt(event.Payload["epoch"]), event.CreatedAt)
 		}
@@ -595,20 +606,24 @@ func (s *Store) RecordEventsBatch(ctx context.Context, events []Event, progress 
 	}
 	if len(deltas) > 0 {
 		if err := flushRollup(ctx, tx, deltas, s.rollupSel, s.rollupIns, s.rollupUpd); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for runID, update := range progress {
 		if _, err := tx.ExecContext(ctx, `UPDATE runs SET last_step = MAX(last_step, ?),
 			last_epoch = MAX(last_epoch, ?), updated_at = ? WHERE id = ?`, update.Step, update.Epoch, now, runID); err != nil {
-			return nil, fmt.Errorf("batch update progress: %w", err)
+			return nil, nil, fmt.Errorf("batch update progress: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit event batch: %w", err)
+	committed, err := insertAlerts(ctx, tx, alerts, false)
+	if err != nil {
+		return nil, nil, err
 	}
-	return ids, nil
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("commit event batch: %w", err)
+	}
+	return ids, committed, nil
 }
 
 func (s *Store) ListSystemEvents(ctx context.Context, afterID int64, limit int) ([]Event, error) {
@@ -663,9 +678,10 @@ func (s *Store) RecordArtifact(ctx context.Context, artifact Artifact) error {
 	if err != nil {
 		return fmt.Errorf("marshal artifact metadata: %w", err)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO artifacts(run_id, kind, relative_path, created_at, metadata_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, relative_path) DO UPDATE SET kind = CASE WHEN artifacts.kind = 'preview' AND excluded.kind = 'image' THEN artifacts.kind ELSE excluded.kind END,
+	_, err = s.db.ExecContext(ctx, `INSERT INTO artifacts(run_id, kind, relative_path, created_at, size_bytes, metadata_json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, relative_path) DO UPDATE SET kind = CASE WHEN artifacts.kind = 'preview' AND excluded.kind = 'image' THEN artifacts.kind ELSE excluded.kind END,
 		created_at = excluded.created_at,
-		metadata_json = json_patch(COALESCE(artifacts.metadata_json, '{}'), excluded.metadata_json)`, artifact.RunID, artifact.Kind, artifact.RelativePath, artifact.CreatedAt.UTC().Format(time.RFC3339Nano), string(metadata))
+		size_bytes = excluded.size_bytes,
+		metadata_json = json_patch(COALESCE(artifacts.metadata_json, '{}'), excluded.metadata_json)`, artifact.RunID, artifact.Kind, artifact.RelativePath, artifact.CreatedAt.UTC().Format(time.RFC3339Nano), artifact.SizeBytes, string(metadata))
 	if err != nil {
 		return fmt.Errorf("insert artifact: %w", err)
 	}
@@ -673,7 +689,7 @@ func (s *Store) RecordArtifact(ctx context.Context, artifact Artifact) error {
 }
 
 func (s *Store) ListArtifacts(ctx context.Context, runID string) ([]Artifact, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, relative_path, created_at, metadata_json FROM artifacts WHERE run_id = ? ORDER BY created_at DESC`, runID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, relative_path, created_at, size_bytes, metadata_json FROM artifacts WHERE run_id = ? ORDER BY created_at DESC`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("list artifacts: %w", err)
 	}
@@ -683,7 +699,7 @@ func (s *Store) ListArtifacts(ctx context.Context, runID string) ([]Artifact, er
 		var artifact Artifact
 		var created, metadata string
 		artifact.RunID = runID
-		if err := rows.Scan(&artifact.ID, &artifact.Kind, &artifact.RelativePath, &created, &metadata); err != nil {
+		if err := rows.Scan(&artifact.ID, &artifact.Kind, &artifact.RelativePath, &created, &artifact.SizeBytes, &metadata); err != nil {
 			return nil, fmt.Errorf("scan artifact: %w", err)
 		}
 		if artifact.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {

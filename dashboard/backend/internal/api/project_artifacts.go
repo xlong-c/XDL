@@ -258,10 +258,10 @@ func (s *Server) handleRerun(writer http.ResponseWriter, request *http.Request, 
 	}
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
-		name = "rerun " + run.ID[:8]
+		name = "rerun " + run.ID[:min(8, len(run.ID))]
 	}
 	rerun, err := s.manager.SubmitWorkflow(request.Context(), run.WorkflowID, queue.WorkflowSubmitRequest{
-		Name: name, ExpectedProject: run.ProjectID, ExpectedExperiment: experimentID,
+		Name: name, ExpectedProject: run.ProjectID, ExpectedExperiment: experimentID, RerunSourceID: run.ID,
 	})
 	if err != nil {
 		writeError(writer, http.StatusBadRequest, "rerun_rejected", err.Error())

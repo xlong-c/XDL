@@ -83,6 +83,17 @@ bash scripts/dashboard.sh restart
 
 拿到多卡机器后的复跑步骤 (未执行):
 
+在隔离 Linux 环境先运行真实 CUDA/NCCL 自动用例. 用例占用物理设备 0 和 1, 请仅在两卡都空闲且可独占的机器上运行, 并指向支持 CUDA/NCCL 的 Python. 它使用小型 DDP 模型进行实际反传, 按 rank 记录 PID, 内核启动 token 和各自 step, 校验两卡映射, Dashboard 停机时两个 rank 都继续训练, 重启后同一 run 和 launcher 槽位被接回, 最后通过 API 强停并等待两个原 rank 退出和槽位回收. 该探针不代替下面的真实 XDL 模板, 安全停止或 `nvidia-smi` 验证.
+
+```bash
+export XDL_DASHBOARD_E2E_PYTHON=/absolute/path/to/cuda-env/bin/python
+cd dashboard/backend
+XDL_DASHBOARD_NCCL_LAUNCHER=torchrun go test ./cmd/xdl-dashboard -run '^TestDashboardNCCLMultiRankRestart$' -count=1 -v
+XDL_DASHBOARD_NCCL_LAUNCHER=accelerate go test ./cmd/xdl-dashboard -run '^TestDashboardNCCLMultiRankRestart$' -count=1 -v
+```
+
+复跑记录须包含两种 launcher 的输出及以下真实模板证据; 只添加测试或未设置 opt-in 而跳过不算通过:
+
 1. 用隔离配置 (专用库/输出目录/回环端口) 提交 `launcher=torchrun, devices=[0,1]` 的模板 run, 确认两个 rank 进程与 `CUDA_VISIBLE_DEVICES` 对应 `run.devices`.
 2. 记录 main PID, run ID, supervisor/worker/rank PID 与启动 token, 以及每张卡的 `nvidia-smi --query-compute-apps`.
 3. `bash scripts/dashboard.sh stop`, 确认两个 rank 与各自 GPU 显存在停机窗口内继续变化; 再 `start`, 确认原 run 接回且占用未被抢占.

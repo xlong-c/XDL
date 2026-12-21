@@ -30,7 +30,7 @@ trainer:
   max_epochs: 4
   batch_size: 8
 task:
-  target: dashboard.worker.test_fixtures.preview:VisualizationTask
+  target: dashboard.worker.test_fixtures.preview:%s
   params:
     gate_dir: %q
 train_dataset:
@@ -87,13 +87,26 @@ func TestRunVisualizationBrowserFixture(t *testing.T) {
 	writeFile(t, filepath.Join(typed.OutputDir, "old.png"), "broken image")
 	seedLongHistory(t, db, history.ID)
 	assertLongHistory(t, server, history.ID)
-	startWorker := func(id, validation string) store.Run {
+	for first := 1; first <= 100_000; first += 1_000 {
+		batch := make([]store.Event, 0, 1_000)
+		for line := first; line < first+1_000; line++ {
+			message := fmt.Sprintf("INFO worker fixture line %06d", line)
+			if line == 1 {
+				message = "ERROR cursor-sentinel oldest"
+			}
+			batch = append(batch, store.Event{RunID: history.ID, Type: "log", Payload: map[string]any{"message": message}})
+		}
+		if _, err := db.RecordEventsBatch(t.Context(), batch, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startWorker := func(id, validation, task string) store.Run {
 		t.Helper()
 		run := fixtureRun(t, db, id)
 		run.ConfigPath = filepath.Join(run.OutputDir, "config.yaml")
 		run.ManifestPath = filepath.Join(run.OutputDir, "manifest.json")
 		run.ControlPath = filepath.Join(run.OutputDir, "control.json")
-		writeFile(t, run.ConfigPath, fmt.Sprintf(visualizationConfig, run.OutputDir, run.OutputDir, validation,
+		writeFile(t, run.ConfigPath, fmt.Sprintf(visualizationConfig, run.OutputDir, task, run.OutputDir, validation,
 			filepath.Join(run.OutputDir, "images"), filepath.Join(run.OutputDir, "logs"), filepath.Join(run.OutputDir, "checkpoints")))
 		manifest, err := json.Marshal(map[string]any{"config_path": run.ConfigPath, "control_path": run.ControlPath, "metrics_interval_s": 0})
 		if err != nil {
@@ -115,8 +128,9 @@ func TestRunVisualizationBrowserFixture(t *testing.T) {
 	const validation = `val_dataloader:
   dataset: ${train_dataset}
 `
-	live := startWorker("browser-validation", validation)
-	preview := startWorker("browser-preview", "")
+	live := startWorker("browser-validation", validation, "VisualizationTask")
+	preview := startWorker("browser-preview", "", "VisualizationTask")
+	failed := startWorker("browser-failed", "", "FailingVisualizationTask")
 	mux := http.NewServeMux()
 	var mutex sync.Mutex
 	streamContext, disconnect := context.WithCancel(t.Context())
@@ -162,6 +176,12 @@ func TestRunVisualizationBrowserFixture(t *testing.T) {
 		hub.Publish(events.Event{ID: id, RunID: preview.ID, Type: "artifact_ready", Payload: payload})
 		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
 	})
+	mux.HandleFunc("POST /fixture/log", func(w http.ResponseWriter, r *http.Request) {
+		payload := map[string]any{"message": "ERROR cursor-sentinel live"}
+		id := putEvent(t, db, history.ID, "log", payload)
+		hub.Publish(events.Event{ID: id, RunID: history.ID, Type: "log", Payload: payload})
+		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
+	})
 	mux.Handle("/", server)
 	step := 20001
 	mux.HandleFunc("POST /fixture/advance", func(w http.ResponseWriter, r *http.Request) {
@@ -193,7 +213,7 @@ func TestRunVisualizationBrowserFixture(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	t.Logf("%s", output)
 	if err != nil {
-		for _, run := range []store.Run{live, preview} {
+		for _, run := range []store.Run{live, preview, failed} {
 			records, _ := db.RecentRunLogs(t.Context(), run.ID, 25)
 			t.Logf("%s worker logs: %+v", run.ID, records)
 		}

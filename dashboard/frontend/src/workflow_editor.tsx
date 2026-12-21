@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'preact/hooks'
 import { createPortal } from 'preact/compat'
 import {
   AlertCircle,
@@ -9,10 +9,12 @@ import {
   GitBranch,
   Play,
   Plus,
+  Redo2,
   Save,
   Search,
   SlidersHorizontal,
   Trash2,
+  Undo2,
   Unplug,
   WandSparkles,
   X,
@@ -38,7 +40,9 @@ import {
   outputPorts,
   targetOf,
 } from './workflow/catalog'
-import { issuesBySeverity, nodesWithIssues, topologicalLayers, validateLocally } from './workflow/validation'
+import { issuesBySeverity, nodesWithIssues, validateLocally } from './workflow/validation'
+import { editHistory, positionNode, preservesNativeKeys, reduceEditHistory } from './workflow/editor_history'
+import { layoutGraph } from './workflow/layout'
 import {
   DRAFT_STORAGE_KEY,
   emptyState,
@@ -52,6 +56,7 @@ import type {
   EditorState,
   Graph,
   JsonValue,
+  NodePosition,
   WorkflowIssue,
   WorkflowNode,
   WorkflowRecord,
@@ -70,7 +75,8 @@ type WorkflowEditorProps = {
 type Panel = 'library' | 'settings'
 type Phase = 'draft' | 'checking' | 'queued' | 'failed'
 
-type DragState = { id: string; offsetX: number; offsetY: number }
+type DragState = { id: string; pointerId: number; originX: number; originY: number; position: NodePosition }
+type DragPreview = { id: string; position: NodePosition }
 type NodeMenu = { nodeId: string; x: number; y: number; trigger: HTMLElement }
 
 type LinkState = { node: string; port: string; x: number; y: number }
@@ -113,7 +119,8 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   const [componentInfo, setComponentInfo] = useState<ComponentMetadata[]>([])
   const [componentStatus, setComponentStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading')
   const [catalogError, setCatalogError] = useState('')
-  const [state, setState] = useState<EditorState>(emptyState)
+  const [edits, dispatchEdit] = useReducer(reduceEditHistory, undefined, () => editHistory('', emptyState()))
+  const state = edits.present
   const [layer, setLayer] = useState<GraphLayer>('assembly')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
@@ -128,15 +135,14 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   const menuRef = useRef<HTMLDivElement>(null)
   const inspectorRef = useRef<HTMLElement>(null)
   const drag = useRef<DragState | null>(null)
+  const [dragPreview, setDragPreview] = useState<DragPreview | null>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
   const libraryDrag = useRef<{ kind: string; layer: GraphLayer } | null>(null)
   const [canvasDropActive, setCanvasDropActive] = useState(false)
   const draftKey = workflowDraftKey(scope)
   const revisionRef = useRef(scope?.revision ?? 0)
   const scopeKey = workflowScopeKey(scope)
-  const initialKey = `${scopeKey}:${initialSnapshot?.id ?? ''}:${scope?.revision ?? 0}`
   const [saving, setSaving] = useState(false)
-  const hydratedKey = useRef('')
 
   useEffect(() => {
     revisionRef.current = scope?.revision ?? 0
@@ -178,42 +184,42 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   }, [scope?.projectId])
 
   useEffect(() => {
-    if (!assemblyIndex || hydratedKey.current !== draftKey) return
+    if (edits.draftKey !== draftKey) return
     window.localStorage.setItem(draftKey, serializeDraft(state))
-  }, [assemblyIndex, draftKey, state])
+  }, [edits.draftKey, draftKey, state])
 
   useEffect(() => {
-    if (!assemblyIndex) return
+    // Changing the saved revision does not change the local draft or its undo history.
+    if (!assemblyIndex || edits.draftKey === draftKey) return
     const stored = window.localStorage.getItem(draftKey)
       ?? (scopeKey === 'default:' ? window.localStorage.getItem(DRAFT_STORAGE_KEY) : null)
-    const draft = parseDraft(stored, assemblyIndex)
-    if (draft) {
-      setState(draft)
-      if (stored && stored !== window.localStorage.getItem(draftKey)) {
-        window.localStorage.setItem(draftKey, stored)
-      }
-      hydratedKey.current = draftKey
-      return
-    }
-    if (initialSnapshot) {
+    let draft = parseDraft(stored, assemblyIndex)
+    if (!draft && initialSnapshot) {
       try {
-        setState(restoreSnapshot(initialSnapshot, assemblyIndex))
+        draft = restoreSnapshot(initialSnapshot, assemblyIndex)
       } catch {
-        setState(starterState(assemblyIndex))
+        // 落回标准图, 与无草稿时一致.
       }
-      hydratedKey.current = draftKey
-      return
     }
-    if (scope?.experimentId) setState(starterState(assemblyIndex))
-    else setState(starterState(assemblyIndex))
-    hydratedKey.current = draftKey
-    // initialKey 覆盖实验切换与保存后的服务端快照.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assemblyIndex, initialKey])
+    dispatchEdit({ type: 'reset', draftKey, state: draft ?? starterState(assemblyIndex) })
+    drag.current = null
+    setDragPreview(null)
+    setLink(null)
+    setNodeMenu(null)
+    setSelectedNodeId(null)
+    setSelectedEdgeId(null)
+    setServerIssues(null)
+  }, [assemblyIndex, draftKey, edits.draftKey, initialSnapshot, scopeKey])
 
   const stepIndex = useMemo(() => assemblyIndex && indexStepCatalog(assemblyIndex), [assemblyIndex])
   const index = layer === 'step' ? stepIndex : assemblyIndex
-  const graph = layer === 'step' ? state.stepGraph ?? EMPTY_GRAPH : state
+  const committedGraph = layer === 'step' ? state.stepGraph ?? EMPTY_GRAPH : state
+  const graph = dragPreview ? positionNode(committedGraph, dragPreview.id, dragPreview.position) : committedGraph
+
+  const cancelDrag = useCallback(() => {
+    drag.current = null
+    setDragPreview(null)
+  }, [])
 
   const switchLayer = useCallback((next: GraphLayer) => {
     setLayer(next)
@@ -224,8 +230,8 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
     setSelectedEdgeId(null)
     setQuery('')
     setLink(null)
-    drag.current = null
-  }, [])
+    cancelDrag()
+  }, [cancelDrag])
 
   const localIssues = useMemo(() => assemblyIndex ? validateLocally(state, assemblyIndex) : [], [assemblyIndex, state])
   const issues = serverIssues ?? localIssues
@@ -237,15 +243,32 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   const linkedCount = graph.edges.length
 
   const update = useCallback((updater: (current: EditorState) => EditorState) => {
-    setState((current) => updater(current))
+    dispatchEdit({ type: 'edit', draftKey, update: updater })
     setServerIssues(null)
-  }, [])
+  }, [draftKey])
 
   const updateGraph = useCallback((updater: (current: Graph) => Graph) => {
-    update((current) => layer === 'step'
-      ? { ...current, stepGraph: updater(current.stepGraph ?? EMPTY_GRAPH), executionProfile: 'dag-runtime' }
-      : { ...current, ...updater({ nodes: current.nodes, edges: current.edges }) })
+    update((current) => {
+      const previous = layer === 'step' ? current.stepGraph ?? EMPTY_GRAPH : current
+      const next = updater(previous)
+      if (next === previous) return current
+      return layer === 'step'
+        ? { ...current, stepGraph: next, executionProfile: 'dag-runtime' }
+        : { ...current, nodes: next.nodes, edges: next.edges }
+    })
   }, [layer, update])
+
+  const canUndo = edits.draftKey === draftKey && edits.past.length > 0
+  const canRedo = edits.draftKey === draftKey && edits.future.length > 0
+  const changeHistory = (type: 'undo' | 'redo') => {
+    if (type === 'undo' ? !canUndo : !canRedo) return
+    cancelDrag()
+    setLink(null)
+    setSelectedNodeId(null)
+    setSelectedEdgeId(null)
+    setServerIssues(null)
+    dispatchEdit({ type, draftKey })
+  }
 
   const addNode = useCallback(
     (kind: string, position?: WorkflowNode['position']) => {
@@ -385,9 +408,10 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
           edge.to.port === to.port,
       )
       if (duplicate) return
+      const edge = { id: newEdgeId(), from, to }
       updateGraph((current) => ({
         ...current,
-        edges: [...current.edges, { id: newEdgeId(), from, to }],
+        edges: [...current.edges, edge],
       }))
     },
     [index, onNotice, graph.edges, graph.nodes, updateGraph],
@@ -395,67 +419,60 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
 
   const autoLayout = useCallback(() => {
     if (!index) return
-    const layers = topologicalLayers(graph.nodes, graph.edges)
-    const positions = new Map<string, { x: number; y: number }>()
-    const kindById = new Map(graph.nodes.map((node) => [node.id, node.kind]))
-    const rank = (id: string) => ASSEMBLY_LAYOUT_ORDER.get(kindById.get(id) ?? '') ?? ASSEMBLY_LAYOUT_ORDER.size
-    layers.forEach((ids, column) => {
-      const ordered = layer === 'assembly' ? [...ids].sort((a, b) => rank(a) - rank(b)) : ids
-      let y = CANVAS_PADDING
-      for (const id of ordered) {
-        positions.set(id, { x: CANVAS_PADDING + column * (NODE_WIDTH + 90), y })
-        y += Math.max(150, nodeHeight(index, kindById.get(id) ?? '') + 30)
-      }
-    })
-    updateGraph((current) => ({
-      ...current,
-      nodes: current.nodes.map((node) => ({
-        ...node,
-        position: positions.get(node.id) ?? node.position,
-      })),
+    cancelDrag()
+    setLink(null)
+    updateGraph((current) => layoutGraph(current, {
+      padding: CANVAS_PADDING,
+      columnWidth: NODE_WIDTH + 90,
+      rowHeight: (node) => Math.max(150, nodeHeight(index, node.kind) + 30),
+      rank: layer === 'assembly' ? (node) => ASSEMBLY_LAYOUT_ORDER.get(node.kind) ?? ASSEMBLY_LAYOUT_ORDER.size : undefined,
     }))
-    onNotice(l('Nodes auto-arranged in topological order', '已按拓扑顺序自动排布节点'))
-  }, [index, layer, onNotice, graph.edges, graph.nodes, updateGraph])
+  }, [cancelDrag, index, layer, updateGraph])
 
   const clearCanvas = useCallback(() => {
-    updateGraph((current) => ({ ...current, nodes: [], edges: [] }))
+    cancelDrag()
+    setLink(null)
+    updateGraph((current) => current.nodes.length || current.edges.length ? EMPTY_GRAPH : current)
     setSelectedNodeId(null)
     setSelectedEdgeId(null)
     setPreflightOpen(true)
     onNotice(l('Canvas cleared', '画布已清空'))
-  }, [onNotice, updateGraph])
+  }, [cancelDrag, onNotice, updateGraph])
 
   const loadStarter = useCallback(() => {
     if (!assemblyIndex) return
+    cancelDrag()
+    setLink(null)
     if (layer === 'step' && stepIndex) {
-      updateGraph(() => starterStepGraph(stepIndex, state))
+      const stepGraph = starterStepGraph(stepIndex, state)
+      updateGraph(() => stepGraph)
     } else {
-      setState(starterState(assemblyIndex))
+      update(() => starterState(assemblyIndex))
     }
     setSelectedNodeId(null)
     setSelectedEdgeId(null)
     setServerIssues(null)
     onNotice(layer === 'step' ? l('Inserted classification training step', '已插入分类训练步') : l('Inserted standard training graph', '已插入标准训练图'))
-  }, [assemblyIndex, layer, stepIndex, state, updateGraph, onNotice])
+  }, [assemblyIndex, cancelDrag, layer, stepIndex, state, update, updateGraph, onNotice])
 
   const loadSavedWorkflow = useCallback(
     async (id: string) => {
-      if (!index) return
+      if (!assemblyIndex) return
       try {
         const record = await api.workflow(id, scope?.projectId)
         if (!record.snapshot) {
           onNotice(l('This workflow record has no snapshot', '该 workflow 记录没有快照内容'))
           return
         }
-        setState(restoreSnapshot(record.snapshot, index))
+        const restored = restoreSnapshot(record.snapshot, assemblyIndex)
+        update(() => restored)
         switchLayer('assembly')
-        setServerIssues(null)
         onNotice(l(`Loaded workflow ${record.name}`, `已载入 workflow ${record.name}`))
       } catch (error) {
         onNotice(error instanceof Error ? error.message : l('Failed to load workflow', '载入 workflow 失败'))
       }
     },
-    [index, onNotice, scope?.projectId, switchLayer],
+    [assemblyIndex, onNotice, scope?.projectId, switchLayer, update],
   )
 
   const persistExperiment = useCallback(async (snapshot: WorkflowSnapshot) => {
@@ -530,7 +547,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   }, [index, onNotice, onQueued, persistExperiment, scope?.experimentId, scope?.projectId, state])
 
   const openNodeMenu = (nodeId: string, trigger: HTMLElement, x: number, y: number) => {
-    drag.current = null
+    cancelDrag()
     setLink(null)
     setSelectedNodeId(nodeId)
     setSelectedEdgeId(null)
@@ -572,32 +589,32 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
     }
   }, [nodeMenu])
 
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (nodeMenu || event.defaultPrevented) return
-      if (event.key === 'Escape') {
-        setLink(null)
-        return
-      }
-      if (event.key !== 'Delete' && event.key !== 'Backspace') return
-      const target = event.target as HTMLElement | null
-      if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return
-      if (selectedNodeId) {
-        event.preventDefault()
-        deleteNode(selectedNodeId)
-        return
-      }
-      if (selectedEdgeId) {
-        event.preventDefault()
-        deleteEdge(selectedEdgeId)
-      }
+  const onEditorKeyDown = (event: KeyboardEvent) => {
+    if (nodeMenu || preservesNativeKeys(event)) return
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'z') {
+      event.preventDefault()
+      changeHistory(event.shiftKey ? 'redo' : 'undo')
+      return
     }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [deleteEdge, deleteNode, nodeMenu, selectedEdgeId, selectedNodeId])
+    if (event.key === 'Escape') {
+      if (drag.current || link) event.preventDefault()
+      cancelDrag()
+      setLink(null)
+      return
+    }
+    if (event.key !== 'Delete' && event.key !== 'Backspace') return
+    if (selectedNode) {
+      event.preventDefault()
+      cancelDrag()
+      deleteNode(selectedNode.id)
+    } else if (selectedEdgeId && graph.edges.some((edge) => edge.id === selectedEdgeId)) {
+      event.preventDefault()
+      deleteEdge(selectedEdgeId)
+    }
+  }
 
   const onNodePointerDown = (event: PointerEvent, node: WorkflowNode) => {
-    if (event.button !== 0) return
+    if (event.button !== 0 || drag.current) return
     const target = event.target as HTMLElement
     if (target.closest('button, input, select, [data-port]')) return
     const canvas = canvasRef.current
@@ -605,27 +622,37 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
     const rect = canvas.getBoundingClientRect()
     drag.current = {
       id: node.id,
-      offsetX: event.clientX - rect.left - node.position.x,
-      offsetY: event.clientY - rect.top - node.position.y,
+      pointerId: event.pointerId,
+      originX: event.clientX - rect.left,
+      originY: event.clientY - rect.top,
+      position: node.position,
     }
     setSelectedNodeId(node.id)
     setSelectedEdgeId(null)
+    setLink(null)
+    event.preventDefault()
+    canvas.focus({ preventScroll: true })
     ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+  }
+
+  const dragPosition = (event: PointerEvent, current: DragState, canvas: HTMLDivElement): NodePosition => {
+    const rect = canvas.getBoundingClientRect()
+    const dx = event.clientX - rect.left - current.originX
+    const dy = event.clientY - rect.top - current.originY
+    if (!dx && !dy) return current.position
+    return {
+      x: Math.max(0, current.position.x + dx),
+      y: Math.max(0, current.position.y + dy),
+    }
   }
 
   const onCanvasPointerMove = (event: PointerEvent) => {
     const current = drag.current
     const canvas = canvasRef.current
-    if (current && canvas) {
-      const rect = canvas.getBoundingClientRect()
-      const x = Math.max(0, event.clientX - rect.left - current.offsetX)
-      const y = Math.max(0, event.clientY - rect.top - current.offsetY)
-      updateGraph((currentState) => ({
-        ...currentState,
-        nodes: currentState.nodes.map((node) =>
-          node.id === current.id ? { ...node, position: { x, y } } : node,
-        ),
-      }))
+    if (current) {
+      if (event.pointerId === current.pointerId && canvas) {
+        setDragPreview({ id: current.id, position: dragPosition(event, current, canvas) })
+      }
       return
     }
     if (link && canvas) {
@@ -635,7 +662,17 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   }
 
   const onCanvasPointerUp = (event: PointerEvent) => {
-    drag.current = null
+    const current = drag.current
+    if (current) {
+      if (event.pointerId !== current.pointerId) return
+      const canvas = canvasRef.current
+      cancelDrag()
+      if (canvas) {
+        const position = dragPosition(event, current, canvas)
+        updateGraph((currentGraph) => positionNode(currentGraph, current.id, position))
+      }
+      return
+    }
     if (!link) return
     const pending = link
     setLink(null)
@@ -683,14 +720,23 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   }
 
   // 释放可能发生在画布外 (侧栏, 导航, 甚至视口外). 用 window 监听保证
-  // 任何位置的 pointerup 都能结束或取消待连接状态, 不会卡在悬停连线.
-  const linkReleaseRef = useRef(onCanvasPointerUp)
-  linkReleaseRef.current = onCanvasPointerUp
+  // 任何位置的 pointerup 都能结束节点拖动或待连接状态.
+  const pointerReleaseRef = useRef(onCanvasPointerUp)
+  pointerReleaseRef.current = onCanvasPointerUp
   useEffect(() => {
-    const release = (event: PointerEvent) => linkReleaseRef.current(event)
+    const release = (event: PointerEvent) => pointerReleaseRef.current(event)
+    const cancel = (event: PointerEvent) => {
+      if (drag.current?.pointerId === event.pointerId) cancelDrag()
+    }
     window.addEventListener('pointerup', release)
-    return () => window.removeEventListener('pointerup', release)
-  }, [])
+    window.addEventListener('pointercancel', cancel)
+    window.addEventListener('blur', cancelDrag)
+    return () => {
+      window.removeEventListener('pointerup', release)
+      window.removeEventListener('pointercancel', cancel)
+      window.removeEventListener('blur', cancelDrag)
+    }
+  }, [cancelDrag])
 
   const startLink = (event: PointerEvent, node: WorkflowNode, port: string) => {
     event.stopPropagation()
@@ -739,7 +785,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
     )
   }
 
-  if (!index) {
+  if (!index || edits.draftKey !== draftKey) {
     return (
       <section className="workflow-editor">
         <div className="workflow-stage">
@@ -765,7 +811,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
   }
 
   return (
-    <section className="workflow-editor">
+    <section className="workflow-editor" onKeyDown={onEditorKeyDown}>
       <aside className="workflow-sidebar">
         <div className="workflow-sidebar-head">
           <div>
@@ -868,12 +914,10 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
             <input
               value={state.name}
               aria-label={l('Pipeline name', '流水线名称')}
-              onInput={(event) =>
-                update((current) => ({
-                  ...current,
-                  name: (event.currentTarget as HTMLInputElement).value,
-                }))
-              }
+              onInput={(event) => {
+                const name = event.currentTarget.value
+                update((current) => name === current.name ? current : { ...current, name })
+              }}
             />
             <small>
               {phaseLabels[phase]} · {state.executionProfile}
@@ -885,19 +929,29 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
               type="button"
               aria-pressed={state.executionProfile === 'schema-v1'}
               disabled={Boolean(state.stepGraph)}
-              onClick={() => update((current) => ({ ...current, executionProfile: 'schema-v1' }))}
+              onClick={() => update((current) => current.executionProfile === 'schema-v1' ? current : { ...current, executionProfile: 'schema-v1' })}
             >
               schema-v1
             </button>
             <button
               type="button"
               aria-pressed={state.executionProfile === 'dag-runtime'}
-              onClick={() => update((current) => ({ ...current, executionProfile: 'dag-runtime' }))}
+              onClick={() => update((current) => current.executionProfile === 'dag-runtime' ? current : { ...current, executionProfile: 'dag-runtime' })}
             >
               dag-runtime
             </button>
           </div>
-          <button className="button subtle" type="button" onClick={autoLayout}>
+          <button className="button subtle" type="button" disabled={!canUndo} onClick={() => changeHistory('undo')}
+            aria-label={l('Undo', '撤销')} title={l('Undo (Ctrl/Cmd+Z)', '撤销 (Ctrl/Cmd+Z)')}>
+            <Undo2 size={14} />
+          </button>
+          <button className="button subtle" type="button" disabled={!canRedo} onClick={() => changeHistory('redo')}
+            aria-label={l('Redo', '重做')} title={l('Redo (Ctrl/Cmd+Shift+Z)', '重做 (Ctrl/Cmd+Shift+Z)')}>
+            <Redo2 size={14} />
+          </button>
+          <button className="button subtle" type="button" onClick={autoLayout} disabled={!graph.nodes.length}
+            aria-description={l('Rearrange this graph. You can undo this in one step.', '重新排布当前图, 可一步撤销。')}
+            title={l('Rearrange this graph. You can undo this in one step.', '重新排布当前图, 可一步撤销。')}>
             <WandSparkles size={14} /> {l('Auto layout', '自动排布')}
           </button>
           <button
@@ -1027,11 +1081,11 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
               <div
                 className={`workflow-canvas ${graph.nodes.length ? '' : 'empty'}`}
                 ref={canvasRef}
-                tabIndex={-1}
+                tabIndex={0}
                 style={{ width: canvasSize.width, height: canvasSize.height }}
                 onPointerMove={onCanvasPointerMove}
-                onPointerLeave={() => {
-                  drag.current = null
+                onLostPointerCapture={(event) => {
+                  if (drag.current?.pointerId === event.pointerId) cancelDrag()
                 }}
               >
                 <svg className="workflow-links" width={canvasSize.width} height={canvasSize.height}>

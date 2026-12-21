@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
 
-from dashboard.worker.config_builder import build_template_config
+from dashboard.worker.config_builder import (
+    build_template_config,
+    validate_template_defaults,
+)
+from xdl.config.errors import ConfigValidationError
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -96,3 +101,52 @@ def test_template_builder_tolerates_interpolations_during_override_check(
     config = OmegaConf.load(built)
     assert config.trainer.max_epochs == 2
     assert config.runtime.output_dir == str(tmp_path / "run")
+
+
+def test_validate_template_defaults_checks_schema_in_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    source = (REPO_ROOT / "config/unified_logger_example.yaml").read_text(
+        encoding="utf-8"
+    )
+    allowed_paths = ("trainer.max_epochs", "trainer")
+    validate_template_defaults(
+        source, {"trainer.max_epochs": 3}, allowed_paths=allowed_paths
+    )
+    with pytest.raises(ConfigValidationError, match="max_epochs"):
+        validate_template_defaults(
+            source, {"trainer.max_epochs": "wrong"}, allowed_paths=allowed_paths
+        )
+    with pytest.raises(ValueError, match="not allowed"):
+        validate_template_defaults(
+            source, {"task.target": "other"}, allowed_paths=allowed_paths
+        )
+    with pytest.raises(ValueError, match="as a scalar"):
+        validate_template_defaults(
+            source, {"trainer": "wrong"}, allowed_paths=allowed_paths
+        )
+    indirect = source.replace(
+        'target: "registry:', 'target: "${runtime.experiment_name} # registry:', 1
+    )
+    assert indirect != source
+    with pytest.raises(ValueError, match="targets must be literal"):
+        validate_template_defaults(indirect, {}, allowed_paths=allowed_paths)
+    assert not list(tmp_path.iterdir())
+
+
+def test_validate_registered_template_defaults() -> None:
+    catalog = json.loads(
+        (REPO_ROOT / "dashboard/templates/catalog.json").read_text(encoding="utf-8")
+    )
+    for item in catalog["templates"]:
+        definition = OmegaConf.load(REPO_ROOT / "dashboard" / item["definition"])
+        defaults = {
+            field.path: field.default
+            for field in definition.fields
+            if field.get("default") is not None
+        }
+        source = (REPO_ROOT / item["source_config"]).read_text(encoding="utf-8")
+        validate_template_defaults(
+            source, defaults, allowed_paths=tuple(item["allowed_overrides"])
+        )

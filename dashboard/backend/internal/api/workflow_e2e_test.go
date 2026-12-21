@@ -215,7 +215,7 @@ func TestWorkflowTrainingE2E(t *testing.T) {
 					t.Fatalf("missing resume eligibility: %+v", item)
 				}
 				name := filepath.Base(item.Path)
-				if name == "epoch_1" && item.SizeBytes > 0 && *item.ResumeAllowed {
+				if name == "epoch_1" && item.SizeBytes != nil && *item.SizeBytes > 0 && *item.ResumeAllowed {
 					first = item.Path
 				}
 				if name == fmt.Sprintf("epoch_%d", tc.epochs) || strings.Contains(name, "_last_checkpoint") {
@@ -437,8 +437,8 @@ func assertWorkflowCheckpoint(t *testing.T, server *Server, runPath string) {
 		t.Fatalf("read workflow artifacts: %d %s", response.Code, response.Body.String())
 	}
 	for _, item := range indexed.Artifacts {
-		if item.Kind == "checkpoint" && item.SizeBytes > 0 {
-			t.Logf("checkpoint %s (%d bytes)", item.Path, item.SizeBytes)
+		if item.Kind == "checkpoint" && item.SizeBytes != nil && *item.SizeBytes > 0 {
+			t.Logf("checkpoint %s (%d bytes)", item.Path, *item.SizeBytes)
 			return
 		}
 	}

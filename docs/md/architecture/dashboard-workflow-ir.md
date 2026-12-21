@@ -423,6 +423,22 @@ worker 处理顺序:
 - 预览任务在 run 输出目录写入临时图片, 关闭后在同一目录原子重命名为 PNG/JPEG/WebP, 然后从 `save_preview()` 返回已完成图片的 `str` / `Path`, 或返回 `{"path": ..., "sample_id": ...}`. `sample_id` 可省略. 主进程发可靠的 `artifact_ready` 事件, payload 包含相对 `path`, `global_step`, `epoch` 和可选 `sample_id`. 后端先索引文件再发通知, 同一 run 内按相对路径合并. 返回 `None` 的既有任务使用目录扫描, 列表保留已报告元数据.
 
 - `GET /api/runs/:id/artifacts` 优先校验并索引 run 已记录的 checkpoint, 包括输出目录内的自定义子目录. 已记录路径失效时, 从默认 `checkpoints/` 发现最新项. 图片扫描每次最多索引 1,000 张, checkpoint 使用独立扫描. 续训仍根据 checkpoint 的训练进度与步数预算判定资格.
+- Worker 捕获训练异常时发可靠的 `run_state` (`state: failed`), 可附带 `failure_digest` 对象: `exception_type`, `stderr_tail` (至多 40 行且限制总字节数) 和可选 `last_batch` (最后上报的 batch 步数/轮次). `GET /api/runs/:id` 可返回同一对象. 无摘要的旧 run 或异常退出继续显示 `error_message`; 不会为生成摘要重复持久化完整日志.
+- `POST /api/runs/:id/actions/rerun` 仅适用于有冻结工作流的 run. 新 run 沿用同一快照, 记录 `parent_run_id` 和 `config.rerun_from_run_id`, 不加载旧 checkpoint. 归档只在已结束的此类 run 上显示 Rerun.
+- `GET /api/runs/:id/events?tail=logs` 仍只回补近端日志. `GET /api/runs/:id/logs/history?before=<event_id>` 反向翻页, `before` 不包含端点且可省略, 返回 `{events, next_before?}`. `GET /api/runs/:id/logs/raw` 以请求开始时的事件 ID 为水位, 按事件 ID 升序流式返回已持久化的 Worker log (UTF-8 纯文本). 三者复用 run 作用域.
+- 产物列表的 `size_bytes` 可为 `null` (未知); `total_size_bytes` 汇总已知大小, `unknown_size_count` 非零表示合计不完整. `delete_allowed` 供 UI 判断是否展示删除入口, 不代替服务端复验. `DELETE /api/runs/:id/artifact/:path` 仅接受 loopback 服务收到的同源 loopback 请求, 每次针对一个已结束 run 的已索引 checkpoint. 目标必须在 run output 内; 可删除常规文件或标准 XDL 平面 PT/safetensors 目录的已知文件, 不跟随链接或重解析点, 不做递归或批量删除. 正被未结束的续训引用时拒绝. 成功从索引移除并写 `artifact_deleted`; `disk_cleanup_complete: false` 表示文件清理未完成, 需查看服务日志.
+
+### 实验聚合,队列与健康告警
+
+- `GET /api/experiments/:id/summary` 遵从实验所属项目的作用域, 返回 `{experiment_id, runs}`. 按提交时间排列; 每项包含 `run_id`, `submitted_at`, `revision` (未知为 `null`), `metrics` (名称映射到 `{latest, best, direction}`), 可选 `previous_run_id`, `parameters_available` 和 `parameter_diff`. 差异比较两次提交的 manifest `resolved_parameters`; 缺失数据或无前序时 `parameter_diff` 为 `null`, 参数相同为 `[]`, 变更项为 `{key, previous?, current?}`. 参数值按原 JSON 返回, 显式 `null` 不等于参数不存在.
+- `/api/runs` 可为 `queued` run 返回一基 `queue_position` 和 RFC 3339 `estimated_start`. 排队数字为当前调度检查顺序, 资源不相交的任务可先行; 无历史或无法估算时省略时间, 不作为资源预约承诺.
+- `alerts.non_finite_loss` 默认开启, 可设为 `false`; `alerts.oom` 默认 `false`, `alerts.gpu_temperature_c` 与 `alerts.stall_seconds` 默认为 `0` (禁用). Worker 保留同批的有限指标, 在 `non_finite_metrics` 标注被过滤的值, 不发送裸 `NaN`/`Infinity`. 告警写入既有事件表. `GET /api/alerts?before=<event_id>` 返回 `{alerts, next_before}` (末页游标为 `0`); `GET /api/alerts/stream?after=<event_id>` 发 `alert` SSE, 重连时 `Last-Event-ID` 优先. 两者按项目与可选实验限定, 浏览器通知需用户主动授权.
+
+### 扩展记录来源与模板编辑
+
+- `peers: [{name, url}]` 只接受服务端预配置的命名 HTTP(S) origin (无认证信息, 子路径, query 或 fragment). `GET /api/peers/runs` 返回 `{runs, unavailable}`, 远端只读默认项目, ID 使用 `peer/<name>/<runID>`; `GET /api/peers/runs/{encoded-id}/metrics?view=overview` 读取该 run 的指标. 仅代理固定的列表及指标 GET, 有超时和负载上限, 不跟随重定向, 不转发客户端认证或控制请求. Archive 与 Compare 标明来源, peer 故障不影响本地记录.
+- `GET /api/tb/images?dir=<logdir>&run=<name>` 返回 `{artifacts, truncated}`. `GET /api/tb/image/<signed-token>` 在 `tb_roots` 内重读并校验数据. 支持标准 `Summary.Image` 和 `images` 插件 tensor 中的 PNG/JPEG, 单图最多 4 MiB, 单边最多 8192, 最多 16 Mi 像素; 单次索引最多 128 张且扫描独立限额. 不读取任意路径, 不返回其他图像 MIME, 不支持 histogram.
+- `GET /api/templates` 的模板项返回 `editable_defaults_yaml` 与 `revision`. 同源 loopback 上的 `POST /api/templates/:id/validate` 和 `PUT /api/templates/:id` 接收 `{revision, yaml}`, YAML 至多 128 KiB, 为可编辑点路径到标量的映射. 缺键保留原默认值; `null` 仅用于可选字段. 两端点均返回 `{template, yaml}` (归一后的映射); 预检复用 catalog 和 Python OmegaConf/XDL schema, 不写磁盘, 保存只更新已有可信定义中的 `fields[].default`, 并发布新 revision. 过期 revision 返回 `409 template_changed`, 不允许替换目标类型,注入新节点,指定任意文件或扩大可写范围.
 
 ## ADR
 

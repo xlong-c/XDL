@@ -45,6 +45,7 @@ func New(cfg config.Config, db *store.Store) (*Manager, error) {
 
 type launchSpec struct {
 	Database, Project, Python, Module, RunID, Generation string
+	Alerts                                               config.Alerts
 }
 
 func lockPath(run store.Run) string { return filepath.Join(run.OutputDir, ".supervisor.lock") }
@@ -60,7 +61,10 @@ func (m *Manager) Start(ctx context.Context, run store.Run) error {
 		return err
 	}
 	generation := hex.EncodeToString(token[:])
-	spec, err := json.Marshal(launchSpec{m.cfg.DatabasePath, m.cfg.ProjectRoot, m.cfg.PythonExecutable, m.cfg.WorkerModule, run.ID, generation})
+	spec, err := json.Marshal(launchSpec{
+		Database: m.cfg.DatabasePath, Project: m.cfg.ProjectRoot, Python: m.cfg.PythonExecutable,
+		Module: m.cfg.WorkerModule, RunID: run.ID, Generation: generation, Alerts: m.cfg.Alerts,
+	})
 	if err != nil {
 		return err
 	}
@@ -258,7 +262,7 @@ func Serve(encoded string) error {
 	defer cancel()
 	done := make(chan struct{})
 	go func() { defer close(done); acceptControl(listener, cancel) }()
-	worker := runner.New(config.Config{ProjectRoot: spec.Project, PythonExecutable: spec.Python, WorkerModule: spec.Module}, db, events.NewHub(32))
+	worker := runner.New(config.Config{ProjectRoot: spec.Project, PythonExecutable: spec.Python, WorkerModule: spec.Module, Alerts: spec.Alerts}, db, events.NewHub(32))
 	status, message, runErr := worker.RunManaged(control, run, func(pid int) error {
 		process, err := hostproc.Identity(pid)
 		if errors.Is(err, os.ErrProcessDone) {

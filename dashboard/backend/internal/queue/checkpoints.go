@@ -18,6 +18,30 @@ import (
 
 var errCheckpointComplete = errors.New("checkpoint already reached the training step target; select an earlier checkpoint to resume")
 
+// WithCheckpointLock serializes indexing and deletion with the final resume
+// validation and insertion of the persistent queued row.
+func (m *Manager) WithCheckpointLock(fn func() error) error {
+	m.checkpointMu.Lock()
+	defer m.checkpointMu.Unlock()
+	return fn()
+}
+
+func (m *Manager) insertQueuedRun(ctx context.Context, run store.Run) error {
+	if run.ParentRunID == "" || run.CheckpointPath == "" {
+		return m.database.InsertRun(ctx, run)
+	}
+	return m.WithCheckpointLock(func() error {
+		parent, err := m.database.GetRun(ctx, run.ParentRunID)
+		if err != nil {
+			return err
+		}
+		if _, err := checkpointDirectory(parent.OutputDir, run.CheckpointPath); err != nil {
+			return err
+		}
+		return m.database.InsertRun(ctx, run)
+	})
+}
+
 // CheckpointResumeErrors shares queue validation with artifact listing. Keys are the supplied paths.
 func (m *Manager) CheckpointResumeErrors(ctx context.Context, run store.Run, paths []string) map[string]error {
 	result := make(map[string]error)

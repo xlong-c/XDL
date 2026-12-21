@@ -1,0 +1,16 @@
+.command-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+  max-width: none;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  background: var(--panel, Canvas);
+  color: var(--text, CanvasText);
+}
+.command-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.command-dialog header { display: flex; justify-content: space-between; align-items: center; }
+.command-dialog h2 { font-size: 1rem; }
+.command-dialog input { width: 100%; margin-block: .5rem; }
+.command-results { display: grid; max-height: min(50vh, 22rem); overflow: auto; }
+.command-item { text-align: start; padding: .5rem; }
+.command-item.is-active { outline: 1px solid currentColor; outline-offset: -1px; }
+.failure-digest pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 11rem; overflow: auto; }

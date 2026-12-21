@@ -111,7 +111,7 @@ func TestProjectCreateRejectsConflicts(t *testing.T) {
 		{"same", projectRoot, projectRoot, "output_root", "same_root"},
 		{"nested", projectRoot, filepath.Join(projectRoot, "out"), "output_root", "nested_root"},
 		{"used", filepath.Join(root, "code", "B"), outputRoot, "output_root", "root_in_use"},
-		{"outside", "/etc", "/var/tmp/xdl-outside", "project_root", "path_not_allowed"},
+		{"outside", filepath.VolumeName(root) + string(os.PathSeparator), filepath.Join(root, "out", "B"), "project_root", "path_not_allowed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := map[string]any{"name": "B", "project_root": tc.project, "output_root": tc.output}

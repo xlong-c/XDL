@@ -3,7 +3,14 @@
 import os
 import sys
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
+
+
+def open_editor(page: Page) -> None:
+    page.get_by_role("button", name="打开命令面板").click()
+    search = page.get_by_role("dialog", name="命令面板").get_by_role("searchbox")
+    search.fill("Workflow editor")
+    search.press("Enter")
 
 
 def main(url: str) -> None:
@@ -11,10 +18,13 @@ def main(url: str) -> None:
         browser = playwright.chromium.launch(
             executable_path=os.getenv("XDL_VIS_CHROMIUM"), args=["--no-sandbox"]
         )
-        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        page = browser.new_page(
+            viewport={"width": 1600, "height": 1000}, locale="zh-CN"
+        )
         page.set_default_timeout(8000)
         assert page.goto(url).ok
-        page.get_by_role("button", name="Workflow editor", exact=True).click()
+        page.get_by_role("button", name="关闭项目对话框").click()
+        open_editor(page)
         page.locator(".workflow-node").filter(has_text="VGG").first.click()
         selector = page.get_by_label("组件 target")
         expect(selector.locator("option[value='registry:resnet18']")).to_contain_text(
@@ -37,7 +47,7 @@ def main(url: str) -> None:
             "**/api/workflows/components",
             lambda route: route.fulfill(status=503, body="{}"),
         )
-        page.get_by_role("button", name="Workflow editor", exact=True).click()
+        open_editor(page)
         page.locator(".workflow-node").filter(has_text="ResNet").first.click()
         expect(selector).to_have_value("registry:resnet18")
         expect(page.get_by_text("组件信息暂不可用", exact=False)).to_be_visible()

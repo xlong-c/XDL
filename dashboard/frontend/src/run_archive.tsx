@@ -1,13 +1,23 @@
 import { useMemo, useState } from 'preact/hooks'
-import { ChevronRight, CircleAlert } from 'lucide-preact'
+import { ChevronRight, CircleAlert, RotateCcw } from 'lucide-preact'
 import { formatDuration, Run } from './api'
 import { statusLabel, useI18n, type Language } from './i18n'
+import './peer_records.css'
 
 export type ArchiveSortKey = 'submitted' | 'updated' | 'step' | 'name' | 'status'
 export type ArchiveSort = { key: ArchiveSortKey; dir: 1 | -1 }
 
 export function runLabel(run: Run): string {
   return run.config?.name ?? run.config?.workflow_name ?? run.template_id
+}
+
+export function recordIdLabel(id: string): string {
+  return id.startsWith('peer/') ? id.slice(id.lastIndexOf('/') + 1) : id
+}
+
+export function RunSourceBadge({ run }: { run: Run }) {
+  const { l } = useI18n()
+  return run.source ? <span className="peer-source-badge" title={l(`Remote source ${run.source} · read-only`, `远端来源 ${run.source} · 只读`)}>{run.source}</span> : null
 }
 
 /** 设备集语义: 无卡是 cpu, 单卡/多卡显式写 GPU 索引, 避免把 GPU 0 读成 0 张卡. */
@@ -33,6 +43,7 @@ export function filterRuns(runs: Run[], status: string, template: string, query:
     && (template === 'all' || run.template_id === template)
     && (!needle
       || runLabel(run).toLowerCase().includes(needle)
+      || run.source?.toLowerCase().includes(needle)
       || run.id.toLowerCase().includes(needle)))
 }
 
@@ -61,7 +72,12 @@ const COLUMNS: { key: ArchiveSortKey; label: string }[] = [
   { key: 'updated', label: 'DURATION' },
 ]
 
-export function RunArchive({ runs, onOpen }: { runs: Run[]; onOpen: (id: string) => void }) {
+export function RunArchive({ runs, onOpen, onRerun, rerunning }: {
+  runs: Run[]
+  onOpen: (id: string) => void
+  onRerun?: (id: string) => void
+  rerunning?: string
+}) {
   const { l, language } = useI18n()
   const [status, setStatus] = useState('all')
   const [template, setTemplate] = useState('all')
@@ -103,13 +119,13 @@ export function RunArchive({ runs, onOpen }: { runs: Run[]; onOpen: (id: string)
         const failedWithReason = Boolean(run.error_message?.trim())
         return <tr key={run.id}>
           <td><span className={`status-marker ${run.status}`} />{statusLabel(run.status, language)}</td>
-          <td className="archive-name"><strong>{runLabel(run)}</strong>{run.parent_run_id ? <small>{l(` · resume ${run.parent_run_id.slice(0, 6)}`, ` · 续训 ${run.parent_run_id.slice(0, 6)}`)}</small> : null}<small className="archive-id">{run.id.slice(0, 12)}</small></td>
+           <td className="archive-name"><strong>{runLabel(run)} <RunSourceBadge run={run} /></strong>{run.parent_run_id ? <small>{run.config?.rerun_from_run_id ? l(' · rerun', ' · 重跑') : l(' · resume', ' · 续训')} {recordIdLabel(run.parent_run_id).slice(0, 6)}</small> : null}<small className="archive-id">{recordIdLabel(run.id).slice(0, 12)}</small></td>
           <td className="archive-result"><span className={`archive-result-text ${failedWithReason ? 'is-error' : ''}`} title={run.error_message ?? run.checkpoint_path ?? outcome}>{failedWithReason && <CircleAlert size={12} aria-hidden="true" />}<span>{outcome}</span></span></td>
           <td><span className="archive-progress"><span className="bar"><i style={{ width: `${progress}%` }} /></span><small>{run.last_step.toLocaleString()}{total > 0 ? `/${total.toLocaleString()}` : ''}{l(` · ep ${run.last_epoch}`, ` · 第 ${run.last_epoch} 轮`)}</small></span></td>
           <td>{new Date(run.submitted_at).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
           <td>{formatDuration(run.started_at, run.finished_at)}</td>
           <td>{devicesLabel(run.devices)}</td>
-          <td><button type="button" className="button subtle" aria-label={l(`Open ${runLabel(run)}`, `打开 ${runLabel(run)}`)} onClick={() => onOpen(run.id)}><ChevronRight size={13} /> {l('Open', '打开')}</button></td>
+           <td>{run.source ? <span className="muted">{l('Read only', '只读')}</span> : <><button type="button" className="button subtle" aria-label={l(`Open ${runLabel(run)}`, `打开 ${runLabel(run)}`)} onClick={() => onOpen(run.id)}><ChevronRight size={13} /> {l('Open', '打开')}</button>{run.workflow_id && run.finished_at && onRerun && <button type="button" className="button subtle" disabled={Boolean(rerunning)} aria-label={l(`Rerun ${runLabel(run)}`, `重跑 ${runLabel(run)}`)} onClick={() => onRerun(run.id)}><RotateCcw size={13} /> {rerunning === run.id ? l('Rerunning…', '重跑中…') : l('Rerun', '重跑')}</button>}</>}</td>
         </tr>
       })}</tbody>
     </table>

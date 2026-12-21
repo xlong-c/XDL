@@ -127,6 +127,10 @@ func writeFile(t *testing.T, path, content string) {
 }
 
 func newRestartHarness(t *testing.T) *restartHarness {
+	return newConfiguredRestartHarness(t, nil)
+}
+
+func newConfiguredRestartHarness(t *testing.T, setup func(root string, config map[string]any, run *store.Run)) *restartHarness {
 	t.Helper()
 	root := t.TempDir()
 	harness := &restartHarness{root: root, port: freePort(t),
@@ -156,17 +160,6 @@ func newRestartHarness(t *testing.T) *restartHarness {
 		"system_interval":   "1s",
 		"max_parallel_runs": 2,
 	}
-	raw, err := json.Marshal(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, harness.configPath, string(raw))
-
-	build := exec.Command("go", "build", "-o", harness.binary, ".")
-	build.Stdout, build.Stderr = os.Stdout, os.Stderr
-	if err := build.Run(); err != nil {
-		t.Fatalf("build dashboard: %v", err)
-	}
 	database, err := store.Open(harness.dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -185,6 +178,19 @@ func newRestartHarness(t *testing.T) *restartHarness {
 		ManifestPath: filepath.Join(runDir, "manifest.json"),
 		ControlPath:  filepath.Join(runDir, "control.json"),
 		OutputDir:    runDir, Launcher: "none",
+	}
+	if setup != nil {
+		setup(root, config, &run)
+	}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, harness.configPath, string(raw))
+	build := exec.Command("go", "build", "-o", harness.binary, ".")
+	build.Stdout, build.Stderr = os.Stdout, os.Stderr
+	if err := build.Run(); err != nil {
+		t.Fatalf("build dashboard: %v", err)
 	}
 	if err := database.InsertRun(context.Background(), run); err != nil {
 		t.Fatal(err)

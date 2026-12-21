@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xlong-c/xdl-dashboard/internal/alerts"
 	"github.com/xlong-c/xdl-dashboard/internal/config"
 	"github.com/xlong-c/xdl-dashboard/internal/events"
 	"github.com/xlong-c/xdl-dashboard/internal/projects"
@@ -34,37 +35,42 @@ type Server struct {
 	checker   workflow.SemanticChecker
 	hub       *events.Hub
 	projects  *projects.Service
+	peers     peerRegistry
 	started   time.Time
 	frontend  http.Handler
 	design    http.Handler
 	ready     atomic.Bool
+	tbImages  tbImageAccess
 }
 
 // maxSnapshotBody 限制 workflow 请求体大小, 与目录 limits 无关, 用于兜住畸形请求.
 const maxSnapshotBody = 1 << 20
 
 type runResponse struct {
-	ID              string         `json:"id"`
-	ParentRunID     string         `json:"parent_run_id,omitempty"`
-	TemplateID      string         `json:"template_id"`
-	Status          string         `json:"status"`
-	SubmittedAt     string         `json:"submitted_at"`
-	UpdatedAt       string         `json:"updated_at"`
-	StartedAt       string         `json:"started_at,omitempty"`
-	FinishedAt      string         `json:"finished_at,omitempty"`
-	Devices         []int          `json:"devices"`
-	Launcher        string         `json:"launcher"`
-	ProcessID       int            `json:"process_id,omitempty"`
-	LastStep        int            `json:"last_step"`
-	LastEpoch       int            `json:"last_epoch"`
-	TotalTrainSteps int            `json:"total_train_steps,omitempty"`
-	CheckpointPath  string         `json:"checkpoint_path,omitempty"`
-	OutputDir       string         `json:"output_dir"`
-	ErrorMessage    string         `json:"error_message,omitempty"`
-	Config          map[string]any `json:"config,omitempty"`
-	WorkflowID      string         `json:"workflow_id,omitempty"`
-	WorkflowHash    string         `json:"workflow_snapshot_hash,omitempty"`
-	CompilerVersion string         `json:"compiler_version,omitempty"`
+	ID              string               `json:"id"`
+	ParentRunID     string               `json:"parent_run_id,omitempty"`
+	TemplateID      string               `json:"template_id"`
+	Status          string               `json:"status"`
+	SubmittedAt     string               `json:"submitted_at"`
+	UpdatedAt       string               `json:"updated_at"`
+	StartedAt       string               `json:"started_at,omitempty"`
+	FinishedAt      string               `json:"finished_at,omitempty"`
+	Devices         []int                `json:"devices"`
+	Launcher        string               `json:"launcher"`
+	ProcessID       int                  `json:"process_id,omitempty"`
+	LastStep        int                  `json:"last_step"`
+	LastEpoch       int                  `json:"last_epoch"`
+	TotalTrainSteps int                  `json:"total_train_steps,omitempty"`
+	CheckpointPath  string               `json:"checkpoint_path,omitempty"`
+	OutputDir       string               `json:"output_dir"`
+	ErrorMessage    string               `json:"error_message,omitempty"`
+	FailureDigest   *store.FailureDigest `json:"failure_digest,omitempty"`
+	Config          map[string]any       `json:"config,omitempty"`
+	WorkflowID      string               `json:"workflow_id,omitempty"`
+	WorkflowHash    string               `json:"workflow_snapshot_hash,omitempty"`
+	CompilerVersion string               `json:"compiler_version,omitempty"`
+	QueuePosition   int                  `json:"queue_position,omitempty"`
+	EstimatedStart  string               `json:"estimated_start,omitempty"`
 }
 
 type workflowResponse struct {
@@ -94,6 +100,10 @@ type eventResponse struct {
 }
 
 func NewServer(cfg config.Config, database *store.Store, manager *queue.Manager, catalog *templates.Store, workflows *workflow.Catalog, checker workflow.SemanticChecker, hub *events.Hub) (*Server, error) {
+	peers, err := newPeerRegistry(cfg)
+	if err != nil {
+		return nil, err
+	}
 	projectRoot, err := filepath.Abs(cfg.ProjectRoot)
 	if err != nil {
 		return nil, fmt.Errorf("resolve project root: %w", err)
@@ -111,6 +121,7 @@ func NewServer(cfg config.Config, database *store.Store, manager *queue.Manager,
 		cfg: cfg, database: database, manager: manager, catalog: catalog,
 		workflows: workflows, checker: checker, hub: hub, started: time.Now().UTC(),
 		projects: projects.New(cfg, database),
+		peers:    peers,
 	}
 	server.frontend = http.FileServer(http.Dir(cfg.FrontendDir))
 	designRoot := filepath.Join(cfg.ProjectRoot, "dashboard", "design")
@@ -159,12 +170,20 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 		s.handleExperimentPath(writer, request, strings.TrimPrefix(path, "experiments/"))
 	case path == "templates" && request.Method == http.MethodGet:
 		s.handleTemplates(writer)
+	case strings.HasPrefix(path, "templates/"):
+		s.handleTemplateEdit(writer, request, strings.TrimPrefix(path, "templates/"))
 	case path == "runs" && request.Method == http.MethodGet:
 		s.handleListRuns(writer, request)
 	case path == "runs" && request.Method == http.MethodPost:
 		s.handleSubmitRun(writer, request)
 	case path == "runs/search" && request.Method == http.MethodGet:
 		s.handleSearchRuns(writer, request)
+	case path == "peers/runs" && request.Method == http.MethodGet:
+		s.peers.handleList(writer, request)
+	case strings.HasPrefix(path, "peers/runs/") && request.Method == http.MethodGet:
+		s.peers.handleMetrics(writer, request, strings.TrimPrefix(path, "peers/runs/"))
+	case (path == "alerts" || path == "alerts/stream") && request.Method == http.MethodGet:
+		s.handleAlerts(writer, request, path == "alerts/stream")
 	case path == "system" && request.Method == http.MethodGet:
 		s.handleLatestSystem(writer, request)
 	case path == "system/stream" && request.Method == http.MethodGet:
@@ -177,6 +196,10 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 		s.handleTBRuns(writer, request)
 	case path == "tb/snapshot" && request.Method == http.MethodGet:
 		s.handleTBSnapshot(writer, request)
+	case path == "tb/images" && request.Method == http.MethodGet:
+		s.handleTBImages(writer, request)
+	case strings.HasPrefix(path, "tb/image/") && request.Method == http.MethodGet:
+		s.handleTBImage(writer, strings.TrimPrefix(path, "tb/image/"))
 	case path == "workflows" && request.Method == http.MethodGet:
 		s.handleListWorkflows(writer, request)
 	case path == "workflows" && request.Method == http.MethodPost:
@@ -212,7 +235,7 @@ func (s *Server) handleHealth(writer http.ResponseWriter) {
 
 func (s *Server) handleTemplates(writer http.ResponseWriter) {
 	catalog, err := s.catalog.Current()
-	response := map[string]any{"templates": catalog.List()}
+	response := map[string]any{"templates": templateList(catalog)}
 	if err != nil {
 		response["reload_error"] = err.Error()
 	}
@@ -240,9 +263,18 @@ func (s *Server) handleListRuns(writer http.ResponseWriter, request *http.Reques
 		writeError(writer, http.StatusInternalServerError, "list_failed", err.Error())
 		return
 	}
+	var snapshot map[string]queue.QueueEntry
+	if s.manager != nil {
+		snapshot = s.manager.QueueSnapshot(request.Context(), runs)
+	}
 	response := make([]runResponse, 0, len(runs))
 	for _, run := range runs {
-		response = append(response, toRunResponse(run))
+		item := toRunResponse(run)
+		if entry, ok := snapshot[run.ID]; ok {
+			item.QueuePosition = entry.Position
+			item.EstimatedStart = entry.EstimatedStart
+		}
+		response = append(response, item)
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"runs": response})
 }
@@ -290,6 +322,13 @@ func (s *Server) handleRunPath(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	if len(parts) == 1 && request.Method == http.MethodGet {
+		if run.Status == store.StatusFailed {
+			run.FailureDigest, err = s.database.RunFailureDigest(request.Context(), runID)
+			if err != nil {
+				writeError(writer, http.StatusInternalServerError, "failure_digest_failed", err.Error())
+				return
+			}
+		}
 		writeJSON(writer, http.StatusOK, toRunResponse(run))
 		return
 	}
@@ -300,6 +339,16 @@ func (s *Server) handleRunPath(writer http.ResponseWriter, request *http.Request
 	if len(parts) == 2 && parts[1] == "logs" && request.Method == http.MethodGet {
 		s.handleRunEvents(writer, request, runID, "log")
 		return
+	}
+	if len(parts) == 3 && parts[1] == "logs" && request.Method == http.MethodGet {
+		switch parts[2] {
+		case "raw":
+			s.handleRawRunLogs(writer, request, runID)
+			return
+		case "history":
+			s.handleRunLogHistory(writer, request, runID)
+			return
+		}
 	}
 	if len(parts) == 2 && parts[1] == "metrics" && request.Method == http.MethodGet {
 		s.handleRunMetrics(writer, request, runID)
@@ -315,6 +364,11 @@ func (s *Server) handleRunPath(writer http.ResponseWriter, request *http.Request
 	}
 	if len(parts) == 2 && parts[1] == "artifacts" && request.Method == http.MethodGet {
 		s.handleArtifacts(writer, request, runID)
+		return
+	}
+	if len(parts) >= 2 && parts[1] == "artifact" && request.Method == http.MethodDelete {
+		_, relative, _ := strings.Cut(path, runID+"/artifact/")
+		s.handleCheckpointDelete(writer, request, runID, relative)
 		return
 	}
 	if len(parts) >= 3 && parts[1] == "artifact" && request.Method == http.MethodGet {
@@ -480,43 +534,9 @@ func (s *Server) handleRunMetrics(writer http.ResponseWriter, request *http.Requ
 }
 
 func (s *Server) handleMetricSnapshot(writer http.ResponseWriter, request *http.Request, runID string) {
-	params := request.URL.Query()
-	view := params.Get("view")
-	if view != "recent" && view != "overview" {
-		writeError(writer, http.StatusBadRequest, "invalid_view", "view must be recent or overview")
+	query, ok := parseMetricSnapshotQuery(writer, request)
+	if !ok {
 		return
-	}
-	query := store.MetricQuery{Overview: view == "overview"}
-	for _, bound := range []struct {
-		name string
-		step **int
-	}{{"from_step", &query.FromStep}, {"to_step", &query.ToStep}} {
-		if !params.Has(bound.name) {
-			continue
-		}
-		value, err := strconv.ParseInt(params.Get(bound.name), 10, 53)
-		if err != nil || value < 0 || !query.Overview {
-			writeError(writer, http.StatusBadRequest, "invalid_range", "step bounds require overview and non-negative integers")
-			return
-		}
-		step := int(value)
-		*bound.step = &step
-	}
-	if query.FromStep != nil && query.ToStep != nil && *query.FromStep > *query.ToStep {
-		writeError(writer, http.StatusBadRequest, "invalid_range", "from_step must not exceed to_step")
-		return
-	}
-	if len(params["series"]) > store.OverviewSeriesLimit || (!query.Overview && len(params["series"]) > 0) {
-		writeError(writer, http.StatusBadRequest, "invalid_series", "overview accepts up to eight series")
-		return
-	}
-	for _, raw := range params["series"] {
-		kind, name, ok := strings.Cut(raw, ":")
-		if !ok || name == "" || (kind != store.TrainStep && kind != store.TrainEpoch && kind != store.ValidationEpoch && kind != store.LegacySample) {
-			writeError(writer, http.StatusBadRequest, "invalid_series", "expected sample_kind:metric_name")
-			return
-		}
-		query.Series = append(query.Series, store.MetricSeries{Kind: kind, Name: name})
 	}
 	snapshot, err := s.database.MetricSnapshot(request.Context(), runID, query)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -532,6 +552,48 @@ func (s *Server) handleMetricSnapshot(writer http.ResponseWriter, request *http.
 		return
 	}
 	writeJSON(writer, http.StatusOK, snapshot)
+}
+
+func parseMetricSnapshotQuery(writer http.ResponseWriter, request *http.Request) (store.MetricQuery, bool) {
+	params := request.URL.Query()
+	view := params.Get("view")
+	if view != "recent" && view != "overview" {
+		writeError(writer, http.StatusBadRequest, "invalid_view", "view must be recent or overview")
+		return store.MetricQuery{}, false
+	}
+	query := store.MetricQuery{Overview: view == "overview"}
+	for _, bound := range []struct {
+		name string
+		step **int
+	}{{"from_step", &query.FromStep}, {"to_step", &query.ToStep}} {
+		if !params.Has(bound.name) {
+			continue
+		}
+		value, err := strconv.ParseInt(params.Get(bound.name), 10, 53)
+		if err != nil || value < 0 || !query.Overview {
+			writeError(writer, http.StatusBadRequest, "invalid_range", "step bounds require overview and non-negative integers")
+			return store.MetricQuery{}, false
+		}
+		step := int(value)
+		*bound.step = &step
+	}
+	if query.FromStep != nil && query.ToStep != nil && *query.FromStep > *query.ToStep {
+		writeError(writer, http.StatusBadRequest, "invalid_range", "from_step must not exceed to_step")
+		return store.MetricQuery{}, false
+	}
+	if len(params["series"]) > store.OverviewSeriesLimit || (!query.Overview && len(params["series"]) > 0) {
+		writeError(writer, http.StatusBadRequest, "invalid_series", "overview accepts up to eight series")
+		return store.MetricQuery{}, false
+	}
+	for _, raw := range params["series"] {
+		kind, name, ok := strings.Cut(raw, ":")
+		if !ok || name == "" || (kind != store.TrainStep && kind != store.TrainEpoch && kind != store.ValidationEpoch && kind != store.LegacySample) {
+			writeError(writer, http.StatusBadRequest, "invalid_series", "expected sample_kind:metric_name")
+			return store.MetricQuery{}, false
+		}
+		query.Series = append(query.Series, store.MetricSeries{Kind: kind, Name: name})
+	}
+	return query, true
 }
 
 func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request, runID string) {
@@ -678,6 +740,7 @@ const systemSampleRetention = 7 * 24 * time.Hour
 func (s *Server) StartSystemStream(ctx context.Context, collector *system.Collector, processIDs func() []int) {
 	go func() {
 		ticks := 0
+		monitor := alerts.NewMonitor(s.cfg.Alerts)
 		for sample := range collector.Start(ctx, processIDs) {
 			id, err := s.database.RecordEvent(ctx, store.Event{RunID: "", Type: "system", CreatedAt: sample.CreatedAt, Payload: sample.Payload, Reliable: false})
 			if err != nil {
@@ -685,6 +748,7 @@ func (s *Server) StartSystemStream(ctx context.Context, collector *system.Collec
 			}
 			s.hub.Publish(events.Event{ID: id, RunID: "", Type: "system", CreatedAt: sample.CreatedAt, Payload: sample.Payload, Reliable: false})
 			_ = s.database.RecordSystemSample(ctx, sample.CreatedAt, sample.Payload)
+			_ = monitor.Observe(ctx, s.database, s.hub, sample.CreatedAt, sample.Payload)
 			// 每 256 个样本 (默认约 8.5 分钟) 清理一次过期遥测, 避免表无限增长.
 			if ticks++; ticks%256 == 0 {
 				_, _ = s.database.PruneSystemSamples(ctx, sample.CreatedAt.Add(-systemSampleRetention))
@@ -705,7 +769,8 @@ func toRunResponse(run store.Run) runResponse {
 		StartedAt: formatTime(run.StartedAt), FinishedAt: formatTime(run.FinishedAt), Devices: devices,
 		Launcher: run.Launcher, ProcessID: run.ProcessID, LastStep: run.LastStep, LastEpoch: run.LastEpoch, TotalTrainSteps: run.TotalTrainSteps,
 		CheckpointPath: run.CheckpointPath, OutputDir: run.OutputDir, ErrorMessage: run.ErrorMessage,
-		Config: run.ConfigJSON, WorkflowID: run.WorkflowID,
+		FailureDigest: run.FailureDigest,
+		Config:        run.ConfigJSON, WorkflowID: run.WorkflowID,
 		WorkflowHash: run.WorkflowSnapshotHash, CompilerVersion: run.CompilerVersion,
 	}
 }

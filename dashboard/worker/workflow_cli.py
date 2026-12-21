@@ -24,6 +24,7 @@ from .script_analysis import analyze_script
 
 VALID_ACTIONS = (
     "validate",
+    "validate_template",
     "compile",
     "describe_components",
     "import",
@@ -57,6 +58,32 @@ def handle_request(request: Mapping[str, Any]) -> Dict[str, Any]:
         return payload_for_exception(
             ValueError("options 必须是 JSON 对象"), action=str(action)
         )
+    if action == "validate_template":
+        from omegaconf.errors import OmegaConfBaseException
+        from yaml import YAMLError
+
+        from xdl.config.errors import ConfigError
+
+        from .config_builder import validate_template_defaults
+
+        source = request.get("source")
+        overrides = request.get("overrides")
+        allowed_paths = request.get("allowed_paths") or []
+        if (
+            not isinstance(source, str)
+            or not isinstance(overrides, Mapping)
+            or not isinstance(allowed_paths, list)
+        ):
+            return {
+                "ok": False,
+                "action": action,
+                "message": "Invalid template preflight request",
+            }
+        try:
+            validate_template_defaults(source, overrides, allowed_paths=allowed_paths)
+        except (ConfigError, OmegaConfBaseException, YAMLError, ValueError) as exc:
+            return {"ok": False, "action": action, "message": str(exc)[:2000]}
+        return {"ok": True, "action": action}
     if action == "inspect_script":
         from .script_inspector import inspect_source, yaml_fields
 

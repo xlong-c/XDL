@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
@@ -45,6 +46,7 @@ class EventSink:
         self._reliable: Deque[DashboardEvent] = deque()
         self._metrics: Deque[DashboardEvent] = deque()
         self._closed = False
+        self._last_batch: Dict[str, int] | None = None
         self.dropped_metric_events = 0
         self.dropped_reliable_events = 0
 
@@ -61,6 +63,14 @@ class EventSink:
         with self._condition:
             if self._closed:
                 return
+            if event.event_type == "metrics":
+                batch = {
+                    key: payload[key]
+                    for key in ("global_step", "epoch")
+                    if type(payload.get(key)) is int
+                }
+                if batch:
+                    self._last_batch = batch
             if event.reliable:
                 self._reliable.append(event)
             elif event.event_type == "metrics":
@@ -74,6 +84,10 @@ class EventSink:
                 else:
                     self._reliable.append(event)
             self._condition.notify()
+
+    def last_batch(self) -> Dict[str, int] | None:
+        with self._condition:
+            return dict(self._last_batch) if self._last_batch else None
 
     def close(self) -> None:
         """Stop accepting events after the writer drains pending data."""
@@ -102,8 +116,29 @@ class EventSink:
 
     @staticmethod
     def _encode(event: DashboardEvent) -> str:
+        record = event.as_dict()
+        if event.event_type in {"metrics", "train_epoch_end", "validation_epoch_end"}:
+            metrics = event.payload.get("metrics")
+            if isinstance(metrics, dict):
+                dropped = {
+                    name: "NaN"
+                    if math.isnan(value)
+                    else ("+Inf" if value > 0 else "-Inf")
+                    for name, value in metrics.items()
+                    if isinstance(value, float) and not math.isfinite(value)
+                }
+                if dropped:
+                    record["payload"] = {
+                        **event.payload,
+                        "metrics": {
+                            name: value
+                            for name, value in metrics.items()
+                            if name not in dropped
+                        },
+                        "non_finite_metrics": dropped,
+                    }
         return "XDL_EVENT\t" + json.dumps(
-            event.as_dict(), ensure_ascii=True, separators=(",", ":")
+            record, ensure_ascii=True, separators=(",", ":"), allow_nan=False
         )
 
     def _next_event(self, block: bool = True) -> DashboardEvent | None:

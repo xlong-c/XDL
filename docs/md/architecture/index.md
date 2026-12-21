@@ -25,6 +25,7 @@
 - [xdl-improvement-goals.md](xdl-improvement-goals.md): `XDL` 改进任务的唯一状态源, 含详细目标, 依赖和验收标准.
 - [dashboard-node-standard-proposal.md](dashboard-node-standard-proposal.md): Dashboard 新节点粒度, 执行契约与调试工作台设计提案.
 - [dashboard-workflow-ir.md](dashboard-workflow-ir.md): dashboard 工作流 IR, 节点目录, 执行 profile 与跨层契约.
+- [dashboard-improvement-plan.md](dashboard-improvement-plan.md): Dashboard 改进路线图, P0/P1/P2 分级规划与验收标准.
 - [xdl-jax.md](xdl-jax.md): `xdl-jax` 独立 JAX 训练架构, 边界与限制.
 - [xdl-jax-refactor-and-alignment.md](xdl-jax-refactor-and-alignment.md): `xdl-jax` 抽象抽离与接口对齐优化方案.
 

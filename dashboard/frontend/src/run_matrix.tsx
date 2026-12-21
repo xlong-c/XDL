@@ -3,6 +3,7 @@ import { api, MetricSnapshot, Run } from './api'
 import { runColor } from './run_colors'
 import type { Theme } from './theme'
 import { useI18n } from './i18n'
+import { editingText } from './command_palette'
 
 /** 与调度层 ACTIVE 语义一致: 这些状态的 run 占用卡或 CPU 槽, 进入矩阵. */
 export const ACTIVE_STATUSES = new Set(['queued', 'validating', 'starting', 'running', 'pause_requested', 'paused', 'stopping', 'checkpoint_pausing'])
@@ -88,8 +89,18 @@ export function RunMatrix({ runs, compareIds, onToggleCompare, onSelect, theme, 
   const { l } = useI18n()
   const active = runs.filter((run) => ACTIVE_STATUSES.has(run.status))
   const snapshots = useRunMatrix(active.map((run) => run.id), projectId)
-  return <section className={`run-matrix ${active.length ? '' : 'is-empty'}`} aria-label="Active runs">
-    <div className="matrix-head"><span>{l(`ACTIVE RUNS · ${active.length}`, `活跃运行 · ${active.length}`)}</span><span>{l(`tick to compare (max ${COMPARE_LIMIT}) · click name to focus`, `勾选对比 (最多 ${COMPARE_LIMIT} 条) · 点击名称聚焦`)}</span></div>
+  return <section className={`run-matrix ${active.length ? '' : 'is-empty'}`} aria-label={l('Active runs', '活跃运行')} onKeyDown={(event) => {
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || editingText(event.target)) return
+    if (event.key !== 'j' && event.key !== 'k') return
+    const names = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('.matrix-name')]
+    const row = event.target instanceof Element ? event.target.closest('.matrix-row') : null
+    const current = names.findIndex((button) => row?.contains(button))
+    if (!names.length) return
+    event.preventDefault()
+    const next = current < 0 ? (event.key === 'j' ? 0 : names.length - 1) : Math.max(0, Math.min(names.length - 1, current + (event.key === 'j' ? 1 : -1)))
+    names[next].focus()
+  }}>
+    <div className="matrix-head"><span>{l(`ACTIVE RUNS · ${active.length}`, `活跃运行 · ${active.length}`)}</span><span>{l(`tick to compare (max ${COMPARE_LIMIT}) · j/k moves, Enter opens`, `勾选对比 (最多 ${COMPARE_LIMIT} 条) · j/k 移动, Enter 聚焦`)}</span></div>
     {active.length ? active.map((run, index) => {
       const snapshot = snapshots[run.id]
       const name = run.config?.name ?? run.config?.workflow_name ?? run.template_id

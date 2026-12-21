@@ -13,14 +13,16 @@ import (
 	"time"
 
 	"github.com/xlong-c/xdl-dashboard/internal/runartifact"
+	"github.com/xlong-c/xdl-dashboard/internal/store"
 )
 
 type artifactResponse struct {
 	Kind          string         `json:"kind"`
 	Path          string         `json:"path"`
 	CreatedAt     string         `json:"created_at"`
-	SizeBytes     int64          `json:"size_bytes,omitempty"`
+	SizeBytes     *int64         `json:"size_bytes"`
 	ResumeAllowed *bool          `json:"resume_allowed,omitempty"`
+	DeleteAllowed bool           `json:"delete_allowed,omitempty"`
 	URL           string         `json:"url,omitempty"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
@@ -39,20 +41,39 @@ func (s *Server) handleLatestSystem(writer http.ResponseWriter, request *http.Re
 }
 
 func (s *Server) handleArtifacts(writer http.ResponseWriter, request *http.Request, runID string) {
-	run, err := s.manager.Get(request.Context(), runID)
-	if err != nil {
-		writeError(writer, http.StatusNotFound, "run_not_found", err.Error())
+	ctx := request.Context()
+	var run store.Run
+	var artifacts []store.Artifact
+	err := s.manager.WithCheckpointLock(func() error {
+		var err error
+		run, err = s.manager.Get(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if err := indexRunArtifacts(ctx, s.database, run); err != nil {
+			return err
+		}
+		run, err = s.manager.Get(ctx, runID)
+		if err != nil {
+			return err
+		}
+		artifacts, err = s.database.ListArtifacts(ctx, runID)
+		return err
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(writer, http.StatusNotFound, "run_not_found", "run was not found")
 		return
 	}
-	if err := indexRunArtifacts(request.Context(), s.database, run); err != nil {
+	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "artifact_index_failed", err.Error())
 		return
 	}
-	artifacts, err := s.database.ListArtifacts(request.Context(), runID)
+	root, err := os.OpenRoot(run.OutputDir)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "artifacts_failed", err.Error())
 		return
 	}
+	defer root.Close()
 	var checkpoints []string
 	for _, artifact := range artifacts {
 		if artifact.Kind == "checkpoint" {
@@ -61,31 +82,47 @@ func (s *Server) handleArtifacts(writer http.ResponseWriter, request *http.Reque
 	}
 	resumeErrors := s.manager.CheckpointResumeErrors(request.Context(), run, checkpoints)
 	result := make([]artifactResponse, 0, len(artifacts))
+	var totalSize int64
+	var unknownSizes int
+	deleteRoot, deleteRootErr := openPlainRoot(run.OutputDir)
+	if deleteRootErr == nil {
+		defer deleteRoot.Close()
+	}
 	for _, artifact := range artifacts {
-		artifactPath := filepath.Join(run.OutputDir, filepath.FromSlash(artifact.RelativePath))
-		if _, statErr := os.Stat(artifactPath); statErr != nil {
+		if _, statErr := root.Lstat(filepath.FromSlash(artifact.RelativePath)); statErr != nil {
 			continue
 		}
-		sizeBytes := int64(0)
-		if value, ok := artifact.Metadata["size_bytes"].(float64); ok {
-			sizeBytes = int64(value)
+		if artifact.SizeBytes == nil {
+			unknownSizes++
+		} else {
+			totalSize += *artifact.SizeBytes
 		}
 		item := artifactResponse{
 			Kind: artifact.Kind, Path: artifact.RelativePath,
 			CreatedAt: artifact.CreatedAt.Format(time.RFC3339Nano),
-			SizeBytes: sizeBytes, Metadata: artifact.Metadata,
+			SizeBytes: artifact.SizeBytes, Metadata: artifact.Metadata,
 		}
 		if artifact.Kind == "checkpoint" {
 			allowed := resumeErrors[artifact.RelativePath] == nil
 			item.ResumeAllowed = &allowed
+			if deleteRoot != nil && store.CheckpointTerminal(run.Status) && validCheckpointDeletePath(artifact.RelativePath) {
+				parent, err := checkpointParent(deleteRoot, artifact.RelativePath)
+				if err == nil {
+					_, _, err = planCheckpointFiles(parent, filepath.Base(artifact.RelativePath))
+					item.DeleteAllowed = err == nil
+					if parent != deleteRoot {
+						parent.Close()
+					}
+				}
+			}
 		}
 		if artifact.Kind == "preview" || artifact.Kind == "image" {
 			item.URL = artifactURL(runID, artifact.RelativePath)
 		}
 		result = append(result, item)
 	}
-	fresh, _ := s.manager.Get(request.Context(), runID)
-	writeJSON(writer, http.StatusOK, map[string]any{"artifacts": result, "checkpoint_path": fresh.CheckpointPath})
+	writeJSON(writer, http.StatusOK, map[string]any{"artifacts": result, "checkpoint_path": run.CheckpointPath,
+		"total_size_bytes": totalSize, "unknown_size_count": unknownSizes})
 }
 
 func (s *Server) handleArtifactFile(writer http.ResponseWriter, request *http.Request, runID, relative string) {

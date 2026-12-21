@@ -58,6 +58,17 @@ func (m *Manager) SubmitScript(ctx context.Context, in ScriptRequest) (store.Run
 	cfg := map[string]any{"name": filepath.Base(in.Path), "execution_profile": "script", "script_path": in.Path, "script_sha256": in.Digest, "max_epochs": in.Epochs, "overrides": in.Overrides, "yaml_overrides": in.YAMLOverrides, "yaml_sha256": in.YAMLDigest, "devices": devices}
 	run := store.Run{ID: id, ProjectID: project.ID, ExperimentID: in.ExperimentID, Status: store.StatusQueued, SubmittedAt: now, UpdatedAt: now, ConfigJSON: cfg, ConfigPath: filepath.Join(dir, "config.yaml"), ManifestPath: filepath.Join(dir, "manifest.json"), ControlPath: filepath.Join(dir, "control.json"), OutputDir: dir, Launcher: "none", Devices: devices}
 	manifest := map[string]any{"kind": "script", "config_path": run.ConfigPath, "control_path": run.ControlPath, "project_root": project.ProjectRoot, "project_id": project.ID, "experiment_id": in.ExperimentID, "output_root": project.OutputRoot, "metrics_interval_s": m.cfg.MetricsInterval.Seconds(), "script": cfg}
+	parameters := map[string]any{}
+	for key, value := range in.Overrides {
+		parameters["script."+key] = value
+	}
+	for key, value := range in.YAMLOverrides {
+		parameters["yaml."+key] = value
+	}
+	manifest["resolved_parameters"] = parameters
+	if experiment, err := m.database.GetExperiment(ctx, in.ExperimentID); err == nil {
+		manifest["experiment_revision"] = experiment.Revision
+	}
 	for name, object := range map[string]any{"manifest.json": manifest, "config.yaml": cfg} {
 		data, e := json.MarshalIndent(object, "", "  ")
 		if e != nil {

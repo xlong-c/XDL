@@ -1,0 +1,21 @@
+.worker-log { min-width: 0; }
+.worker-log-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.worker-log-controls > button, .worker-log-download, .worker-log-search input {
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+}
+.worker-log-controls > button:not(:disabled), .worker-log-download { cursor: pointer; }
+.worker-log-controls > button:disabled { opacity: .48; }
+.worker-log-controls > button[aria-pressed="true"] { color: var(--orange); border-color: currentColor; }
+.worker-log-search { display: inline-flex; flex: 1 1 13rem; align-items: center; gap: 7px; min-width: 0; font-size: 11px; }
+.worker-log-search input { flex: 1 1 auto; min-width: 0; }
+.worker-log-status { color: var(--ink-soft); font-size: 11px; }
+.worker-log .log-line span { white-space: pre-wrap; }
+.worker-log .worker-log-error { color: var(--console-err); }
+.worker-log .worker-log-warn { color: var(--yellow); }
+.worker-log .worker-log-current { outline: 1px solid var(--console-time); }
+.worker-log mark { color: #201300; background: #ffd67e; }

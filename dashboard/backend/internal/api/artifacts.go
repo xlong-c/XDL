@@ -43,6 +43,9 @@ func indexRunArtifacts(ctx context.Context, database *store.Store, run store.Run
 			return fs.SkipAll
 		}
 		if entry.IsDir() {
+			if strings.HasPrefix(entry.Name(), deletionPrefix) {
+				return fs.SkipDir
+			}
 			if _, indexed := checkpoints[relative]; indexed {
 				return fs.SkipDir
 			}
@@ -64,10 +67,11 @@ func indexRunArtifacts(ctx context.Context, database *store.Store, run store.Run
 			}
 		}
 		count++
+		size := info.Size()
 		return database.RecordArtifact(ctx, store.Artifact{
 			RunID: run.ID, Kind: kind, RelativePath: relative,
-			CreatedAt: info.ModTime().UTC(),
-			Metadata:  map[string]any{"size_bytes": info.Size(), "extension": extension, "modified_at": info.ModTime().UTC().Format(time.RFC3339Nano)},
+			CreatedAt: info.ModTime().UTC(), SizeBytes: &size,
+			Metadata: map[string]any{"size_bytes": size, "extension": extension, "modified_at": info.ModTime().UTC().Format(time.RFC3339Nano)},
 		})
 	})
 }
@@ -88,9 +92,10 @@ func indexRunCheckpoints(ctx context.Context, database *store.Store, run store.R
 				continue
 			}
 			modified := info.ModTime().UTC()
+			size := checkpointSize(output, relative)
 			if err := database.RecordArtifact(ctx, store.Artifact{
-				RunID: run.ID, Kind: "checkpoint", RelativePath: relative, CreatedAt: modified,
-				Metadata: map[string]any{"modified_at": modified.Format(time.RFC3339Nano), "size_bytes": checkpointSize(output, relative)},
+				RunID: run.ID, Kind: "checkpoint", RelativePath: relative, CreatedAt: modified, SizeBytes: size,
+				Metadata: map[string]any{"modified_at": modified.Format(time.RFC3339Nano), "size_bytes": size},
 			}); err != nil {
 				return false, err
 			}
@@ -164,6 +169,9 @@ func scanDefaultCheckpoints(ctx context.Context, output fs.FS, root string, chec
 		if relative == defaultDir || !entry.IsDir() {
 			return nil
 		}
+		if strings.HasPrefix(entry.Name(), deletionPrefix) {
+			return fs.SkipDir
+		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
@@ -183,16 +191,24 @@ func scanDefaultCheckpoints(ctx context.Context, output fs.FS, root string, chec
 	return latest, err
 }
 
-func checkpointSize(output fs.FS, directory string) int64 {
+func checkpointSize(output fs.FS, directory string) *int64 {
 	var size int64
-	_ = fs.WalkDir(output, directory, func(_ string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.Type().IsRegular() {
+	err := fs.WalkDir(output, directory, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() {
 			return nil
 		}
-		if info, err := entry.Info(); err == nil {
-			size += info.Size()
+		info, err := entry.Info()
+		if err != nil {
+			return err
 		}
+		size += info.Size()
 		return nil
 	})
-	return size
+	if err != nil {
+		return nil
+	}
+	return &size
 }

@@ -149,6 +149,7 @@ Windows 多 GPU 使用与 Linux 相同的手动 GPU index 和 `CUDA_VISIBLE_DEVI
 - `Recent` 查看最近 2,000 个训练微步. `Full run` 支持填写步数范围和拖拽缩放, 每条序列最多返回 800 个点. SSE 重连时自动重新读取快照和产物索引.
 - `Artifacts` 支持打开图片大图, 复制路径, 加载失败时重试. 具有相同 `sample_id` 的预览可并排比较. 旧图片的 step 和 epoch 显示为未知, 可通过 `Refresh` 扫描已生成的图片.
 - 预览任务可通过 `save_preview()` 返回已关闭并原子重命名的图片, 提供可选的 `sample_id` 以启用对比. 事件和 API 的具体契约见 [Run 指标与预览契约](../docs/md/architecture/dashboard-workflow-ir.md#run-指标与预览契约).
+- 检查点显示已知体积和未知项; 仅对已结束 run 的受管检查点提供二次确认删除, 正被续训使用时拒绝. 删除入口只在符合条件的本机同源服务中使用.
 
 ## Overview 控制台与 GPU 中长期历史
 
@@ -158,6 +159,8 @@ Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step
 - GPU 遥测按卡展示块字符电平表 (利用率/显存), 温度/功耗 (>=80°C 琥珀告警), 以及利用率 sparkline 与 min/avg/max 统计. 历史窗口 `60s / 5m / 30m / 6h` 可切换, 数据来自 `GET /api/system/gpu-history?window=`, 每卡降采样到 240 点, 统计量用窗口内原始样本计算.
 - 卡数自适应: 1-4 卡单列宽行 (22 段电平表), 5-8 卡双列紧凑卡 (12 段), 超过 8 卡双列限高滚动兜底. 无 NVIDIA 样本时显示空态, 不渲染假卡.
 - 历史窗口越长刷新越稀疏 (5s/15s/60s/120s); live 电平表仍随 SSE system 事件实时更新.
+- 失败 run 的 Facts 可展开异常类型,最后上报 batch 和有界的 stderr 尾部; 旧记录没有摘要时保留错误文本. Worker log 可搜索完整历史,筛选 WARN/ERROR 和下载原始日志; 历史按页加载, 列表只渲染当前窗口.
+- 健康告警可从概览和顶栏铃铛查看. `alerts.non_finite_loss` 默认开启; `oom`, `gpu_temperature_c`, `stall_seconds` 按需配置. 桌面通知需要手动启用.
 
 ## 多任务并行与对比实验
 
@@ -167,12 +170,14 @@ Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step
 - **跨 run 对比**: 勾选 2-5 个 run 后中列切换为 overlay: 每 run 一色, train 实线 / val 点线, x 轴可切 step 或 epoch 对齐 (各 run 关键点并集, 缺失补 null); 下方对比表给出占卡/步数/耗时/latest loss/best val loss/best val acc. `Exit` 回到单 run 面板.
 - **卡归属**: GPU 卡 owner chip 由 `runs[].devices` 推导, 颜色与矩阵/overlay 的 run 色一致 (共享 `run_colors.ts` palette), 点击 chip 聚焦该 run; 无 owner 的卡显示 `unassigned` (表示没有 run 占用, 不等同于利用率为 0).
 - 无活跃 run 时矩阵折叠为单行说明, 并提示下方展示的是最近完成 run 的记录.
+- 等候项显示当前排队位置; 只有历史和活跃进度足够时才显示分钟级预计开始时间, 非预约. Projects 的实验摘要可对比运行修订,最新/最佳指标和冻结参数差异.
+- Projects 的模板编辑只修改已有模板允许的默认值. 可先做不写盘的 Validate; 保存时检测修订冲突, 不会改动已提交的 run.
 
 ## Run archive 与 Host signals 视图
 
 侧栏四项均为真实视图 (不再是锚点):
 
-- **Run archive**: 全量 run 表格. 状态/模板过滤 + 名称或 id 搜索; 列头点击排序 (status/name/progress/submitted/duration, 再点反向); `RESULT` 列直接展示失败摘要 (悬停看完整 `error_message`) 或 checkpoint 名; 设备列显示 `GPU 0` / `cpu`; 行内 `Open` 回 Overview 并聚焦该 run. 只读视图, 不做删除/批量操作.
+- **Run archive**: 状态/模板过滤 + 名称或 id 搜索; 列头点击排序 (status/name/progress/submitted/duration, 再点反向); `RESULT` 列显示失败文本或 checkpoint 名; 行内 `Open` 回 Overview 并聚焦该 run. 已结束且有冻结工作流的本地 run 可用 `Rerun` 从头排队, 不加载旧 checkpoint. 远端条目只读, 不提供本地运行控制.
 - **Host signals**: 主机详情. live 卡 CPU/内存/磁盘/进程/Disk IO/网络 (后两者速率后端一直采集, 此前未渲染); 历史曲线 CPU%, 内存%, 磁盘读写, 网络收发, 窗口 60s/5m/30m/6h, 来自新端点 `GET /api/system/host-history?window=` (复用 system_samples, 每字段降采样 240 点 + min/avg/max).
 
 ## Compare 工作区 (TensorBoard 式只读对比)
@@ -187,6 +192,8 @@ Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step
 - 表格设备列与 Archive 一致显示 `GPU 0` / `cpu`; 重名 run 在列表, 图例和表格中统一用 `name · 短id` 消歧.
 - 数据复用 `GET /api/runs/:id/metrics?view=overview&series=` (服务端每序列 800 点降采样); `MetricPoint` 带 `created_at` 供时间轴; 客户端按 run+tags 缓存快照, 勾选变化只补缺失.
 - Overview 矩阵勾选的 inline overlay 保留为快速一瞥, 其 `Workspace` 按钮携带勾选进入工作区.
+- `Ctrl/Cmd+K` 打开命令面板; 矩阵聚焦时 `j/k` 切换行. Compare 中用 Tab 和 Space 勾选, Enter 跳到图表. 正在输入或使用输入法时保留原生键盘行为.
+- 可在服务配置中添加 `peers: [{name, url}]`, 将其他 Dashboard 默认项目的 run 加入 Archive 和 Compare. URL 只允许 HTTP(S) origin. 配置可信 peer; 带来源标记, 仅转发列表和指标读取, 不转发训练控制.
 
 ## TensorBoard tfevents 第二记录源
 
@@ -194,6 +201,7 @@ Compare 工作区左栏可切换记录源 `native / tfevents`. tfevents 模式�
 
 - `GET /api/tb/runs?dir=` - run 名 + tags + 采样计数.
 - `GET /api/tb/snapshot?dir=&runs=&tags=` - trends (sample_kind=legacy, created_at=wall_time).
+- 选中 tfevents run 后可在 Compare 查看标准 TensorBoard PNG/JPEG 图像预览, 包括仅有图像的 run. 索引超限时显示截断提示; histogram 不在支持范围.
 
 ## 记录写入性能
 
@@ -239,6 +247,8 @@ store 层 bench (本机, durable commit): 单条 `RecordEvent` ~160 µs/事件; 
 5. 快照是不可变 JSON: 创建时分配 `wf-` id 并记录 `snapshot_hash`, run 目录固化一份 `workflow.json`, 后续修改 workflow 不影响历史 run.
 6. 未提交的草稿只保存在浏览器 localStorage; 服务端只接收通过预检的快照.
 7. 非法图在 worker 启动前被拒绝, 不会产生训练进程.
+
+工具栏可撤销,重做最近 100 步 (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z). 节点拖动和 `自动布局` 各记为一步. 页面刷新后保留当前草稿, 不保留撤销历史.
 
 ### 选择组件和查看端口
 
@@ -339,22 +349,29 @@ store 层 bench (本机, durable commit): 单条 `RecordEvent` ~160 µs/事件; 
 
 - `GET /api/health`
 - `GET /api/templates` 返回每个模板的 `revision`, 刷新失败时附带 `reload_error`. `POST /api/runs` 可传 `template_revision` 防止用旧表单提交.
+- `POST /api/templates/:id/validate`, `PUT /api/templates/:id` (同源 loopback, `{revision, yaml}`)
+- `GET /api/alerts?before=`, `GET /api/alerts/stream?after=` (项目/实验作用域)
 - `GET /api/system`
 - `GET /api/system/stream`
 - `GET /api/system/gpu-history?window=60s|5m|30m|6h`
 - `GET /api/system/host-history?window=60s|5m|30m|6h`
 - `GET /api/tb/runs?dir=`, `GET /api/tb/snapshot?dir=&runs=&tags=` (dir 须在 tb_roots 内)
+- `GET /api/tb/images?dir=&run=`, `GET /api/tb/image/:token`
+- `GET /api/peers/runs`, `GET /api/peers/runs/:encoded-id/metrics?view=overview`
 - `GET /api/runs`
 - `POST /api/runs`
 - `GET /api/runs/:id`
 - `GET /api/runs/:id/metrics` (兼容), `?view=recent|overview` (类型化快照)
 - `GET /api/runs/:id/export/tfevents` (标量记录流式导出为 tfevents)
 - `GET /api/runs/:id/events`, `?tail=logs`
+- `GET /api/runs/:id/logs/history?before=`, `GET /api/runs/:id/logs/raw`
 - `GET /api/runs/:id/stream`, `?after=<snapshot_event_id>`
 - `POST /api/runs/:id/actions/pause|resume|stop|checkpoint-pause|kill`
 - `POST /api/runs/:id/actions/resume-from-checkpoint`
+- `POST /api/runs/:id/actions/rerun` (从冻结工作流重跑, 不续训)
 - `GET /api/runs/:id/artifacts`
 - `GET /api/runs/:id/artifact/:path`
+- `DELETE /api/runs/:id/artifact/:path` (同源 loopback, 仅符合条件的检查点)
 - `GET /api/workflows/catalog`
 - `GET /api/projects`, `POST /api/projects`, `POST /api/projects/open`
 - `GET|PATCH /api/projects/:id`, `POST /api/projects/:id/preflight`
@@ -362,6 +379,7 @@ store 层 bench (本机, durable commit): 单条 `RecordEvent` ~160 µs/事件; 
 - `GET|POST /api/projects/:id/experiments`
 - `GET|PUT /api/experiments/:id`, `POST /api/experiments/:id/copy`
 - `GET|POST /api/experiments/:id/runs`, `POST /api/experiments/:id/export`
+- `GET /api/experiments/:id/summary`
 - `POST /api/projects/:id/rescan`, `GET /api/projects/:id/runs`, `GET /api/runs/search?project_ids=`
 - `GET /api/directories?path=`, `POST /api/directories`
 - `POST /api/workflows`

@@ -174,6 +174,7 @@ func (c *CompilerChecker) run(ctx context.Context, payload []byte) (json.RawMess
 	command.Stdin = bytes.NewReader(payload)
 	command.Env = append(os.Environ(),
 		"PYTHONPATH="+prependPathList(c.cfg.ProjectRoot, os.Getenv("PYTHONPATH")),
+		"PYTHONDONTWRITEBYTECODE=1",
 	)
 	var stdout, stderr bytes.Buffer
 	command.Stdout = &stdout

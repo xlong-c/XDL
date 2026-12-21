@@ -35,6 +35,7 @@ export type TemplateField = {
 export type Template = {
   id: string
   revision?: string
+  editable_defaults_yaml?: string
   label: string
   summary: string
   version: number
@@ -52,14 +53,24 @@ export type RunConfig = {
   execution_profile?: string
   script_path?: string
   script_sha256?: string
+  rerun_from_run_id?: string
   max_epochs?: number
+}
+
+export type FailureDigest = {
+  exception_type: string
+  stderr_tail: string
+  last_batch?: { global_step?: number; epoch?: number }
 }
 
 export type Run = {
   id: string
+  source?: string // Server-configured peer name; omitted for local runs.
   parent_run_id?: string
   template_id: string
   status: string
+  queue_position?: number
+  estimated_start?: string
   submitted_at: string
   updated_at: string
   started_at?: string
@@ -73,6 +84,7 @@ export type Run = {
   checkpoint_path?: string
   output_dir: string
   error_message?: string
+  failure_digest?: FailureDigest
   config?: RunConfig
   workflow_id?: string
   workflow_snapshot_hash?: string
@@ -258,10 +270,18 @@ export type Artifact = {
   kind: string
   path: string
   created_at: string
-  size_bytes?: number
+  size_bytes?: number | null
   resume_allowed?: boolean
+  delete_allowed?: boolean
   url?: string
   metadata?: Record<string, unknown>
+}
+
+export type ArtifactList = {
+  artifacts: Artifact[]
+  checkpoint_path?: string
+  total_size_bytes: number
+  unknown_size_count: number
 }
 
 export type SampleKind = 'train_step' | 'train_epoch' | 'validation_epoch' | 'legacy'
@@ -299,6 +319,14 @@ export type MetricQuery = {
   from?: number
   to?: number
   series?: string[]
+}
+
+function metricParams(query: MetricQuery): URLSearchParams {
+  const params = new URLSearchParams({ view: query.view })
+  if (query.from !== undefined) params.set('from_step', String(query.from))
+  if (query.to !== undefined) params.set('to_step', String(query.to))
+  for (const key of query.series ?? []) params.append('series', key)
+  return params
 }
 
 export type SystemSnapshot = {
@@ -425,29 +453,38 @@ export type WorkflowSubmitPayload = {
 
 export const api = {
   templates: () => request<{ templates: Template[]; reload_error?: string }>('/api/templates'),
+  validateTemplateDefaults: (id: string, revision: string, yaml: string) =>
+    request<{ template: Template; yaml: string }>(`/api/templates/${encodeURIComponent(id)}/validate`, { method: 'POST', body: JSON.stringify({ revision, yaml }) }),
+  saveTemplateDefaults: (id: string, revision: string, yaml: string) =>
+    request<{ template: Template; yaml: string }>(`/api/templates/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ revision, yaml }) }),
+  alerts: (projectId: string, before = 0, signal?: AbortSignal) =>
+    request<{ alerts: import('./health_alerts').HealthAlert[]; next_before: number }>(withScope(`/api/alerts?before=${before}`, projectId), { signal }),
+  alertStream: (projectId: string, after: number) => withScope(`/api/alerts/stream?after=${after}`, projectId),
   runs: (projectId?: string, experimentId?: string) =>
     request<{ runs: Run[] }>(withScope('/api/runs?limit=100', projectId, experimentId)),
+  peerRuns: (signal?: AbortSignal) => request<{ runs: Run[]; unavailable: string[] }>('/api/peers/runs', { signal }),
+  peerMetrics: (id: string, query: Omit<MetricQuery, 'view'>, signal?: AbortSignal) =>
+    request<MetricSnapshot>(`/api/peers/runs/${encodeURIComponent(id)}/metrics?${metricParams({ ...query, view: 'overview' })}`, { signal }),
   system: () => request<{ sample: SystemSnapshot }>('/api/system'),
   gpuHistory: (window: GpuHistoryWindow, signal?: AbortSignal) => request<GpuHistory>(`/api/system/gpu-history?window=${window}`, { signal }),
   hostHistory: (window: GpuHistoryWindow, signal?: AbortSignal) => request<HostHistory>(`/api/system/host-history?window=${window}`, { signal }),
   tbRuns: (dir: string, signal?: AbortSignal) => request<{ dir: string; runs: TbRunInfo[] }>(`/api/tb/runs?dir=${encodeURIComponent(dir)}`, { signal }),
+  tbImages: (dir: string, run: string, signal?: AbortSignal) =>
+    request<{ artifacts: Artifact[]; truncated: boolean }>(`/api/tb/images?${new URLSearchParams({ dir, run })}`, { signal }),
   tbSnapshot: (dir: string, runs: string[], tags: string[], signal?: AbortSignal) => {
     const params = new URLSearchParams({ dir })
     if (runs.length) params.set('runs', runs.join(','))
     if (tags.length) params.set('tags', tags.join(','))
     return request<{ dir: string; runs: TbRunSnapshot[] }>(`/api/tb/snapshot?${params}`, { signal })
   },
-  run: (id: string, projectId?: string) =>
-    request<Run>(withScope(`/api/runs/${encodeURIComponent(id)}`, projectId)),
-  metrics: (id: string, query: MetricQuery, signal?: AbortSignal, projectId?: string) => {
-    const params = new URLSearchParams({ view: query.view })
-    if (query.from !== undefined) params.set('from_step', String(query.from))
-    if (query.to !== undefined) params.set('to_step', String(query.to))
-    for (const key of query.series ?? []) params.append('series', key)
-    return request<MetricSnapshot>(withScope(`/api/runs/${encodeURIComponent(id)}/metrics?${params}`, projectId), { signal })
-  },
+  run: (id: string, projectId?: string, signal?: AbortSignal) =>
+    request<Run>(withScope(`/api/runs/${encodeURIComponent(id)}`, projectId), { signal }),
+  metrics: (id: string, query: MetricQuery, signal?: AbortSignal, projectId?: string) =>
+    request<MetricSnapshot>(withScope(`/api/runs/${encodeURIComponent(id)}/metrics?${metricParams(query)}`, projectId), { signal }),
   artifacts: (id: string, signal?: AbortSignal, projectId?: string) =>
-    request<{ artifacts: Artifact[]; checkpoint_path?: string }>(withScope(`/api/runs/${encodeURIComponent(id)}/artifacts`, projectId), { signal }),
+    request<ArtifactList>(withScope(`/api/runs/${encodeURIComponent(id)}/artifacts`, projectId), { signal }),
+  deleteArtifact: (id: string, path: string, projectId?: string) =>
+    request<{ deleted: boolean; disk_cleanup_complete: boolean }>(withScope(`/api/runs/${encodeURIComponent(id)}/artifact/${path.split('/').map(encodeURIComponent).join('/')}`, projectId), { method: 'DELETE' }),
   events: (id: string, signal?: AbortSignal, projectId?: string) =>
     request<{ events: DashboardEvent[] }>(withScope(`/api/runs/${encodeURIComponent(id)}/events?tail=logs`, projectId), { signal }),
   submit: (payload: unknown, projectId?: string, experimentId?: string) =>
@@ -514,6 +551,8 @@ export const api = {
     request<Experiment>(withScope(`/api/experiments/${encodeURIComponent(id)}/copy`, projectId), { method: 'POST', body: JSON.stringify({ name }) }),
   experimentRuns: (id: string, projectId: string) =>
     request<{ runs: Run[] }>(withScope(`/api/experiments/${encodeURIComponent(id)}/runs`, projectId)),
+  experimentSummary: (id: string, projectId: string) =>
+    request<import('./experiment_summary').ExperimentSummary>(withScope(`/api/experiments/${encodeURIComponent(id)}/summary`, projectId)),
   submitExperimentRun: (id: string, projectId: string, payload: WorkflowSubmitPayload) =>
     request<Run>(withScope(`/api/experiments/${encodeURIComponent(id)}/runs`, projectId), { method: 'POST', body: JSON.stringify(payload) }),
   exportExperiment: (id: string, projectId: string, mode: string, dryRun = false) =>
