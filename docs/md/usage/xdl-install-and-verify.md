@@ -128,6 +128,41 @@ import xdl
 print(xdl.get_usage_text())
 ```
 
+### 启动训练面板
+
+从 XDL Linux x86_64 构建并安装包含 Dashboard 的 wheel 后, 无需 checkout XDL 源码或另装 Go/Node 工具链, 可以在任意项目目录前台启动:
+
+```bash
+python -m pip install ./xdl-0.1.0-py3-none-linux_x86_64.whl
+cd /path/to/training-project
+xdl-dashboard
+```
+
+项目需要按训练环境要求安装 XDL 的 PyTorch 及其余 Python 依赖. wheel 单独分发 Go 服务, 前端, 内置模板和 workflow 节点目录.
+
+在 XDL 源码 checkout 中, `pip install -e .` 仍使用仓库内的 Go 后端和前端产物. 按 [Dashboard 构建说明](../../../dashboard/README.md#build) 构建后, 可在仓库外启动.
+
+```bash
+xdl-dashboard
+xdl-dashboard --help
+```
+
+默认访问 <http://127.0.0.1:8765/>. 用 Ctrl+C 停止服务. 部署在远程 Linux 时可通过 SSH 隧道访问. 监听地址只接受本地回环地址.
+
+源码 checkout 默认读取仓库中的 `dashboard/config.json`, 缺失时使用 `dashboard/config.example.json`. wheel 默认按当前工作目录作为项目根, 不要求配置文件. 两种安装均可用 `--config` 指定 JSON 配置, 相对路径以当前工作目录为基准. CLI 参数覆盖本次运行的配置, 原文件保持原样. `XDL_DASHBOARD_BINARY` 可指定预先构建的后端.
+
+同一项目并行运行多个实例时, 为每个实例分配不同的端口, SQLite 文件和输出目录. 可以在另一个终端运行以下命令, 然后访问 <http://127.0.0.1:8766/>.
+
+```bash
+xdl-dashboard --port 8766 \
+  --database-path others/dashboard/second/dashboard.sqlite \
+  --output-root others/dashboard/second/runs
+```
+
+`--project-root` 的相对路径以当前工作目录为基准. `--database-path`, `--output-root`, `--frontend-dir`, `--template-catalog` 和 `--workflow-catalog` 的相对路径以生效的项目根为基准. 切换到外部项目时, 可以显式指定前端及工作流目录, 并选择与项目中的训练 YAML 匹配的模板目录. `--python-executable` 接受解释器绝对路径或 PATH 中的命令名.
+
+Linux wheel 包含只读内置模板. 修改内置模板默认值需要通过 CLI 指定项目目录中的模板 catalog. 模板 source config 使用项目根相对路径, 应在源配置对应的位置提供训练文件.
+
 ### 验证配置构建主链路
 
 ```bash

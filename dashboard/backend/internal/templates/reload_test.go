@@ -1,12 +1,38 @@
 package templates
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestOpenBuiltinRejectsTemplateEdits(t *testing.T) {
+	root := t.TempDir()
+	catalogPath := filepath.Join(root, "dashboard", "templates", "catalog.json")
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(catalogPath, `{"version":1,"templates":[{"id":"demo","definition":"templates/demo.yaml","source_config":"train.yaml"}]}`)
+	write(filepath.Join(root, "dashboard", "templates", "demo.yaml"), "version: 1\nid: demo\nlabel: Demo\nfields: []\n")
+	write(filepath.Join(root, "train.yaml"), "trainer:\n  max_epochs: 1\n")
+	catalog, err := OpenBuiltin(catalogPath, root, filepath.Join(root, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Edit(context.Background(), "demo", "", "", true, nil); !errors.Is(err, ErrTemplateNotEditable) {
+		t.Fatalf("edit built-in template: got %v, want %v", err, ErrTemplateNotEditable)
+	}
+}
 
 func TestReloadRetainsValidSnapshotAndPinsSource(t *testing.T) {
 	root := t.TempDir()

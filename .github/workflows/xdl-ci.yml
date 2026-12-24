@@ -4,6 +4,9 @@ on:
   push:
     paths:
       - "xdl/**"
+      - "dashboard/**"
+      - "scripts/build_wheel.py"
+      - "docs/md/usage/xdl-install-and-verify.md"
       - "tests/**"
       - "pyproject.toml"
       - ".github/workflows/xdl-ci.yml"
@@ -11,6 +14,9 @@ on:
   pull_request:
     paths:
       - "xdl/**"
+      - "dashboard/**"
+      - "scripts/build_wheel.py"
+      - "docs/md/usage/xdl-install-and-verify.md"
       - "tests/**"
       - "pyproject.toml"
       - ".github/workflows/xdl-ci.yml"
@@ -58,3 +64,126 @@ jobs:
           tests/test_framework_fixes.py
           tests/test_trainer_device_transfer.py
           -q
+
+  dashboard-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: dashboard/frontend/pnpm-lock.yaml
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: dashboard/backend/go.mod
+      - name: Build Dashboard frontend
+        working-directory: dashboard/frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run test
+          pnpm run build
+      - name: Build Linux Dashboard wheel
+        env:
+          XDL_BUILD_DASHBOARD: "1"
+          XDL_BUILD_CLEAN: "1"
+        run: python scripts/build_wheel.py
+      - name: Install and inspect wheel
+        run: |
+          python -m venv /tmp/xdl-wheel-venv
+          /tmp/xdl-wheel-venv/bin/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          /tmp/xdl-wheel-venv/bin/python -m pip install dist/*linux_x86_64.whl
+          cd /tmp
+          /tmp/xdl-wheel-venv/bin/python - <<'PY'
+          import json
+          import os
+          import signal
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          import xdl.dashboard_cli
+
+          sys.path.insert(0, str(Path(xdl.dashboard_cli.__file__).resolve().parent / "_dashboard"))
+          import dashboard.worker.train_worker
+          import dashboard.worker.workflow_cli
+          import xdl.workflow
+
+          cli = "/tmp/xdl-wheel-venv/bin/xdl-dashboard"
+          root = Path(tempfile.mkdtemp(prefix="xdl-wheel-smoke-"))
+
+          def unused_port():
+              with socket.socket() as listener:
+                  listener.bind(("127.0.0.1", 0))
+                  return listener.getsockname()[1]
+
+          def start(name, port):
+              project = root / name
+              project.mkdir()
+              database = project / "dashboard.sqlite"
+              output = project / "runs"
+              process = subprocess.Popen([
+                  cli, "--project-root", str(project), "--port", str(port),
+                  "--database-path", str(database), "--output-root", str(output),
+              ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+              base = f"http://127.0.0.1:{port}"
+              deadline = time.monotonic() + 20
+              while time.monotonic() < deadline:
+                  if process.poll() is not None:
+                      raise RuntimeError(process.stderr.read().decode())
+                  try:
+                      with urlopen(base + "/api/health", timeout=1) as response:
+                          if json.load(response)["ready"]:
+                              break
+                  except OSError:
+                      time.sleep(0.1)
+              else:
+                  process.terminate()
+                  raise RuntimeError(f"Dashboard {name} did not become ready")
+              with urlopen(base + "/") as response:
+                  assert b"<html" in response.read().lower()
+              with urlopen(base + "/api/templates") as response:
+                  assert len(json.load(response)["templates"]) >= 1
+              return process, project, database
+
+          first, project, database = start("first", unused_port())
+          second, _, _ = start("second", unused_port())
+          try:
+              duplicate = subprocess.run([
+                  cli, "--project-root", str(project), "--port", str(unused_port()),
+                  "--database-path", str(database),
+              ], capture_output=True, text=True)
+              assert duplicate.returncode != 0 and "another dashboard instance" in duplicate.stderr
+
+              with socket.socket() as occupied:
+                  occupied.bind(("127.0.0.1", 0))
+                  occupied.listen()
+                  busy_port = occupied.getsockname()[1]
+                  busy = subprocess.run([
+                      cli, "--project-root", str(root), "--port", str(busy_port),
+                      "--database-path", str(root / "busy.sqlite"),
+                  ], capture_output=True, text=True)
+                  assert busy.returncode != 0 and "listen on" in busy.stderr
+              assert not (root / "busy.sqlite.instance").exists()
+          finally:
+              for process in (first, second):
+                  process.send_signal(signal.SIGTERM)
+                  process.wait(timeout=20)
+              assert not (project / "dashboard.sqlite.instance").exists()
+              assert not (root / "second" / "dashboard.sqlite.instance").exists()
+          print("Dashboard wheel runtime smoke test passed")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xdl-dashboard-linux-x86_64-wheel
+          path: dist/*linux_x86_64.whl

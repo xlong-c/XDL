@@ -13,6 +13,8 @@
 
 ## Build
 
+Go 后端使用 cgo 连接 SQLite. 构建前请安装本机 C 编译器 (Linux 通常使用 GCC), 并确保 `go env CGO_ENABLED` 返回 `1`.
+
 ```bash
 cd dashboard/frontend
 pnpm install
@@ -37,7 +39,21 @@ Windows 下把输出名写成 `../bin/xdl-dashboard.exe`.
 
 前端依赖和产物都不会进入 XDL Python 基础安装.
 
+Linux x86_64 发布版可将前端, Go 后端, workflow 节点目录和内置模板一同打入平台 wheel. 构建端需要 Node/pnpm, Go 和 cgo C 编译器:
+
+```bash
+cd dashboard/frontend && pnpm install --frozen-lockfile && pnpm run build
+cd ../..
+XDL_BUILD_DASHBOARD=1 python scripts/build_wheel.py
+```
+
+输出文件为 `dist/xdl-0.1.0-py3-none-linux_x86_64.whl`. 安装该文件后可以从任意项目工作目录运行 `xdl-dashboard`, 不需要 checkout 中的 Dashboard 目录. 普通 wheel 不携带服务产物, 可编辑安装则从当前源码仓库查找后端和前端.
+
 ## Run
+
+在源码仓库执行 `pip install -e .` 和上面的构建步骤后, 使用 `xdl-dashboard` 前台启动. 默认配置, 路径覆盖和多实例示例见 [启动训练面板](../docs/md/usage/xdl-install-and-verify.md#启动训练面板).
+
+也可以直接运行 Go 后端.
 
 从仓库根目录复制配置并按需修改:
 

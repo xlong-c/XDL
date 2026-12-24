@@ -92,6 +92,7 @@ Documentation = "https://github.com/xlong-c/XDL#readme"
 
 [project.scripts]
 xdl-usage = "xdl.usage:main"
+xdl-dashboard = "xdl.dashboard_cli:main"
 
 # XQT (模型压缩与部署) 已拆到独立仓库, 通过本地 editable 安装衔接:
 #   pip install -e ../xqt
@@ -101,6 +102,7 @@ include = ["xdl", "xdl.*"]
 
 [tool.setuptools.package-data]
 xdl = ["py.typed", "USAGE.md"]
+"xdl.workflow" = ["node_catalog.json"]
 
 [tool.pytest.ini_options]
 minversion = "7.0"

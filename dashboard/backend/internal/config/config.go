@@ -59,18 +59,35 @@ func Default() Config {
 }
 
 func Load(path string) (Config, error) {
-	cfg := Default()
+	return LoadWithOverrides(path, nil)
+}
+
+// LoadWithOverrides applies runtime options before resolving paths and validating.
+func LoadWithOverrides(path string, apply func(*Config) error) (Config, error) {
 	if path == "" {
-		return cfg, errors.New("config path cannot be empty")
+		return Default(), errors.New("config path cannot be empty")
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return cfg, fmt.Errorf("read dashboard config: %w", err)
+	return LoadWithDefaults(path, Default(), apply)
+}
+
+// LoadWithDefaults supports a launch without a config file from the current directory.
+func LoadWithDefaults(path string, defaults Config, apply func(*Config) error) (Config, error) {
+	cfg := defaults
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return cfg, fmt.Errorf("read dashboard config: %w", err)
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return cfg, fmt.Errorf("decode dashboard config: %w", err)
+		}
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, fmt.Errorf("decode dashboard config: %w", err)
+	cfg.applyDefaults(defaults)
+	if apply != nil {
+		if err := apply(&cfg); err != nil {
+			return cfg, err
+		}
 	}
-	cfg.applyDefaults()
 	if err := cfg.resolve(filepath.Dir(path)); err != nil {
 		return cfg, err
 	}
@@ -162,8 +179,7 @@ func (c *Config) resolve(baseDir string) error {
 	return nil
 }
 
-func (c *Config) applyDefaults() {
-	defaults := Default()
+func (c *Config) applyDefaults(defaults Config) {
 	if c.ListenAddr == "" {
 		c.ListenAddr = defaults.ListenAddr
 	}

@@ -17,9 +17,19 @@ type Store struct {
 	load        func() (*Catalog, error)
 	catalogPath string
 	projectRoot string
+	readOnly    bool
 }
 
 func Open(catalogPath, projectRoot, dataRoot string, dataRoots ...string) (*Store, error) {
+	return open(catalogPath, projectRoot, dataRoot, false, dataRoots)
+}
+
+// OpenBuiltin reads template definitions and source configs shipped in the wheel.
+func OpenBuiltin(catalogPath, sourceRoot, dataRoot string, dataRoots ...string) (*Store, error) {
+	return open(catalogPath, sourceRoot, dataRoot, true, dataRoots)
+}
+
+func open(catalogPath, projectRoot, dataRoot string, readOnly bool, dataRoots []string) (*Store, error) {
 	var err error
 	if catalogPath, err = filepath.Abs(catalogPath); err != nil {
 		return nil, err
@@ -33,7 +43,7 @@ func Open(catalogPath, projectRoot, dataRoot string, dataRoots ...string) (*Stor
 	if err != nil {
 		return nil, err
 	}
-	return &Store{catalog: catalog, load: read, nextCheck: time.Now().Add(reloadInterval), catalogPath: catalogPath, projectRoot: projectRoot}, nil
+	return &Store{catalog: catalog, load: read, nextCheck: time.Now().Add(reloadInterval), catalogPath: catalogPath, projectRoot: projectRoot, readOnly: readOnly}, nil
 }
 
 // Current checks for edits at most once a second across listing and submission.

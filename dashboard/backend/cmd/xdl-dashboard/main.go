@@ -5,11 +5,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -41,10 +43,67 @@ func main() {
 		command = os.Args[1]
 		os.Args = append(os.Args[:1], os.Args[2:]...)
 	}
-	configPath := flag.String("config", "./dashboard/config.json", "dashboard service JSON config")
+	configPath := flag.String("config", "", "dashboard service JSON config (checkout defaults to ./dashboard/config.json)")
+	bundledAssets := flag.String("bundled-assets", "", "wheel runtime asset directory (set by the Python launcher)")
+	requireFrontend := flag.Bool("require-frontend", false, "require a built dashboard frontend on startup")
+	host := flag.String("host", "", "override the loopback host (e.g. 127.0.0.1 or ::1)")
+	port := flag.String("port", "", "override the TCP port (1-65535)")
+	projectRoot := flag.String("project-root", "", "override the project root (relative to the current directory)")
+	pythonExecutable := flag.String("python-executable", "", "override the Python executable path or command name")
+	databasePath := flag.String("database-path", "", "override the SQLite path (relative to the project root)")
+	outputRoot := flag.String("output-root", "", "override the run output directory (relative to the project root)")
+	frontendDir := flag.String("frontend-dir", "", "override the frontend build directory (relative to the project root)")
+	templateCatalog := flag.String("template-catalog", "", "override the template catalog (relative to the project root)")
+	workflowCatalog := flag.String("workflow-catalog", "", "override the workflow catalog (relative to the project root)")
 	flag.Parse()
-
-	cfg, err := config.Load(*configPath)
+	if flag.NArg() != 0 {
+		log.Fatalf("unexpected positional argument: %q", flag.Arg(0))
+	}
+	defaults := config.Default()
+	if *bundledAssets != "" {
+		root, err := filepath.Abs(*bundledAssets)
+		if err != nil {
+			log.Fatalf("resolve bundled assets: %v", err)
+		}
+		*bundledAssets = root
+		defaults.FrontendDir = filepath.Join(root, "frontend")
+		defaults.TemplateCatalog = filepath.Join(root, "templates", "catalog.json")
+		defaults.WorkflowCatalog = filepath.Join(filepath.Dir(root), "workflow", "node_catalog.json")
+		if python := os.Getenv("XDL_DASHBOARD_PYTHON"); python != "" {
+			defaults.PythonExecutable = python
+		}
+	} else if *configPath == "" {
+		*configPath = "./dashboard/config.json"
+	}
+	cfg, err := config.LoadWithDefaults(*configPath, defaults, func(cfg *config.Config) error {
+		if *host != "" || *port != "" {
+			address, err := overrideListenAddr(cfg.ListenAddr, *host, *port)
+			if err != nil {
+				return err
+			}
+			cfg.ListenAddr = address
+		}
+		if *projectRoot != "" {
+			root, err := filepath.Abs(*projectRoot)
+			if err != nil {
+				return fmt.Errorf("project-root: %w", err)
+			}
+			cfg.ProjectRoot = root
+		}
+		for target, value := range map[*string]string{
+			&cfg.PythonExecutable: *pythonExecutable,
+			&cfg.DatabasePath:     *databasePath,
+			&cfg.OutputRoot:       *outputRoot,
+			&cfg.FrontendDir:      *frontendDir,
+			&cfg.TemplateCatalog:  *templateCatalog,
+			&cfg.WorkflowCatalog:  *workflowCatalog,
+		} {
+			if value != "" {
+				*target = value
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		log.Fatalf("load dashboard config: %v", err)
 	}
@@ -59,28 +118,78 @@ func main() {
 		fmt.Printf("listen_addr\t%s\nlog_path\t%s\ninstance\t%s\n", cfg.ListenAddr, runLogPath(cfg), service.Path(cfg.DatabasePath))
 		return
 	}
+	if *requireFrontend {
+		index := filepath.Join(cfg.FrontendDir, "index.html")
+		if info, err := os.Stat(index); err != nil || !info.Mode().IsRegular() {
+			log.Fatalf("missing dashboard frontend: %s\n  cd dashboard/frontend && pnpm install && pnpm run build\n  Or set --frontend-dir to an existing build.", index)
+		}
+	}
+	builtinTemplateRoot := ""
+	if *bundledAssets != "" && cfg.TemplateCatalog == defaults.TemplateCatalog {
+		builtinTemplateRoot = *bundledAssets
+	}
+	if err := serve(cfg, builtinTemplateRoot); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func overrideListenAddr(address, host, port string) (string, error) {
+	if port != "" {
+		number, err := strconv.Atoi(port)
+		if err != nil || number < 1 || number > 65535 {
+			return "", fmt.Errorf("port must be an integer from 1 to 65535, got %q", port)
+		}
+		port = strconv.Itoa(number)
+	}
+	if host == "" || port == "" {
+		configuredHost, configuredPort, err := net.SplitHostPort(address)
+		if err != nil {
+			return "", fmt.Errorf("listen_addr: %w", err)
+		}
+		if host == "" {
+			host = configuredHost
+		}
+		if port == "" {
+			port = configuredPort
+		}
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+func serve(cfg config.Config, builtinTemplateRoot string) error {
 	instance, err := service.Acquire(cfg.DatabasePath, cfg.ListenAddr)
 	if err != nil {
-		log.Fatalf("acquire dashboard instance: %v", err)
+		return fmt.Errorf("acquire dashboard instance: %w", err)
 	}
 	defer instance.Release()
 
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+	}
+	defer listener.Close()
+
 	database, err := store.Open(cfg.DatabasePath)
 	if err != nil {
-		log.Fatalf("open dashboard database: %v", err)
+		return fmt.Errorf("open dashboard database: %w", err)
 	}
 	defer database.Close()
-	catalog, err := templates.Open(cfg.TemplateCatalog, cfg.ProjectRoot, cfg.DataRoot, cfg.DataRoots...)
+	var catalog *templates.Store
+	if builtinTemplateRoot == "" {
+		catalog, err = templates.Open(cfg.TemplateCatalog, cfg.ProjectRoot, cfg.DataRoot, cfg.DataRoots...)
+	} else {
+		catalog, err = templates.OpenBuiltin(cfg.TemplateCatalog, builtinTemplateRoot, cfg.DataRoot, cfg.DataRoots...)
+	}
 	if err != nil {
-		log.Fatalf("load dashboard templates: %v", err)
+		return fmt.Errorf("load dashboard templates: %w", err)
 	}
 	workflowCatalog, err := workflow.LoadCatalog(cfg.WorkflowCatalog)
 	if err != nil {
-		log.Fatalf("load workflow node catalog: %v", err)
+		return fmt.Errorf("load workflow node catalog: %w", err)
 	}
 	pythonExecutable, err := workflow.ResolvePythonExecutable(cfg.PythonExecutable)
 	if err != nil {
-		log.Fatalf("resolve python executable: %v", err)
+		return fmt.Errorf("resolve python executable: %w", err)
 	}
 	cfg.PythonExecutable = pythonExecutable
 	checker := workflow.NewCompilerChecker(workflow.CompilerConfig{
@@ -99,7 +208,7 @@ func main() {
 	case err == nil:
 		manager.SetSupervisor(supervisors)
 	case runtime.GOOS == "linux":
-		log.Fatalf("initialise run supervisor: %v", err)
+		return fmt.Errorf("initialise run supervisor: %w", err)
 	default:
 		// 非 Linux 没有 Linux 进程原语, 只提供非托管模式: Dashboard 可用, 训练不跨重启.
 		log.Printf("WARNING: run supervision is unavailable on %s (%v); runs will not survive a dashboard restart", runtime.GOOS, err)
@@ -108,12 +217,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := manager.Recover(ctx); err != nil {
-		log.Fatalf("recover dashboard runs: %v", err)
+		return fmt.Errorf("recover dashboard runs: %w", err)
 	}
 
 	server, err := api.NewServer(cfg, database, manager, catalog, workflowCatalog, checker, hub)
 	if err != nil {
-		log.Fatalf("initialise dashboard server: %v", err)
+		return fmt.Errorf("initialise dashboard server: %w", err)
 	}
 	collector := system.NewCollector(cfg.SystemInterval, gpuProvider)
 	server.StartSystemStream(ctx, collector, manager.ActiveProcessIDs)
@@ -136,9 +245,10 @@ func main() {
 	}()
 
 	log.Printf("XDL dashboard listening on http://%s (instance pid %d)", cfg.ListenAddr, instance.Self.PID)
-	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("dashboard server failed: %v", err)
+	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+		return fmt.Errorf("dashboard server failed: %w", err)
 	}
+	return nil
 }
 
 func runLogPath(cfg config.Config) string {

@@ -34,6 +34,9 @@ type ValidateSource func(ctx context.Context, source string, parameters map[stri
 // Validate-only and save run exactly the same preflight; only save can write.
 func (s *Store) Edit(ctx context.Context, id, revision, input string, save bool, validate ValidateSource) (EditResult, error) {
 	var result EditResult
+	if s.readOnly {
+		return result, ErrTemplateNotEditable
+	}
 	s.mu.Lock()
 	_, _, previouslyRegistered := s.catalog.Get(id)
 	s.reload()
