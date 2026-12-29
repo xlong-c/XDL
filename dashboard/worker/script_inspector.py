@@ -16,7 +16,10 @@ _GROUPS = {
     "loss_function": "损失函数",
     "main": "训练入口",
 }
-_ENUMS = {"device": ("cpu", "cuda"), "precision": ("fp32", "bf16", "fp16")}
+_ENUMS = {
+    "device": ("cpu", "cuda", "xpu", "auto"),
+    "precision": ("fp32", "bf16", "fp16"),
+}
 
 
 def _name(node: ast.AST) -> str:

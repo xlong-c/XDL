@@ -44,7 +44,7 @@ class TrainSetup:
 
     # 核心组件
     model: torch.nn.Module
-    train_loader: DataLoader
+    train_loader: Optional[DataLoader]
     optimizer: Optional[torch.optim.Optimizer] = None
     loss_fn: Optional[torch.nn.Module] = None
 
@@ -99,7 +99,7 @@ class TrainSetup:
         return (
             f"TrainSetup(\n"
             f"  model={type(self.model).__name__},\n"
-            f"  train_loader={type(self.train_loader).__name__},\n"
+            f"  train_loader={type(self.train_loader).__name__ if self.train_loader is not None else None},\n"
             f"  val_loader={type(self.val_loader).__name__ if self.val_loader else None},\n"
             f"  optimizer={type(self.optimizer).__name__},\n"
             f"  scheduler={type(self.scheduler).__name__ if self.scheduler else None},\n"

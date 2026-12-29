@@ -9,6 +9,7 @@
 """
 
 import importlib
+import inspect
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -340,14 +341,80 @@ def build_dataset(config: Dict[str, Any], transform: Optional[Any] = None) -> An
     return dataset_cls(**params)
 
 
+def _build_dataloader_sampler(spec: Any, *, dataset: Any, name: str) -> Any:
+    """构建 sampler / batch_sampler, 未显式提供数据参数时注入 dataset."""
+
+    if not isinstance(spec, Mapping):
+        return spec
+
+    if not _looks_like_component_config(spec):
+        raise ConfigValidationError(
+            f"{name} config must use 'target' (module:Class) and 'params'"
+        )
+    source, component_type = _split_target(name, str(spec.get("target")))
+    if source == "registry":
+        raise ConfigValidationError(
+            f"{name} target must use 'module:Class' format, not registry: {source}:{component_type}"
+        )
+    sampler_cls = _resolve_component(name, component_type, source)
+    params = dict(spec.get("params") or {})
+    if "dataset" in params or "data_source" in params:
+        return sampler_cls(**params)
+
+    try:
+        parameters = list(inspect.signature(sampler_cls).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+
+    positional = [
+        p
+        for p in parameters
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters)
+    param_names = {p.name for p in parameters}
+    if "dataset" in param_names or has_var_keyword:
+        params["dataset"] = dataset
+        return sampler_cls(**params)
+    if positional and positional[0].name not in params:
+        return sampler_cls(dataset, **params)
+    return sampler_cls(**params)
+
+
 def build_dataloader(
     dataset: Any, config: Dict[str, Any], collate_fn: Optional[Any] = None
 ) -> DataLoader:
-    """从配置构建 DataLoader."""
+    """从配置构建 DataLoader, 支持 sampler / batch_sampler 的 target+params."""
 
     if not isinstance(config, Mapping):
         raise ConfigValidationError("dataloader config must be a mapping")
     params = dict(config.get("params") or {})
+
+    sampler_spec = config.get("sampler")
+    if sampler_spec is None and _looks_like_component_config(params.get("sampler")):
+        sampler_spec = params.pop("sampler")
+    batch_sampler_spec = config.get("batch_sampler")
+    if batch_sampler_spec is None and _looks_like_component_config(
+        params.get("batch_sampler")
+    ):
+        batch_sampler_spec = params.pop("batch_sampler")
+
+    if batch_sampler_spec is not None and sampler_spec is not None:
+        raise ConfigValidationError(
+            "sampler and batch_sampler cannot both be specified in DataLoader config"
+        )
+    if batch_sampler_spec is not None:
+        for key in ("batch_size", "shuffle", "sampler", "drop_last"):
+            params.pop(key, None)
+        params["batch_sampler"] = _build_dataloader_sampler(
+            batch_sampler_spec, dataset=dataset, name="batch_sampler"
+        )
+    elif sampler_spec is not None:
+        params["sampler"] = _build_dataloader_sampler(
+            sampler_spec, dataset=dataset, name="sampler"
+        )
+
     if collate_fn is not None:
         params["collate_fn"] = collate_fn
     return DataLoader(dataset, **params)

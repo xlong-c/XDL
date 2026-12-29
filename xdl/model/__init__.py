@@ -127,7 +127,7 @@ def _register_models():
     register_model("RealPLKSR")(realplksr)
 
 
-# 研究型模型: 依赖较重或对 torch 版本敏感, 导入失败时显式告警并跳过.
+# 研究型模型: 依赖较重或对 torch 版本敏感, 依赖缺失时记录 debug 并跳过.
 _OPTIONAL_MODELS = (
     ("RealPLKSR_Ult", "xdl.model.lowlevel.realplksr_arch_ult", "realplksr"),
     ("WFEN", "xdl.model.lowlevel.wfen_arch", "WFEN"),
@@ -137,12 +137,12 @@ _OPTIONAL_MODELS = (
 
 
 def _register_optional_models() -> None:
-    """注册依赖较重或版本敏感的研究模型; 依赖缺失时显式告警并跳过."""
+    """注册依赖较重或版本敏感的研究模型; 依赖缺失时记录 debug 并跳过."""
     for name, module_path, attribute in _OPTIONAL_MODELS:
         try:
             module = importlib.import_module(module_path)
         except ImportError as exc:
-            logger.warning("跳过注册 %s (%s): %s", name, module_path, exc)
+            logger.debug("跳过注册 %s (%s): %s", name, module_path, exc)
             continue
         register_model(name)(getattr(module, attribute))
 

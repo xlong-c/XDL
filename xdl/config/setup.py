@@ -13,10 +13,11 @@ setup_from_yaml 函数.
 """
 
 from pathlib import Path
-from typing import Any, Dict, Optional, Type, TypeVar, Union
+from typing import Any, Dict, Optional, Type, TypeVar, Union, cast
 from collections.abc import Mapping
 
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import OmegaConfBaseException
 from torch.utils.data import DataLoader
 
 from .builder import (
@@ -35,7 +36,7 @@ from .builder import (
 from .accelerate_config import AccelerateConfig, DeepSpeedConfig
 from .dataclass import TrainSetup
 from .errors import ConfigValidationError
-from .resolver import load_config_with_schema, to_plain_dict
+from .resolver import load_config_with_schema, resolve_config, to_plain_dict
 from .schema import (
     CONFIG_SCHEMA_VERSION,
     CheckpointConfig,
@@ -157,17 +158,39 @@ def setup_from_yaml(
     config_path: Union[str, Path],
     device: Optional[str] = None,
     *,
+    require_train: bool = True,
+    overrides: Optional[Dict[str, Any]] = None,
     _strict_callbacks: bool = False,
 ) -> TrainSetup:
     """
     从 YAML 配置文件构建完整的训练配置.
+
+    Args:
+        config_path: YAML 配置文件路径.
+        device: 可选的设备覆盖 (写入 runtime.device).
+        require_train: 为 True 时要求 train_dataloader 存在; 纯评估场景设为
+            False 可跳过 train_dataset / train_dataloader 构建及 optimizer/loss 强校验.
+        overrides: 可选的配置覆盖字典, 在插值解析前通过 OmegaConf.merge 合并到 schema.
     """
 
     path = Path(config_path)
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    merged_config = load_config_with_schema(path, resolve=True)
+    merged_config = load_config_with_schema(path, resolve=False)
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise ConfigValidationError("overrides must be a mapping")
+        if overrides:
+            try:
+                merged_config = cast(
+                    DictConfig, OmegaConf.merge(merged_config, overrides)
+                )
+            except (OmegaConfBaseException, TypeError) as exc:
+                raise ConfigValidationError(
+                    f"Failed to apply config overrides: {exc}"
+                ) from exc
+    merged_config = resolve_config(merged_config)
     resolved_config = to_plain_dict(merged_config, resolve=False)
 
     declared_version = resolved_config.get("config_version")
@@ -222,6 +245,8 @@ def setup_from_yaml(
 
     built_datasets: Dict[str, Any] = {}
     for dataset_name, dataset_cfg in dataset_config.items():
+        if dataset_name == "train" and not require_train:
+            continue
         transform_value = _resolve_dataset_transform_value(
             dataset_cfg, built_transforms
         )
@@ -231,6 +256,8 @@ def setup_from_yaml(
 
     built_dataloaders: Dict[str, DataLoader] = {}
     for dataloader_name, dataloader_cfg in dataloader_config.items():
+        if dataloader_name == "train" and not require_train:
+            continue
         merged_dataloader_cfg = _merge_dataloader_params(
             dataloader_cfg,
             dataloader_defaults=dataloader_defaults,
@@ -251,7 +278,7 @@ def setup_from_yaml(
 
     optimization_config = resolved_config.get("optimization") or {}
     optimizer_config = optimization_config.get("optimizer")
-    if not optimizer_config and not task_config:
+    if not optimizer_config and not task_config and require_train:
         raise ConfigValidationError("optimizer config cannot be empty")
     optimizer = build_optimizer(model, optimizer_config) if optimizer_config else None
 
@@ -263,7 +290,7 @@ def setup_from_yaml(
     loss_config = resolved_config.get("loss", [])
     if loss_config:
         loss_fn = build_loss(loss_config)
-    elif task_config:
+    elif task_config or not require_train:
         loss_fn = None
     else:
         raise ConfigValidationError("loss config cannot be empty")
@@ -295,21 +322,28 @@ def setup_from_yaml(
     selected_batch_size = trainer_batch_size
     if selected_batch_size is None:
         selected_batch_size = dataloader_defaults.get("batch_size")
-    if selected_batch_size is None and "train" in dataloader_config:
-        selected_batch_size = (
-            dataloader_config["train"].get("params", {}).get("batch_size")
-        )
+    for split in ("train", "val", "test"):
+        if selected_batch_size is None and split in dataloader_config:
+            split_params = dataloader_config[split].get("params") or {}
+            selected_batch_size = split_params.get("batch_size")
     if selected_batch_size is None and built_dataloaders.get("train") is not None:
         selected_batch_size = built_dataloaders["train"].batch_size
-    if selected_batch_size is None:
+    if selected_batch_size is None and not require_train:
+        for loader in built_dataloaders.values():
+            if loader.batch_size is not None:
+                selected_batch_size = loader.batch_size
+                break
+    if selected_batch_size is None and require_train:
         raise ConfigValidationError(
             "batch_size must be specified in at least one of: "
             "trainer.batch_size, dataloader_defaults.batch_size, "
             "or train_dataloader.params.batch_size"
         )
+    if selected_batch_size is None:
+        selected_batch_size = 1
 
     train_loader = built_dataloaders.get("train")
-    if train_loader is None:
+    if train_loader is None and require_train:
         raise ConfigValidationError("train_dataloader config is required")
     trainer_cfg.batch_size = int(selected_batch_size)
 

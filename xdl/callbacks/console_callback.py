@@ -219,8 +219,10 @@ class ConsoleCallback(Callback):
             return
 
         if self.log_validation_frequency == "epoch":
-            # 获取验证epoch平均指标
-            val_metrics = getattr(core_module, "last_epoch_avg", {})
+            # 获取验证epoch平均指标 (clear_epoch 延后后优先读当前 epoch_avg)
+            val_metrics = getattr(core_module, "epoch_avg", None) or getattr(
+                core_module, "last_epoch_avg", {}
+            )
             if val_metrics:
                 metric_str = ", ".join(
                     [f"{k}: {v:.4f}" for k, v in val_metrics.items()]

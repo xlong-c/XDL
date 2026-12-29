@@ -8,6 +8,7 @@
 
 import logging
 import math
+from contextlib import nullcontext
 from dataclasses import asdict, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union, cast
@@ -105,6 +106,7 @@ class Trainer:
         nan_monitor: 训练循环内置 NaN/Inf 指标与梯度监控
         nan_patience: 连续出现 NaN/Inf 的步数达到该值时中止训练
         fail_on_callback_error: 每个 epoch 结束时若存在回调失败则抛 TrainingError
+        resume_from_checkpoint: 默认恢复的 checkpoint 目录, fit() 未显式传入时使用
     """
 
     def __init__(
@@ -122,6 +124,7 @@ class Trainer:
         nan_monitor: bool = True,
         nan_patience: int = 3,
         fail_on_callback_error: bool = False,
+        resume_from_checkpoint: Optional[Union[str, Path]] = None,
     ):
         # 训练参数
         self.max_epochs = max_epochs
@@ -156,6 +159,9 @@ class Trainer:
         self._train_dataloader: Optional[DataLoader] = None
         self._val_dataloader: Optional[DataLoader] = None
         self._test_dataloader: Optional[DataLoader] = None
+        self._inference_data: Optional[Any] = None
+        self._prepared_val_loader: Optional[Any] = None
+        self.resume_from_checkpoint = resume_from_checkpoint
 
         # 回调管理器
         self.callback_list = CallbackList(callbacks)
@@ -227,6 +233,7 @@ class Trainer:
             nan_monitor=trainer_cfg.nan_monitor,
             nan_patience=trainer_cfg.nan_patience,
             fail_on_callback_error=trainer_cfg.fail_on_callback_error,
+            resume_from_checkpoint=trainer_cfg.resume_from_checkpoint,
         )
 
         log_cfg = setup.logging
@@ -473,6 +480,17 @@ class Trainer:
         return self.callback_list.callbacks if hasattr(self, "callback_list") else []
 
     @property
+    def checkpoint_callbacks(self) -> List[ModelCheckpoint]:
+        """当前回调列表中的所有 ModelCheckpoint 实例."""
+        return [cb for cb in self.callbacks if isinstance(cb, ModelCheckpoint)]
+
+    @property
+    def checkpoint_callback(self) -> Optional[ModelCheckpoint]:
+        """第一个 ModelCheckpoint 实例 (不存在时为 None)."""
+        callbacks = self.checkpoint_callbacks
+        return callbacks[0] if callbacks else None
+
+    @property
     def callback_metrics(self) -> Dict[str, float]:
         """获取当前指标字典 - 向后兼容"""
         if self._model:
@@ -556,6 +574,8 @@ class Trainer:
         if self._accelerator:
             model._accelerator = self._accelerator
 
+        if resume_from_checkpoint is None:
+            resume_from_checkpoint = self.resume_from_checkpoint
         if resume_from_checkpoint is not None:
             self.load_checkpoint(
                 model,
@@ -600,6 +620,7 @@ class Trainer:
                 break
 
             self.state.epoch_start(epoch)
+            self._notify_set_epoch(self._train_dataloader, max(0, epoch - 1))
 
             # 训练一个虚拟 epoch
             self._train_epoch()
@@ -627,6 +648,8 @@ class Trainer:
         if self.is_main_process():
             self.callback_list.report_epoch_errors()
         model.on_train_end()
+        for ckpt_cb in self.checkpoint_callbacks:
+            ckpt_cb.sync_last_callback_states(self, model)
         if self._accelerator:
             self._accelerator.end_training()
         self.callback_list.fit_end(trainer=self, core_module=model)
@@ -724,10 +747,11 @@ class Trainer:
             # 执行训练 (激活卸载由 ActivationOffloadCallback 包住训练步)
             try:
                 if self._accelerator:
-                    with self._accelerator.accumulate():
+                    with self._accelerator.accumulate(), self._autocast_context():
                         model.training_step(batch, step)
                 else:
-                    model.training_step(batch, step)
+                    with self._autocast_context():
+                        model.training_step(batch, step)
             except Exception as exc:
                 # 先给回调异常清理机会 (如激活卸载上下文退出), 再传播原异常.
                 try:
@@ -826,17 +850,17 @@ class Trainer:
 
         # 2. 执行标准验证 (计算 Loss/Accuracy 等)
         if self._val_dataloader is not None:
-            with torch.no_grad():
+            self._notify_set_epoch(
+                self._val_dataloader, max(0, int(self.current_epoch) - 1)
+            )
+            with torch.no_grad(), self._autocast_context():
                 for step, batch in enumerate(self._val_dataloader):
                     model.on_validation_step_start()
                     model.on_validation_batch_start()
 
                     batch = self._transfer_to_device(batch)
 
-                    if self._accelerator:
-                        model.validation_step(batch, step)
-                    else:
-                        model.validation_step(batch, step)
+                    model.validation_step(batch, step)
 
                     model.materialize_logs()
                     model.on_validation_batch_end()
@@ -848,11 +872,6 @@ class Trainer:
                         batch_idx=step,
                     )
 
-            # 整理指标
-            if hasattr(model, "_step_metrics"):
-                avg_metrics = model._step_metrics.get_all_epoch_avg()
-                model._step_metrics.clear_epoch()
-
         # 3. 执行推理采样 (生成式模型生图/采样)
         #    FSDP 下参数分片, 前向必须所有 rank 一起做 all-gather; DDP 下采样
         #    中的集合通信也需要所有 rank 同步. 模型通过
@@ -861,22 +880,59 @@ class Trainer:
         if self._inference_data is not None:
             collective = self._requires_collective_sampling(model)
             if collective or model.is_main_process():
-                with torch.no_grad():
+                with torch.no_grad(), self._autocast_context():
                     processed_data = self._transfer_to_device(self._inference_data)
                     # 直接传入完整数据, 由模型自行决定如何处理(如 Batch 推理)
                     model.inference(processed_data)
             self.wait_for_everyone()
 
-        # 4. 钩子结束
-        self.wait_for_everyone()
+        # 4. 钩子结束: 指标先对回调可见, 回调全部结束后再 clear_epoch
         model.materialize_logs()
-        model.on_validation_epoch_end()
-        self.callback_list.validation_epoch_end(trainer=self, core_module=model)
-        model.record_phase = "train"
-        model.on_validation_end()
-        self.callback_list.validation_end(trainer=self, core_module=model)
+        if self._val_dataloader is not None and hasattr(model, "_step_metrics"):
+            avg_metrics = model._step_metrics.get_all_epoch_avg()
+            model._latest_val_metrics = dict(avg_metrics)
+
+        try:
+            self.wait_for_everyone()
+            model.on_validation_epoch_end()
+            self.callback_list.validation_epoch_end(
+                trainer=self, core_module=model, outputs=avg_metrics
+            )
+            model.record_phase = "train"
+            model.on_validation_end()
+            self.callback_list.validation_end(
+                trainer=self, core_module=model, outputs=avg_metrics
+            )
+        finally:
+            model.record_phase = "train"
+            if hasattr(model, "_step_metrics"):
+                model._step_metrics.clear_epoch()
 
         return {"epoch": self.current_epoch, "avg_metrics": avg_metrics}
+
+    def _autocast_context(self) -> Any:
+        """返回与训练一致的混合精度上下文 (未启用 Accelerate 时为空操作)."""
+        if self._accelerator is not None and hasattr(self._accelerator, "autocast"):
+            return self._accelerator.autocast()
+        return nullcontext()
+
+    @staticmethod
+    def _notify_set_epoch(loader: Any, epoch: int) -> None:
+        """若 sampler / batch_sampler / dataset 提供 set_epoch, 按 0-based epoch 调用."""
+        if loader is None:
+            return
+        seen: set[int] = set()
+        for target in (
+            getattr(loader, "sampler", None),
+            getattr(loader, "batch_sampler", None),
+            getattr(loader, "dataset", None),
+        ):
+            if target is None or id(target) in seen:
+                continue
+            seen.add(id(target))
+            set_epoch = getattr(target, "set_epoch", None)
+            if callable(set_epoch):
+                set_epoch(int(epoch))
 
     def wait_for_everyone(self) -> None:
         """阻塞当前进程直到所有 rank 都到达该点 (单进程时为空操作)."""
@@ -1202,6 +1258,7 @@ class Trainer:
 
             if self._val_dataloader is not None and idx < len(prepared_items):
                 self._val_dataloader = prepared_items[idx]
+                self._prepared_val_loader = self._val_dataloader
                 idx += 1
 
             if self._test_dataloader is not None and idx < len(prepared_items):
@@ -1288,6 +1345,69 @@ class Trainer:
                 modules[name] = value
         return modules
 
+    def validate(
+        self,
+        model: CoreModel,
+        val_dataloader: Optional[DataLoader],
+        *,
+        inference_data: Optional[Any] = None,
+        ckpt_path: Optional[Union[str, Path]] = None,
+    ) -> Dict[str, Any]:
+        """公开验证入口, 托管 setup, 权重/checkpoint 恢复, record_bus 与回调生命周期.
+
+        Args:
+            model: CoreModel 实例 (需实现 validation_step, 或仅使用 inference_data).
+            val_dataloader: 验证 DataLoader; 仅做推理采样时可传 None.
+            inference_data: 可选推理采样数据, 走 model.inference().
+            ckpt_path: 可选 checkpoint 目录, 加载模型/优化器状态及回调状态.
+
+        Returns:
+            包含 ``epoch`` 与 ``avg_metrics`` 的字典; 验证回调结束时同样可读到
+            ``core_module.epoch_avg`` / ``outputs`` 中的本轮验证均值.
+        """
+        if val_dataloader is None and inference_data is None:
+            raise TrainingError("validate 需要 val_dataloader 或 inference_data")
+
+        self._model = model
+        self._val_dataloader = val_dataloader
+        self._inference_data = inference_data
+        self._assign_model_attribute("trainer", self)
+        self._sync_gradient_accumulation_to_model(model)
+
+        if hasattr(model, "setup"):
+            model.setup("validate")
+        self._setup()
+
+        if (
+            self._accelerator is not None
+            and self._val_dataloader is not None
+            and self._val_dataloader is not self._prepared_val_loader
+        ):
+            self._val_dataloader = self._accelerator.prepare(self._val_dataloader)
+            self._prepared_val_loader = self._val_dataloader
+
+        if ckpt_path is not None:
+            self.load_checkpoint(model, ckpt_path)
+
+        was_training = bool(getattr(model, "training", False))
+        result: Dict[str, Any] = {}
+        self.callback_list.setup(trainer=self, core_module=model, stage="validate")
+        model.record_bus.start()
+        try:
+            result = self._validate_epoch()
+            self.state.validation_history.append(result)
+            if self.fail_on_callback_error:
+                self.callback_list.raise_errors()
+        finally:
+            model.materialize_logs()
+            model.record_bus.stop()
+            self.callback_list.teardown(
+                trainer=self, core_module=model, stage="validate"
+            )
+            if was_training:
+                model.train()
+        return result
+
     def test(
         self,
         model: CoreModel,
@@ -1303,8 +1423,11 @@ class Trainer:
         # 设置模型和数据
         self._model = model
         self._test_dataloader = test_dataloader
+        self._assign_model_attribute("trainer", self)
         self._sync_gradient_accumulation_to_model(model)
 
+        if hasattr(model, "setup"):
+            model.setup("test")
         # 确保已 setup
         if not getattr(self, "_is_setup", False):
             self._setup()
@@ -1319,51 +1442,64 @@ class Trainer:
             self._test_dataloader = self._accelerator.prepare(self._test_dataloader)
             self._test_loader_prepared = True
 
-        # 调用钩子
-        self._model.on_test_start()
-        self.callback_list.test_start(trainer=self, core_module=model)
-
-        self.callback_list.test_epoch_start(trainer=self, core_module=model)
-        self._model.on_test_epoch_start()
-
-        # 设置为评估模式
-        model.eval()
-
-        # 执行测试
         test_loader = self._test_dataloader
         if test_loader is None:
             raise TrainingError("test_dataloader is required")
+
+        was_training = bool(getattr(model, "training", False))
         results = []
+        self._notify_set_epoch(test_loader, 0)
+        self.callback_list.setup(trainer=self, core_module=model, stage="test")
+        model.record_bus.start()
+        try:
+            model.record_phase = "test"
+            # 调用钩子
+            self._model.on_test_start()
+            self.callback_list.test_start(trainer=self, core_module=model)
 
-        with torch.no_grad():
-            for step, batch in enumerate(test_loader):
-                batch = self._transfer_to_device(batch)
+            self.callback_list.test_epoch_start(trainer=self, core_module=model)
+            self._model.on_test_epoch_start()
 
-                model.on_test_step_start()
-                model.on_test_batch_start()
-                self.callback_list.test_batch_start(
-                    trainer=self, core_module=model, batch=batch, batch_idx=step
-                )
+            # 设置为评估模式
+            model.eval()
 
-                # 执行测试步骤
-                model.test_step(batch, step)
+            with torch.no_grad(), self._autocast_context():
+                for step, batch in enumerate(test_loader):
+                    batch = self._transfer_to_device(batch)
 
-                # 调用批次结束钩子
-                model.on_test_batch_end()
-                self.callback_list.test_batch_end(
-                    trainer=self,
-                    core_module=model,
-                    outputs={},
-                    batch=batch,
-                    batch_idx=step,
-                )
+                    model.on_test_step_start()
+                    model.on_test_batch_start()
+                    self.callback_list.test_batch_start(
+                        trainer=self, core_module=model, batch=batch, batch_idx=step
+                    )
 
-                results.append(None)
+                    # 执行测试步骤
+                    model.test_step(batch, step)
 
-        self.callback_list.test_epoch_end(trainer=self, core_module=model)
-        self._model.on_test_epoch_end()
+                    model.materialize_logs()
+                    # 调用批次结束钩子
+                    model.on_test_batch_end()
+                    self.callback_list.test_batch_end(
+                        trainer=self,
+                        core_module=model,
+                        outputs={},
+                        batch=batch,
+                        batch_idx=step,
+                    )
 
-        self.callback_list.test_end(trainer=self, core_module=model)
-        self._model.on_test_end()
+                    results.append(None)
+
+            self.callback_list.test_epoch_end(trainer=self, core_module=model)
+            self._model.on_test_epoch_end()
+
+            self.callback_list.test_end(trainer=self, core_module=model)
+            self._model.on_test_end()
+        finally:
+            model.record_phase = "train"
+            model.materialize_logs()
+            model.record_bus.stop()
+            self.callback_list.teardown(trainer=self, core_module=model, stage="test")
+            if was_training:
+                model.train()
 
         return results

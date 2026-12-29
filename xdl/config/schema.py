@@ -40,6 +40,7 @@ class TrainerConfig:
     nan_monitor: bool = True
     nan_patience: int = 3
     fail_on_callback_error: bool = False
+    resume_from_checkpoint: Optional[str] = None
 
 
 @dataclass
@@ -83,6 +84,8 @@ class DataloaderConfig:
     dataset: Any = None
     params: Dict[str, Any] = field(default_factory=dict)
     collate_fn: Any = None
+    sampler: Any = None
+    batch_sampler: Any = None
 
 
 @dataclass

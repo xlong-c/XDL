@@ -128,10 +128,16 @@ class DashboardCallback(Callback):
         outputs: Any = None,
         **kwargs: Any,
     ) -> None:
-        del outputs, kwargs
+        del kwargs
         if self._validation_configured(trainer) is False:
             return
-        metrics = self._numeric_metrics(getattr(core_module, "last_epoch_avg", {}))
+        epoch_avg = getattr(core_module, "epoch_avg", None)
+        source = (
+            outputs
+            if isinstance(outputs, dict) and outputs
+            else (epoch_avg or getattr(core_module, "last_epoch_avg", {}))
+        )
+        metrics = self._numeric_metrics(source)
         payload = {
             "global_step": int(trainer.global_step),
             "epoch": int(trainer.current_epoch),

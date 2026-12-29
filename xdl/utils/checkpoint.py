@@ -3,8 +3,9 @@ Checkpoint 工具函数模块
 提供格式无关的保存、加载、路径生成等工具
 """
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 
@@ -100,3 +101,54 @@ def detect_and_load_checkpoint(
         return ckpt
 
     raise FileNotFoundError(f"在 {ckpt_path} 中未找到有效节点文件")
+
+
+def load_weights(
+    path: Union[str, Path],
+    component: Optional[str] = "model",
+    map_location: Union[str, torch.device] = "cpu",
+) -> Dict[str, Any]:
+    """从 checkpoint 目录或文件提取模型权重 state_dict.
+
+    - 目录: 读取目录下的 ``checkpoint.pt`` (或 ``model.safetensors`` + ``meta.pt``).
+    - 文件: 直接 ``torch.load`` (``.pt`` / ``.pth`` 等).
+    - 若内容含嵌套 ``state_dict`` (如 ``{"state_dict": {"model": ...}}``) 且存在
+      ``component`` 对应键, 返回该组件的权重; 若本身已是扁平的 ``param -> tensor``
+      字典, 则直接返回, 不强制要求存在 ``component`` 外层键.
+    """
+
+    ckpt_path = Path(path)
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Checkpoint 路径不存在: {ckpt_path}")
+    if ckpt_path.is_dir():
+        checkpoint = detect_and_load_checkpoint(ckpt_path, map_location)
+    else:
+        checkpoint = torch.load(
+            str(ckpt_path), map_location=map_location, weights_only=False
+        )
+
+    if not isinstance(checkpoint, Mapping):
+        raise ValueError(
+            f"Checkpoint 内容必须是 mapping, 实际为 {type(checkpoint).__name__}"
+        )
+
+    raw_state = checkpoint.get("state_dict", checkpoint)
+    if not isinstance(raw_state, Mapping):
+        raise ValueError("Checkpoint 中的 state_dict 不是 mapping")
+
+    if component is not None and component in raw_state:
+        selected = raw_state[component]
+        if not isinstance(selected, Mapping):
+            raise ValueError(f"Checkpoint 组件 {component!r} 不是 state_dict mapping")
+        return dict(selected)
+
+    if raw_state and all(torch.is_tensor(value) for value in raw_state.values()):
+        return dict(raw_state)
+    if not raw_state and component is None:
+        return {}
+
+    available = [str(k) for k, v in raw_state.items() if isinstance(v, Mapping)]
+    raise KeyError(
+        f"Checkpoint 中未找到组件 {component!r} (可用组件: {available}). "
+        "若 checkpoint 为纯权重字典, 请确认键均为张量或传入 component=None."
+    )

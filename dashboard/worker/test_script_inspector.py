@@ -46,6 +46,12 @@ def test_yaml_snapshot_overrides() -> None:
     fields, effective = yaml_fields(source, {"trainer.max_epochs": 1})
     assert {f["name"] for f in fields} == {"trainer.max_epochs", "trainer.device"}
     assert "max_epochs: 1\n" in effective and "${trainer.max_epochs}" in effective
+    options_by_name = {f["name"]: f.get("options", ()) for f in fields}
+    assert set(options_by_name["trainer.device"]) >= {"cpu", "cuda", "xpu", "auto"}
+
+    for device in ("xpu", "auto"):
+        _, updated = yaml_fields(source, {"trainer.device": device})
+        assert f"device: {device}" in updated
     for edit in [
         {"copy": 3},
         {"trainer.device": "other"},

@@ -32,8 +32,9 @@ from xdl.config import setup_from_yaml, TrainSetup, load_structured_dataclass_co
 
 承诺:
 
-- `setup_from_yaml(config_path, device=None)` 是 YAML 配置主入口.
-- 返回值是 `TrainSetup`.
+- `setup_from_yaml(config_path, device=None, *, require_train=True, overrides=None)` 是 YAML 配置主入口.
+- 返回值是 `TrainSetup`. `require_train=False` 用于纯评估: 跳过 `train_dataset` / `train_dataloader` 构建与 optimizer/loss 强校验, 此时 `TrainSetup.train_loader` 可为 `None`.
+- `overrides` 是扁平可选字典, 在插值解析前通过 `OmegaConf.merge` 合并进 structured schema, 未知键直接报错.
 - `TrainSetup.trainer` / `runtime` / `logging` / `checkpoint` 是结构化配置, 训练参数不再以扁平字段暴露; `accelerate` / `deepspeed` 为可选结构化配置.
 - `TrainSetup.create_model()` 返回可交给 `Trainer.fit()` 的 `CoreModel` 包装对象.
 
@@ -46,7 +47,11 @@ from xdl.trainer import CoreModel, Trainer, TrainSetupModel
 承诺:
 
 - `Trainer` 是训练主循环入口.
-- `Trainer.fit(model, train_dataloader, val_dataloader=None, inference_data=None)` 是训练主路径.
+- `Trainer.fit(model, train_dataloader, val_dataloader=None, inference_data=None, resume_from_checkpoint=None)` 是训练主路径; `trainer.resume_from_checkpoint` (来自 `trainer.resume_from_checkpoint` 配置或构造参数) 在未显式传参时作为默认恢复目录.
+- `Trainer.validate(model, val_dataloader, *, inference_data=None, ckpt_path=None)` 是公开验证入口, 返回 `{"epoch": ..., "avg_metrics": ...}`, 完整托管 `model.setup("validate")`, `record_bus` 启停, 设备迁移, 回调生命周期和可选 `ckpt_path` 恢复.
+- `Trainer.test(model, test_dataloader)` 走 `test_step`, 托管 `model.setup("test")` 与 `record_bus` 生命周期.
+- `training_step` / `validation_step` / `test_step` / `inference` 统一在 `accelerator.autocast()` 下执行 (启用 Accelerate 时).
+- `trainer.checkpoint_callback` / `trainer.checkpoint_callbacks` 暴露 `ModelCheckpoint` 实例; `ModelCheckpoint` 默认 `priority=50`, 先于默认用户回调 (`priority=999`) 完成 `last` 保存, 并在所有 `on_train_end` 后回写最新 `callback_states`. 验证结束时 `epoch_avg` 与结束回调 `outputs` 均可读取本轮验证均值, `clear_epoch()` 在验证结束回调之后执行.
 - `CoreModel` 是用户自定义任务逻辑的基类.
 - `TrainSetupModel` 是配置流到 `CoreModel` 的适配层.
 
@@ -97,7 +102,10 @@ from xdl.utils.registry import (
 
 ```python
 from xdl.utils import resolve_dtype, save_yaml, seed_everything
+from xdl import load_weights  # 等价于 from xdl.utils.checkpoint import load_weights
 ```
+
+`load_weights(path, component="model", map_location="cpu")` 统一加载 checkpoint 目录 (`checkpoint.pt` 或 `model.safetensors`+`meta.pt`) 或 `.pt` 文件: 若 `state_dict` 中存在 `component` 键则返回该组件权重; 若本身已是扁平张量字典则直接返回.
 
 ### 安装后用法入口
 

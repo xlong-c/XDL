@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from . import task as task
     from . import trainer as trainer
     from . import utils as utils
+    from .utils.checkpoint import load_weights as load_weights
 
 _LAZY_SUBMODULES = {
     "analysis",
@@ -73,6 +74,11 @@ def __getattr__(name: str) -> Any:
         module = import_module(f"{__name__}.{name}")
         globals()[name] = module
         return module
+    if name == "load_weights":
+        from .utils.checkpoint import load_weights
+
+        globals()[name] = load_weights
+        return load_weights
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -94,4 +100,5 @@ __all__ = [
     "get_usage_payload",
     "get_usage_questions",
     "print_usage",
+    "load_weights",
 ]

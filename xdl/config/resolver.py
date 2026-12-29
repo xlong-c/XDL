@@ -18,14 +18,19 @@ ConfigInput = Union[str, Path, Mapping[str, Any], DictConfig]
 def register_default_resolvers() -> None:
     """注册 XDL 默认 resolver。"""
 
+    register_resolver = (
+        OmegaConf.register_resolver
+        if hasattr(OmegaConf, "register_resolver")
+        else OmegaConf.register_new_resolver
+    )
     if not OmegaConf.has_resolver("xdl.join_path"):
-        OmegaConf.register_new_resolver(
+        register_resolver(
             "xdl.join_path",
             lambda *parts: Path(*[str(part) for part in parts]).as_posix(),
         )
 
     if not OmegaConf.has_resolver("xdl.abspath"):
-        OmegaConf.register_new_resolver(
+        register_resolver(
             "xdl.abspath",
             lambda *parts: str(
                 Path(*[str(part) for part in parts]).expanduser().resolve()

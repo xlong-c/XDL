@@ -9,6 +9,8 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+import torch
+
 from .base import Callback
 
 if TYPE_CHECKING:
@@ -34,6 +36,7 @@ class ModelCheckpoint(Callback):
         format: 保存格式, ['pt', 'pth', 'st', 'safetensors', 'accelerator']
         naming_keys: 目录命名键列表, 默认会包含 step 或 epoch 以及 monitor
         verbose: 是否打印详细日志
+        priority: 回调优先级, 默认 50, 保证 last_checkpoint 早于默认用户回调就绪
     """
 
     # 保存类回调默认 fast_fail: 保存失败必须立刻暴露, 不能静默吞掉.
@@ -54,8 +57,9 @@ class ModelCheckpoint(Callback):
         format: str = "pt",
         naming_keys: Optional[List[str]] = None,
         verbose: bool = True,
+        priority: int = 50,
     ):
-        super().__init__()
+        super().__init__(priority=priority)
         self.dirpath = Path(dirpath)
         self.dirpath.mkdir(parents=True, exist_ok=True)
 
@@ -121,14 +125,21 @@ class ModelCheckpoint(Callback):
             self._save_checkpoint(trainer, core_module, "last")
 
     def _get_monitor_value(
-        self, trainer: "Trainer", core_module: "CoreModel"
+        self,
+        trainer: "Trainer",
+        core_module: "CoreModel",
+        prefer_epoch_avg: bool = False,
     ) -> Optional[float]:
         """从 trainer 或 core_module 获取监控指标"""
         if not self.monitor:
             return None
 
+        # epoch/val 保存优先取本轮 epoch 均值, 保持与 clear_epoch 后的 last_epoch_avg 一致
+        val = core_module.epoch_avg.get(self.monitor) if prefer_epoch_avg else None
+
         # 1. 优先尝试从核心组件的最新指标获取 (可能是本步生成的)
-        val = core_module.current_metrics.get(self.monitor)
+        if val is None:
+            val = core_module.current_metrics.get(self.monitor)
 
         # 2. 尝试从核心组件的当前 epoch 平均指标获取
         if val is None:
@@ -150,7 +161,11 @@ class ModelCheckpoint(Callback):
         self, trainer: "Trainer", core_module: "CoreModel", save_type: str
     ) -> None:
         """核心保存逻辑"""
-        monitor_val = self._get_monitor_value(trainer, core_module)
+        monitor_val = self._get_monitor_value(
+            trainer,
+            core_module,
+            prefer_epoch_avg=save_type in ("epoch", "val"),
+        )
 
         # 如果设置了监控指标但当前不可得, 且不是强制保存类型(如last), 则跳过本次保存
         if self.monitor and monitor_val is None and save_type != "last":
@@ -223,6 +238,49 @@ class ModelCheckpoint(Callback):
             if monitor_val is not None:
                 msg += f" ({self.monitor}={monitor_val:.4f})"
             self._logger.info(msg)
+
+    def sync_last_callback_states(
+        self, trainer: "Trainer", core_module: "CoreModel"
+    ) -> None:
+        """在全部 on_train_end 完成后刷新 last checkpoint 中的 callback_states.
+
+        ModelCheckpoint 以较高优先级提前保存 last, 让后续用户回调的 on_train_end
+        能立即读取 ``last_model_path``; 这里再把用户回调在 on_train_end 中更新的
+        最终状态写回同一 checkpoint, 两者互不牺牲.
+        """
+        del core_module
+        if (
+            not self.save_last
+            or not self.last_model_path
+            or self.format == "accelerator"
+            or not trainer.is_main_process()
+        ):
+            return
+        save_dir = Path(self.last_model_path)
+        callback_states = trainer.callback_list.save_state()
+        if self.format in ("st", "safetensors"):
+            meta_path = save_dir / "meta.pt"
+            meta = (
+                torch.load(str(meta_path), map_location="cpu", weights_only=False)
+                if meta_path.exists()
+                else {}
+            )
+            if isinstance(meta, dict):
+                meta["callback_states"] = callback_states
+                pending = meta_path.with_name(meta_path.name + ".tmp")
+                torch.save(meta, pending)
+                pending.replace(meta_path)
+            return
+
+        ckpt_path = save_dir / "checkpoint.pt"
+        if not ckpt_path.exists():
+            return
+        ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        if isinstance(ckpt, dict):
+            ckpt["callback_states"] = callback_states
+            pending = ckpt_path.with_name(ckpt_path.name + ".tmp")
+            torch.save(ckpt, pending)
+            pending.replace(ckpt_path)
 
     def _remove_checkpoint(self, path: str) -> None:
         target = Path(path)

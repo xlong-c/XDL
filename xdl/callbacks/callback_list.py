@@ -326,9 +326,15 @@ class CallbackList:
         kwargs = {"outputs": outputs} if outputs is not None else {}
         self.invoke_callbacks("on_validation_epoch_end", trainer, core_module, **kwargs)
 
-    def validation_end(self, trainer: "Trainer", core_module: "CoreModel") -> None:
+    def validation_end(
+        self,
+        trainer: "Trainer",
+        core_module: "CoreModel",
+        outputs: Optional[Any] = None,
+    ) -> None:
         """验证结束回调"""
-        self.invoke_callbacks("on_validation_end", trainer, core_module)
+        kwargs = {"outputs": outputs} if outputs is not None else {}
+        self.invoke_callbacks("on_validation_end", trainer, core_module, **kwargs)
 
     def train_batch_start(
         self,

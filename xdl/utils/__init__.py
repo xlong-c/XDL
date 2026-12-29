@@ -7,6 +7,7 @@ from .checkpoint import (
     flatten_state_dict,
     format_value_for_dirname,
     generate_checkpoint_dirname,
+    load_weights,
     save_checkpoint,
     unflatten_state_dict,
 )
@@ -76,6 +77,7 @@ __all__ = [
     "unflatten_state_dict",
     "save_checkpoint",
     "detect_and_load_checkpoint",
+    "load_weights",
     # Memory
     "activation_offload_context",
     "enable_gradient_checkpointing",

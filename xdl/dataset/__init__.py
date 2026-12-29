@@ -95,7 +95,7 @@ try:
     register_dataset("GridImageCsvDataset")(GridImageCsvDataset)
 except Exception as exc:  # pragma: no cover - 依赖缺失时允许跳过
     _import_errors["GridImageCsvDataset"] = exc
-    logger.warning("跳过注册 GridImageCsvDataset: %s", exc)
+    logger.debug("跳过注册 GridImageCsvDataset: %s", exc)
 
 try:
     from .hair.hairdata3y import GridImageDataset as GridImageDirDataset
@@ -103,7 +103,7 @@ try:
     register_dataset("GridImageDirDataset")(GridImageDirDataset)
 except Exception as exc:  # pragma: no cover - 依赖缺失时允许跳过
     _import_errors["GridImageDirDataset"] = exc
-    logger.warning("跳过注册 GridImageDirDataset: %s", exc)
+    logger.debug("跳过注册 GridImageDirDataset: %s", exc)
 
 try:
     from .hair.hairdata10hair import Hair10HairDataset
@@ -111,7 +111,7 @@ try:
     register_dataset("Hair10HairDataset")(Hair10HairDataset)
 except Exception as exc:  # pragma: no cover - 依赖缺失时允许跳过
     _import_errors["Hair10HairDataset"] = exc
-    logger.warning("跳过注册 Hair10HairDataset: %s", exc)
+    logger.debug("跳过注册 Hair10HairDataset: %s", exc)
 
 __all__ = [
     "SyntheticClassificationDataset",
