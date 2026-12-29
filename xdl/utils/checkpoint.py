@@ -111,7 +111,9 @@ def load_weights(
     """从 checkpoint 目录或文件提取模型权重 state_dict.
 
     - 目录: 读取目录下的 ``checkpoint.pt`` (或 ``model.safetensors`` + ``meta.pt``).
-    - 文件: 直接 ``torch.load`` (``.pt`` / ``.pth`` 等).
+    - ``.safetensors`` 文件: 读取扁平权重; 若一级前缀命中 ``component`` (如 XDL
+      保存的 ``model.xxx``), 提取该组件, 否则直接返回扁平 state_dict.
+    - 其他文件: 直接 ``torch.load`` (``.pt`` / ``.pth`` 等).
     - 若内容含嵌套 ``state_dict`` (如 ``{"state_dict": {"model": ...}}``) 且存在
       ``component`` 对应键, 返回该组件的权重; 若本身已是扁平的 ``param -> tensor``
       字典, 则直接返回, 不强制要求存在 ``component`` 外层键.
@@ -122,6 +124,15 @@ def load_weights(
         raise FileNotFoundError(f"Checkpoint 路径不存在: {ckpt_path}")
     if ckpt_path.is_dir():
         checkpoint = detect_and_load_checkpoint(ckpt_path, map_location)
+    elif ckpt_path.suffix == ".safetensors":
+        if not safetensors_load_file:
+            raise ImportError("请安装 safetensors 以加载该格式")
+        flat = safetensors_load_file(str(ckpt_path), device=str(map_location))
+        if component is not None:
+            unflat = unflatten_state_dict(flat)
+            if component in unflat:
+                return dict(unflat[component])
+        return flat
     else:
         checkpoint = torch.load(
             str(ckpt_path), map_location=map_location, weights_only=False

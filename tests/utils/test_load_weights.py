@@ -48,3 +48,21 @@ def test_load_weights_flat_state_dict_and_explicit_component(tmp_path: Path) -> 
 
     with pytest.raises(FileNotFoundError):
         xdl.load_weights(tmp_path / "not_exist.pt")
+
+
+def test_load_weights_standalone_safetensors(tmp_path: Path) -> None:
+    st = pytest.importorskip("safetensors.torch")
+    w = torch.randn(2, 3)
+    save_checkpoint(
+        tmp_path / "st_run",
+        {"state_dict": {"model": {"w": w}}},
+        format="safetensors",
+    )
+    xdl_st_dir = tmp_path / "st_run"
+    loaded_dir_file = xdl.load_weights(xdl_st_dir / "model.safetensors")
+    assert torch.equal(loaded_dir_file["w"], w)
+
+    flat_file = tmp_path / "flat.safetensors"
+    st.save_file({"linear.weight": w}, str(flat_file))
+    loaded_flat = xdl.load_weights(flat_file)
+    assert torch.equal(loaded_flat["linear.weight"], w)

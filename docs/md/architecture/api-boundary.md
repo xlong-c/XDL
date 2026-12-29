@@ -105,7 +105,7 @@ from xdl.utils import resolve_dtype, save_yaml, seed_everything
 from xdl import load_weights  # 等价于 from xdl.utils.checkpoint import load_weights
 ```
 
-`load_weights(path, component="model", map_location="cpu")` 统一加载 checkpoint 目录 (`checkpoint.pt` 或 `model.safetensors`+`meta.pt`) 或 `.pt` 文件: 若 `state_dict` 中存在 `component` 键则返回该组件权重; 若本身已是扁平张量字典则直接返回.
+`load_weights(path, component="model", map_location="cpu")` 统一加载 checkpoint 目录 (`checkpoint.pt` 或 `model.safetensors`+`meta.pt`),`.pt` 文件或单个 `.safetensors` 文件: 若 `state_dict` 中存在 `component` 键 (或 safetensors 一级前缀命中 `component`) 则返回该组件权重; 若本身已是扁平张量字典则直接返回.
 
 ### 安装后用法入口
 
