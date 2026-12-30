@@ -103,3 +103,68 @@ func TestSubmitWorkflowUsesProjectOutputAndV2Epochs(t *testing.T) {
 		t.Fatal("cross-project submission must be rejected")
 	}
 }
+
+func TestSubmitScriptCarriesProjectRootAndScriptArgs(t *testing.T) {
+	manager, database, _ := newTestManager(t)
+	now := time.Now().UTC()
+	project := store.Project{
+		ID: "proj-script", Name: "Script", ProjectRoot: t.TempDir(), OutputRoot: filepath.Join(t.TempDir(), "out"),
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.InsertProject(context.Background(), project); err != nil {
+		t.Fatal(err)
+	}
+	experiment := store.Experiment{
+		ID: "exp-script", ProjectID: project.ID, Name: "Baseline", Revision: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.InsertExperiment(context.Background(), experiment); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--epochs", "5", "--tag", "demo"}
+	run, err := manager.SubmitScript(context.Background(), ScriptRequest{
+		ProjectID: project.ID, ExperimentID: experiment.ID,
+		Path: "scripts/train.py", Source: "print('hi')\n", Digest: "digest",
+		Epochs: 3, ScriptArgs: args,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawArgs, ok := run.ConfigJSON["script_args"].([]string)
+	if !ok || len(rawArgs) != len(args) {
+		t.Fatalf("config script_args = %#v", run.ConfigJSON["script_args"])
+	}
+	for index, arg := range args {
+		if rawArgs[index] != arg {
+			t.Fatalf("script_args[%d] = %q, want %q", index, rawArgs[index], arg)
+		}
+	}
+	if run.ConfigJSON["project_root"] != project.ProjectRoot {
+		t.Fatalf("config project_root = %#v", run.ConfigJSON["project_root"])
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(run.OutputDir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		ProjectRoot string         `json:"project_root"`
+		Script      map[string]any `json:"script"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.ProjectRoot != project.ProjectRoot {
+		t.Fatalf("manifest project_root = %q", manifest.ProjectRoot)
+	}
+	manifestArgs, ok := manifest.Script["script_args"].([]any)
+	if !ok || len(manifestArgs) != len(args) {
+		t.Fatalf("manifest script_args = %#v", manifest.Script["script_args"])
+	}
+	if _, err := manager.SubmitScript(context.Background(), ScriptRequest{
+		ProjectID: project.ID, ExperimentID: experiment.ID,
+		Path: "scripts/train.py", Source: "print('hi')\n", Digest: "digest",
+		ScriptArgs: []string{"bad\x00arg"},
+	}); err == nil {
+		t.Fatal("expected NUL script argument to be rejected")
+	}
+}

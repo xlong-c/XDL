@@ -34,6 +34,7 @@ type SubmitRequest struct {
 	Name             string         `json:"name"`
 	Parameters       map[string]any `json:"parameters"`
 	Launcher         string         `json:"launcher"`
+	Accelerator      string         `json:"accelerator"`
 	Devices          []int          `json:"devices"`
 	ParentRunID      string         `json:"parent_run_id"`
 	ResumeCheckpoint string         `json:"resume_checkpoint"`
@@ -43,6 +44,7 @@ type SubmitRequest struct {
 type WorkflowSubmitRequest struct {
 	Name             string `json:"name"`
 	Launcher         string `json:"launcher"`
+	Accelerator      string `json:"accelerator"`
 	Devices          []int  `json:"devices"`
 	ParentRunID      string `json:"parent_run_id"`
 	ResumeCheckpoint string `json:"resume_checkpoint"`
@@ -80,6 +82,7 @@ type Manager struct {
 	active       map[string]store.Run
 	deviceOwner  map[int]string
 	cpuActive    bool
+	autoActive   bool
 	supervisor   Supervisor
 	stopped      bool
 	launches     sync.WaitGroup
@@ -252,8 +255,12 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 	if err != nil {
 		return store.Run{}, err
 	}
-	if catalogItem.RequiresGPU && len(devices) == 0 {
-		return store.Run{}, errors.New("this template requires at least one NVIDIA GPU")
+	accelerator, err := normalizeAccelerator(request.Accelerator, devices)
+	if err != nil {
+		return store.Run{}, err
+	}
+	if catalogItem.RequiresGPU && accelerator == "cpu" {
+		return store.Run{}, errors.New("this template requires at least one accelerator device")
 	}
 	if len(devices) > 1 && launcher == "none" {
 		return store.Run{}, errors.New("multi-GPU runs require torchrun or accelerate")
@@ -261,7 +268,7 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 	if len(devices) == 0 && launcher != "none" {
 		return store.Run{}, errors.New("distributed launcher requires selected GPU devices")
 	}
-	if err := m.validateDeviceIDs(ctx, devices); err != nil {
+	if err := m.validateDeviceIDs(ctx, accelerator, devices); err != nil {
 		return store.Run{}, err
 	}
 
@@ -291,10 +298,7 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 	if name == "" {
 		name = request.TemplateID + "-" + id[:8]
 	}
-	deviceName := "cpu"
-	if len(devices) > 0 {
-		deviceName = "cuda"
-	}
+	deviceName := accelerator
 	systemOverrides := map[string]any{
 		"runtime.experiment_name":    name,
 		"runtime.output_dir":         runDir,
@@ -313,12 +317,14 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 		"config_path":           configPath,
 		"template_path":         sourcePath,
 		"control_path":          controlPath,
+		"project_root":          project.ProjectRoot,
 		"overrides":             parameters,
 		"resolved_parameters":   parameters,
 		"allowed_paths":         catalogItem.AllowedOverride,
 		"system_overrides":      systemOverrides,
 		"use_accelerate":        launcher == "accelerate",
 		"resume_checkpoint":     resumeCheckpoint,
+		"accelerator":           accelerator,
 		"metrics_interval_s":    m.cfg.MetricsInterval.Seconds(),
 		"metrics_every_n_steps": 1,
 	}
@@ -339,6 +345,7 @@ func (m *Manager) Submit(ctx context.Context, request SubmitRequest) (store.Run,
 		"template_revision":    definition.Revision,
 		"resolved_parameters":  parameters,
 		"launcher":             launcher,
+		"accelerator":          accelerator,
 		"devices":              devices,
 		"name":                 name,
 		"project_id":           project.ID,
@@ -467,13 +474,21 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 	if err != nil {
 		return store.Run{}, err
 	}
+	requestedAccelerator := request.Accelerator
+	if requestedAccelerator == "" {
+		requestedAccelerator = snapshot.Settings.Accelerator
+	}
+	accelerator, err := normalizeAccelerator(requestedAccelerator, devices)
+	if err != nil {
+		return store.Run{}, err
+	}
 	if len(devices) > 1 && launcher == "none" {
 		return store.Run{}, errors.New("multi-GPU runs require torchrun or accelerate")
 	}
 	if len(devices) == 0 && launcher != "none" {
 		return store.Run{}, errors.New("distributed launcher requires selected GPU devices")
 	}
-	if err := m.validateDeviceIDs(ctx, devices); err != nil {
+	if err := m.validateDeviceIDs(ctx, accelerator, devices); err != nil {
 		return store.Run{}, err
 	}
 	parent, resumeCheckpoint, err := m.resolveParent(ctx, request.ParentRunID, request.ResumeCheckpoint)
@@ -526,10 +541,7 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 	if name == "" {
 		name = snapshot.Name + "-" + id[:8]
 	}
-	deviceName := "cpu"
-	if len(devices) > 0 {
-		deviceName = "cuda"
-	}
+	deviceName := accelerator
 	systemOverrides := map[string]any{
 		"runtime.experiment_name":    name,
 		"runtime.output_dir":         runDir,
@@ -558,6 +570,7 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 		"data_root":              m.cfg.DataRoot,
 		"system_overrides":       systemOverrides,
 		"resume_checkpoint":      resumeCheckpoint,
+		"accelerator":            accelerator,
 		"metrics_interval_s":     m.cfg.MetricsInterval.Seconds(),
 		"metrics_every_n_steps":  1,
 	}
@@ -579,6 +592,7 @@ func (m *Manager) SubmitWorkflow(ctx context.Context, workflowID string, request
 		"workflow_snapshot_hash": snapshotHash,
 		"execution_profile":      snapshot.ExecutionProfile,
 		"launcher":               launcher,
+		"accelerator":            accelerator,
 		"devices":                devices,
 		"name":                   name,
 		"project_id":             project.ID,
@@ -721,6 +735,9 @@ func (m *Manager) dispatch() {
 
 func (m *Manager) reserveLocked(run store.Run) {
 	m.active[run.ID] = run
+	if runAccelerator(run) == "auto" {
+		m.autoActive = true
+	}
 	for _, device := range run.Devices {
 		m.deviceOwner[device] = run.ID
 	}
@@ -730,7 +747,23 @@ func (m *Manager) reserveLocked(run store.Run) {
 }
 
 func (m *Manager) canStartLocked(run store.Run) bool {
+	if m.autoActive {
+		return false
+	}
+	if runAccelerator(run) == "auto" {
+		return len(m.active) == 0
+	}
 	return canAllocate(run, m.cfg.MaxParallelRuns, len(m.active), m.cpuActive, m.deviceOwner)
+}
+
+func runAccelerator(run store.Run) string {
+	if accelerator, ok := run.ConfigJSON["accelerator"].(string); ok && accelerator != "" {
+		return accelerator
+	}
+	if len(run.Devices) > 0 {
+		return "cuda"
+	}
+	return "cpu"
 }
 
 func (m *Manager) launch(run store.Run) {
@@ -761,6 +794,9 @@ func (m *Manager) onRunnerExit(runID string) {
 	run, ok := m.active[runID]
 	if ok {
 		delete(m.active, runID)
+		if runAccelerator(run) == "auto" {
+			m.autoActive = false
+		}
 		for _, device := range run.Devices {
 			if m.deviceOwner[device] == runID {
 				delete(m.deviceOwner, device)
@@ -843,19 +879,54 @@ func (m *Manager) runDirectory(project store.Project, experimentID, runID string
 	return filepath.Join(base, runID)
 }
 
-func (m *Manager) validateDeviceIDs(ctx context.Context, devices []int) error {
+func normalizeAccelerator(input string, devices []int) (string, error) {
+	accelerator := input
+	if accelerator == "" {
+		if len(devices) > 0 {
+			accelerator = "cuda"
+		} else {
+			accelerator = "cpu"
+		}
+	}
+	switch accelerator {
+	case "cpu":
+		if len(devices) > 0 {
+			return "", errors.New("cpu accelerator cannot reserve GPU devices")
+		}
+	case "cuda", "xpu":
+		if len(devices) == 0 {
+			return "", fmt.Errorf("%s accelerator requires selected device IDs", accelerator)
+		}
+	case "auto":
+		if len(devices) > 0 {
+			return "", errors.New("auto accelerator cannot reserve explicit device IDs")
+		}
+	default:
+		return "", fmt.Errorf("unsupported accelerator %q", accelerator)
+	}
+	return accelerator, nil
+}
+
+func (m *Manager) validateDeviceIDs(ctx context.Context, accelerator string, devices []int) error {
 	if len(devices) == 0 {
 		return nil
 	}
 	if m.gpu == nil {
-		return errors.New("NVIDIA GPU inventory is unavailable")
+		return fmt.Errorf("%s device inventory is unavailable", accelerator)
 	}
 	available, err := m.gpu.Collect(ctx)
 	if err != nil {
-		return fmt.Errorf("query NVIDIA GPU inventory: %w", err)
+		return fmt.Errorf("query %s device inventory: %w", accelerator, err)
 	}
 	indices := make(map[int]bool, len(available))
 	for _, device := range available {
+		kind, _ := device["accelerator"].(string)
+		if kind == "" {
+			kind = "cuda"
+		}
+		if kind != accelerator {
+			continue
+		}
 		index, ok := numericIndex(device["index"])
 		if ok {
 			indices[index] = true
@@ -863,7 +934,7 @@ func (m *Manager) validateDeviceIDs(ctx context.Context, devices []int) error {
 	}
 	for _, id := range devices {
 		if !indices[id] {
-			return fmt.Errorf("GPU device %d is not available", id)
+			return fmt.Errorf("%s device %d is not available", accelerator, id)
 		}
 	}
 	return nil

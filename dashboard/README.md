@@ -9,11 +9,11 @@
 - 查看时只解析 AST. 概览展示调用和变量引用, 分支, 动态加载及实际设备以运行为准. 一个入口支持一次 XDL `Trainer.fit`, 支持 CPU 或单卡. 显式 `Trainer.device` 需要与选择的设备一致.
 - 脚本下拉框与项目文件树会过滤 `build/`, `dist/`, `bdist.*`, `*.egg-info`, `__pycache__` 等生成目录和产物, 不把打包副本混入训练入口.
 - 服务配置 `script_roots` 缺省为项目根目录下的 `train/core`, 空数组关闭启动. 外部项目要显式列出可信入口目录. 服务重启后生效. 启动会以服务账号在项目根目录执行完整 Python 代码, 只应在可信项目与本地受控环境中使用.
-- 每次提交冻结入口和可识别的单个项目相对路径 `OmegaConf.load` YAML, 校验摘要并应用参数副本. 源文件保持原样. 依赖和其他文件仍从当前环境加载. 脚本可以通过 `XDL_RUN_DIR` 定位运行目录, 自定义保存路径仍按原脚本执行. 暂不提供脚本快照复跑和断点恢复.
+- 每次提交冻结入口和可识别的单个项目相对路径 `OmegaConf.load` / `setup_from_yaml` 配置 (位置参数或 `config_path` 关键字字面量), 校验摘要并应用参数副本. 源文件保持原样. 依赖和其他文件仍从当前环境加载. 脚本可以通过 `XDL_RUN_DIR` 定位运行目录, 自定义保存路径仍按原脚本执行. 提交脚本时可选 `script_args` (字符串数组), worker 把它们作为 `sys.argv[1:]` 传给脚本 (不经过命令行解析库). 暂不提供脚本快照复跑和断点恢复.
 
 ## Build
 
-Go 后端使用 cgo 连接 SQLite. 构建前请安装本机 C 编译器 (Linux 通常使用 GCC), 并确保 `go env CGO_ENABLED` 返回 `1`.
+SQLite 驱动按构建标签自动选择: Linux/macOS 在 `CGO_ENABLED=1` 时使用 mattn/go-sqlite3 (cgo, 需要本机 C 编译器, Linux 通常使用 GCC); Windows 或 `CGO_ENABLED=0` 时使用 modernc.org/sqlite 纯 Go 驱动, 不需要 C 编译器.
 
 ```bash
 cd dashboard/frontend
@@ -25,7 +25,20 @@ cd ../backend
 go build -o ../bin/xdl-dashboard ./cmd/xdl-dashboard
 ```
 
-Windows 下把输出名写成 `../bin/xdl-dashboard.exe`.
+Windows 下把输出名写成 `../bin/xdl-dashboard.exe`, 不需要安装 GCC 或开启 cgo:
+
+```powershell
+cd dashboard\frontend
+pnpm install
+pnpm run test
+pnpm run build
+
+cd ..\backend
+$env:CGO_ENABLED = '0'
+go build -o ..\bin\xdl-dashboard.exe .\cmd\xdl-dashboard
+```
+
+前端构建仍需要 Node/pnpm; 未构建 `dashboard/frontend/dist/` 时 Go 后端本身可以编译, `/api/health` 也能就绪, 但浏览器 UI 不可用.
 
 构建产物按目录分层, 源码目录不放二进制:
 
@@ -47,7 +60,7 @@ cd ../..
 XDL_BUILD_DASHBOARD=1 python scripts/build_wheel.py
 ```
 
-输出文件为 `dist/xdl-0.1.0-py3-none-linux_x86_64.whl`. 安装该文件后可以从任意项目工作目录运行 `xdl-dashboard`, 不需要 checkout 中的 Dashboard 目录. 普通 wheel 不携带服务产物, 可编辑安装则从当前源码仓库查找后端和前端.
+输出文件为 `dist/xdl-0.1.0-py3-none-linux_x86_64.whl`. 安装该文件后可以从任意项目工作目录运行 `xdl-dashboard`, 不需要 checkout 中的 Dashboard 目录. 普通 wheel 不携带服务产物, 可编辑安装则从当前源码仓库查找后端和前端. 该 wheel 打包流程仅支持 Linux x86_64; 仓库当前没有 GitHub Release 或 Windows 预编译发行包, Windows 用户需要按上面的 Build 步骤在本地构建后端和前端.
 
 ## Run
 
@@ -140,15 +153,34 @@ $env:PYTHONPATH = (Get-Location).Path
 & .\dashboard\bin\xdl-dashboard.exe -config .\dashboard\config.json
 ```
 
-Windows 上 Dashboard 以非托管模式运行: 启动时打印 "run supervision is unavailable" 告警, 队列, 记录, SSE 与 UI 正常, 但训练进程与 Dashboard 同生共死, 不提供停机续跑, 也没有实例锁 (只有一个最佳努力的 `.instance` 身份文件). `xdl-dashboard.exe status` 可用; `xdl-dashboard.exe stop` 校验进程创建时间后直接结束主进程, 没有优雅退出. 需要续跑能力请用 Linux 或 WSL.
+Windows 上推荐用 `scripts/dashboard.ps1` (PowerShell 5.1+) 管理主服务, 用法与 Linux/WSL 的 `scripts/dashboard.sh` 对应:
+
+```powershell
+$env:XDL_DASHBOARD_CONFIG = 'dashboard/config.json'   # 可选, 默认即此路径; 用于隔离实例
+.\scripts\dashboard.ps1 start
+.\scripts\dashboard.ps1 status
+.\scripts\dashboard.ps1 stop
+.\scripts\dashboard.ps1 restart
+```
+
+`XDL_DASHBOARD_BINARY` 可指向自定义后端 (默认 `dashboard/bin/xdl-dashboard.exe`), `XDL_DASHBOARD_READY_TIMEOUT` 控制就绪等待秒数 (默认 `30`). `start` 会合并 stdout/stderr 到 `<数据库目录>/dashboard.log`, 等到 `/api/health` 返回 `ready: true` 才退出, 重复 `start` 不会启动第二个实例; `stop` 幂等, 发现陈旧 `.instance` 文件时交给 Go 侧报错而不会误杀其他进程; `restart` 先 `go build` 到 `<binary>.new`, 构建失败时旧服务继续运行, 成功后才停止旧进程, 复制替换二进制并重新启动 (Windows 运行中的 exe 不可覆盖). 脚本不会自动构建二进制, 首次使用前请先执行 Build.
+
+Windows 上 Dashboard 以非托管模式运行: 启动时打印 "run supervision is unavailable" 告警, 队列, 记录, SSE 与 UI 正常, 但训练进程与 Dashboard 同生共死, 不提供停机续跑, 也没有实例锁 (只有一个最佳努力的 `.instance` 身份文件). `xdl-dashboard.exe status` 可用; `xdl-dashboard.exe stop` 校验进程创建时间后直接结束主进程, 没有优雅退出, 成功后同时清理 Instance 文件. 需要续跑能力请用 Linux 或 WSL.
 
 Windows 多 GPU 使用与 Linux 相同的手动 GPU index 和 `CUDA_VISIBLE_DEVICES` 约束. `nvidia-smi` 必须在 `PATH` 中,或安装在 NVIDIA 默认 `NVSMI` 目录.
+
+### CPU / CUDA / Intel XPU accelerator
+
+- `New run`, workflow editor 和 script inspector 都支持 CPU, CUDA, Intel XPU 与 auto. 显式 CUDA/XPU 需要从相应 provider 返回的设备清单选择 ID; auto 不选具体 ID, 并独占整个 Dashboard 队列, 直到 worker 退出, 防止框架自动选择 GPU 时与其他任务争用.
+- Backend 汇总 NVIDIA `nvidia-smi` 与 Intel XPU telemetry. Linux/有 Intel XPU Manager CLI 的环境通过 `xpu-smi` (优先) / `xpumcli` 获取 discovery 与 CSV 遥测. Windows 上若 CLI 不可用, Dashboard 使用其 worker Python 解释器中的 PyTorch XPU 后端发现设备并采样 `mem_get_info` 的实际显存总量/已用量; 当前不从 Windows PyTorch 路径推断利用率, 功耗或温度, 不支持的指标省略并在前端显示 `—`. Windows 探针每 10 秒采样一次, 并去掉继承的 `ZE_AFFINITY_MASK` 以便列出物理设备; 真正训练进程仍由 runner 设置所选设备掩码.
+- 显式 XPU run 会注入 `ZE_AFFINITY_MASK=<id1>,<id2>`; CUDA run 注入 `CUDA_VISIBLE_DEVICES=<id1>,<id2>`. `accelerator` 已进入模板, workflow 与 script 提交请求及 run config. 设备 ID 验证按 accelerator 分开; scheduler 目前按数字 ID 记占用, 因此 CUDA 0 与 XPU 0 同时存在时会保守地互斥 (只影响并发, 不会误并行).
+- XPU provider 有 fixture 测试并已在 Windows Intel Arc B390 上实测 PyTorch 设备发现、实测显存及 `ZE_AFFINITY_MASK=0` 训练. Windows 路径不覆盖利用率/功耗/温度; 若需这些指标, 仍须 Intel XPU Manager CLI. 其他操作系统的 CLI discovery/dump 路径仍以 fixture 测试覆盖, 未声称在本机通过真实 CLI 验收. `ZE_AFFINITY_MASK` 值校验为非负设备 ID; 非法 accelerator 声明直接失败, 不静默回退.
 
 ## Training workflow
 
 1. 在 `New run` 中选择 XDL 模板.
 2. 表单字段只允许 catalog 中的 allowlist. `data_directory` 的实际目标必须位于 `data_root` 或明确授权的 `data_roots` 内.
-3. 选择 CPU 或实际 NVIDIA GPU index. 同一 GPU 不会被两个活动任务同时占用.
+3. 选择 CPU, CUDA, Intel XPU 或 auto. 显式 CUDA/XPU run 需选实际设备; 同一设备不会被两个活动任务同时占用, auto run 会独占队列.
 4. 单卡可以使用 single process. 多卡必须选择 `torchrun` 或 `accelerate`.
 5. 运行状态,标量指标,stdout/stderr 和 host telemetry 通过 SQLite + SSE 更新. 指标和系统采样默认约 2 秒批量刷新,不会阻塞训练.
 6. `Pause` 在 batch 边界生效. `Stop` 和 `Save checkpoint and pause` 等待安全边界并使用现有 `ModelCheckpoint` 保存最后 checkpoint.
@@ -166,6 +198,7 @@ Windows 多 GPU 使用与 Linux 相同的手动 GPU index 和 `CUDA_VISIBLE_DEVI
 - `Artifacts` 支持打开图片大图, 复制路径, 加载失败时重试. 具有相同 `sample_id` 的预览可并排比较. 旧图片的 step 和 epoch 显示为未知, 可通过 `Refresh` 扫描已生成的图片.
 - 预览任务可通过 `save_preview()` 返回已关闭并原子重命名的图片, 提供可选的 `sample_id` 以启用对比. 事件和 API 的具体契约见 [Run 指标与预览契约](../docs/md/architecture/dashboard-workflow-ir.md#run-指标与预览契约).
 - 检查点显示已知体积和未知项; 仅对已结束 run 的受管检查点提供二次确认删除, 正被续训使用时拒绝. 删除入口只在符合条件的本机同源服务中使用.
+- `Artifacts` 中的 `Reports` 自动发现 run 输出目录 `reports/` 顶层的 `*.md` 和 `*.json` 报告 (单次最多 100 个). 选择报告后展开读取并只读呈现: Markdown 渲染标题, 段落, 列表, 表格, 引用, 围栏代码和 http(s) 链接; JSON 的顶层对象和对象数组渲染为结构化表格 (最多 200 行, 50 列, 超出时提示), 其余或非法 JSON 保留文本/错误提示. 报告中的原始 HTML 一律按文本显示, 不执行脚本. 单个报告上限 1 MiB 且须为 UTF-8 和常规非空文件; 不跟随符号链接, 不读取子目录. 加载失败可重试, 可复制报告路径.
 
 ## Overview 控制台与 GPU 中长期历史
 
@@ -173,7 +206,7 @@ Overview 采用控制台布局: 顶部 run 状态条 (名称, 状态, epoch/step
 
 - **主区与右栏解耦**: Worker log 位于左中列正下方 (仅隔 14px), 不再被右栏高度推到整页底部; 右栏限高并独立滚动, 训练时首屏同时看到状态条, 活跃 run 矩阵, GPU/Host, 曲线和日志. 2K (2560x1440) 下主区域最大 2240px 宽, 日志体在视口高度 >=1200px 时自动增高.
 - GPU 遥测按卡展示块字符电平表 (利用率/显存), 温度/功耗 (>=80°C 琥珀告警), 以及利用率 sparkline 与 min/avg/max 统计. 历史窗口 `60s / 5m / 30m / 6h` 可切换, 数据来自 `GET /api/system/gpu-history?window=`, 每卡降采样到 240 点, 统计量用窗口内原始样本计算.
-- 卡数自适应: 1-4 卡单列宽行 (22 段电平表), 5-8 卡双列紧凑卡 (12 段), 超过 8 卡双列限高滚动兜底. 无 NVIDIA 样本时显示空态, 不渲染假卡.
+- 卡数自适应: 1-4 卡单列宽行 (22 段电平表), 5-8 卡双列紧凑卡 (12 段), 超过 8 卡双列限高滚动兜底. 无加速器样本时显示空态, 不渲染假卡.
 - 历史窗口越长刷新越稀疏 (5s/15s/60s/120s); live 电平表仍随 SSE system 事件实时更新.
 - 失败 run 的 Facts 可展开异常类型,最后上报 batch 和有界的 stderr 尾部; 旧记录没有摘要时保留错误文本. Worker log 可搜索完整历史,筛选 WARN/ERROR 和下载原始日志; 历史按页加载, 列表只渲染当前窗口.
 - 健康告警可从概览和顶栏铃铛查看. `alerts.non_finite_loss` 默认开启; `oom`, `gpu_temperature_c`, `stall_seconds` 按需配置. 桌面通知需要手动启用.
@@ -227,7 +260,7 @@ Compare 工作区左栏可切换记录源 `native / tfevents`. tfevents 模式�
 - unreliable 事件 (batch metrics / log) 走批事务: <=256 条或 <=50ms 单 tx 落盘, run 进度折进同 tx (MAX 单调语义不变), 落盘后按序 SSE; 批失败回退逐条写;
 - reliable 事件 (run_state / train_epoch_end / validation_epoch_end / artifact / worker_exit) 保持立即 commit + 立即 SSE, 面板时延界不变;
 - Python EventSink 一次 drain 最多 256 行单次 flush, 协议不变;
-- 驱动为 mattn/go-sqlite3 (cgo, C 速度). 早期用 modernc 纯 Go 驱动时逐语句 prepare/exec 约 15-40 µs, 是写路径主成本; 换驱动后简单语句回到微秒级. 注意 cgo 意味着交叉编译需目标平台 C 工具链;
+- 驱动在 Linux/macOS 且 `CGO_ENABLED=1` 时使用 mattn/go-sqlite3 (cgo, C 速度), Windows 或 `CGO_ENABLED=0` 构建时使用 modernc.org/sqlite 纯 Go 驱动. 早期用 modernc 纯 Go 驱动时逐语句 prepare/exec 约 15-40 µs, 是写路径主成本; 换驱动后简单语句回到微秒级. 注意 cgo 意味着交叉编译需目标平台 C 工具链, 纯 Go 路径则不需要;
 - events / metric_samples / rollup 的 INSERT 与 UPDATE 均为 Store 级缓存 prepared statement, 事务内 `tx.StmtContext` 每事务绑定一次, 避免逐语句 prepare.
 
 store 层 bench (本机, durable commit): 单条 `RecordEvent` ~160 µs/事件; 64 条批 ~22 µs/事件; 256 条批 + rollup 维护 ~9.9 µs/事件. 批成本主项是每批一次 WAL commit fsync, 故批越大越摊薄; 50ms 窗口保证时延界. 早期文档曾写 "批 ~0.66 µs/事件", 系把 bench 的 ns/op (实为每事件) 误读为每批, 已纠正.
@@ -320,17 +353,35 @@ store 层 bench (本机, durable commit): 单条 `RecordEvent` ~160 µs/事件; 
 
 `Projects` 视图把一次训练拆成 `Project -> Experiment -> Run` 三层:
 
-- **项目目录**保存脚本, 模型定义, 工作流, 实验配置和笔记. 项目根只写可移植描述 `xdl.project.yaml`, 不写本机绝对路径.
+- **项目目录**保存脚本, 模型定义, 工作流, 实验配置和笔记. 项目根只写可移植描述 `xdl.project.yaml`, 不写本机绝对路径. 描述文件可选声明 `python_paths` (项目根内相对目录列表) 与 `bootstrap_imports` (点分 Python 模块名列表): runner 在启动 worker 前把 `python_paths` 解析为绝对路径并置于 `PYTHONPATH` 最前, worker 在 `setup_from_yaml`, workflow 编译与预检以及脚本执行前导入 `bootstrap_imports` 以触发自定义组件注册. 相对路径不允许 `..` 或指向项目根外; 缺失描述文件时行为与旧项目一致.
+- 项目也可显式启用训练后评估. 仅在训练成功后执行, 命令是参数数组而不是 shell 字符串; 非零退出或超时会将整个 run 标记为失败. 命令在项目根运行, `XDL_RUN_DIR` 指向当前运行目录, `XDL_REPORT_DIR` 指向该目录的 `reports/`. 把评估代码视为可信项目代码, 不要对不可信项目启用.
+
+```yaml
+post_run_evaluation:
+  enabled: true
+  command: [python, scripts/evaluate.py, --split, test]
+  timeout_seconds: 1800
+```
+
+`enabled` 默认是 `false`; `timeout_seconds` 范围为 1 到 86400, 缺省 1800. 评估命令应将 UTF-8 Markdown/JSON 报告写入 `XDL_REPORT_DIR` 顶层, 以供 `Artifacts` 自动发现. 推荐写 `reports/metrics.json` 保存顶层数值指标, Dashboard 会以结构化表格呈现; 命令输出另存为 run 根目录的 `post_run_evaluation.log`.
 - **产物目录**独立绑定, 保存权重, checkpoint, 日志, 运行快照和预测结果. 运行目录为 `<产物根>/<experiment_id>/<run_id>`.
 - **实验**保存图, 目的, 笔记和修订; 每次排队由服务端冻结 workflow 快照, 修改脚本或节点不会改变历史运行.
 - **默认项目**在旧库迁移时自动创建, 历史 run/workflow 归属 `project_id=default`. 不带作用域参数的旧接口只读写该默认项目.
 - **文件树**: 工作台固定为视口内高度, 三栏各自内部滚动; 文件树只显示顶层项, 点击目录逐级展开/折叠, 可一键 collapse all. 脚本下拉框和文件树共用同一套生成目录过滤规则.
 
-目录选择器只列出 `allowed_roots` 内的目录. 配置为空时使用当前用户 HOME, `/mnt` 与 `/tmp`. 项目目录与产物目录不能相同, 不能互相嵌套, 也不能与其他项目的根重叠; 预检与真正写入都会再次校验.
+目录选择器只列出 `allowed_roots` 内的目录. 配置为空时使用平台默认值: Linux/macOS 为当前用户 HOME, `/mnt` 与 `/tmp`; Windows 为本机固定磁盘和可移动磁盘的盘符根 (如 `C:\`, `D:\`) 以及当前用户 HOME, 网络映射盘不默认开放. Windows 启动时若 `allowed_roots` 为空会在日志打印实际使用的默认根; 显式配置后以配置为准 (相对路径按配置文件所在目录解析). 项目目录与产物目录不能相同, 不能互相嵌套, 也不能与其他项目的根重叠; 预检与真正写入都会再次校验.
 
 ```json
 {
   "allowed_roots": ["/mnt", "/root/workspace", "/tmp"]
+}
+```
+
+Windows 示例:
+
+```json
+{
+  "allowed_roots": ["D:\\projects", "E:\\datasets"]
 }
 ```
 
@@ -342,10 +393,10 @@ store 层 bench (本机, durable commit): 单条 `RecordEvent` ~160 µs/事件; 
   experiment.yaml  workflow.json  notes.md  exports/<revision>/
 <产物根>/<experiment_id>/<run_id>/
   manifest.json  workflow.json  config.yaml  snapshot/
-  logs/  checkpoints/  previews/  metrics/  weights/  reports/  summary.json
+  logs/  checkpoints/  previews/  metrics/  weights/  reports/  xdl_summary.json
 ```
 
-运行结束会写 `summary.json`, 用于在数据库丢失后从磁盘重建索引. `Projects` 视图的归档按钮调用 `POST /api/projects/:id/rescan`, 只插入已结束运行, 不创建可执行队列任务, 重复扫描幂等.
+运行结束会写 `xdl_summary.json`, 用于在数据库丢失后从磁盘重建索引. `xdl_summary.json` 是 Dashboard 的保留文件名, 用户脚本或回调不应写入或改写它; 需要额外摘要时请使用其他文件名. `POST /api/projects/:id/rescan` 同时兼容旧运行目录里的 `summary.json` (同一目录两者都存在时优先读取 `xdl_summary.json`), 只插入已结束运行, 不创建可执行队列任务, 重复扫描幂等.
 
 前端草稿按项目与实验隔离 (`xdl.dashboard.workflow.v3.<project>.<experiment>`), 旧单键草稿只迁移到默认项目. 切换项目不会停止另一个项目的训练; 调度器仍使用全局 CPU/GPU 互斥.
 
@@ -387,6 +438,7 @@ store 层 bench (本机, durable commit): 单条 `RecordEvent` ~160 µs/事件; 
 - `POST /api/runs/:id/actions/rerun` (从冻结工作流重跑, 不续训)
 - `GET /api/runs/:id/artifacts`
 - `GET /api/runs/:id/artifact/:path`
+- `GET /api/runs/:id/report/:path` (仅 `reports/` 顶层 `*.md`/`*.json`, UTF-8, 最大 1 MiB)
 - `DELETE /api/runs/:id/artifact/:path` (同源 loopback, 仅符合条件的检查点)
 - `GET /api/workflows/catalog`
 - `GET /api/projects`, `POST /api/projects`, `POST /api/projects/open`

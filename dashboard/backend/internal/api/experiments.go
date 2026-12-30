@@ -365,7 +365,7 @@ func (s *Server) prepareExperimentWorkflow(ctx context.Context, projectID, exper
 	if err != nil {
 		return store.Workflow{}, nil, []workflow.Issue{workflow.ErrorIssue("invalid_workflow", err.Error(), "")}, nil
 	}
-	issues = append(issues, s.semanticIssuesContext(ctx, canonical)...)
+	issues = append(issues, s.semanticIssuesContext(ctx, projectID, canonical)...)
 	if workflow.HasErrors(issues) {
 		return store.Workflow{}, nil, issues, nil
 	}
@@ -427,8 +427,8 @@ func writeExperimentFiles(directory string, experiment store.Experiment, workflo
 	return nil
 }
 
-// semanticIssuesContext 与 semanticIssues 相同, 但允许实验保存路径传入请求上下文.
-func (s *Server) semanticIssuesContext(ctx context.Context, canonical []byte) []workflow.Issue {
+// semanticIssuesContext 与 semanticIssues 相同, 但允许实验保存路径传入请求上下文与项目作用域.
+func (s *Server) semanticIssuesContext(ctx context.Context, projectID string, canonical []byte) []workflow.Issue {
 	if s.checker == nil {
 		return []workflow.Issue{workflow.ErrorIssue(
 			workflow.CodeCompilerUnavailable,
@@ -436,7 +436,23 @@ func (s *Server) semanticIssuesContext(ctx context.Context, canonical []byte) []
 			"",
 		)}
 	}
-	issues, err := s.checker.Validate(ctx, canonical)
+	projectRoot := ""
+	if projectID != "" {
+		if project, projectErr := s.database.GetProject(ctx, projectID); projectErr == nil {
+			projectRoot = project.ProjectRoot
+		}
+	}
+	var (
+		issues []workflow.Issue
+		err    error
+	)
+	if scoped, ok := s.checker.(interface {
+		ValidateForProject(context.Context, string, []byte) ([]workflow.Issue, error)
+	}); ok && projectRoot != "" {
+		issues, err = scoped.ValidateForProject(ctx, projectRoot, canonical)
+	} else {
+		issues, err = s.checker.Validate(ctx, canonical)
+	}
 	if err != nil {
 		return []workflow.Issue{workflow.ErrorIssue(
 			workflow.CodeCompilerUnavailable,

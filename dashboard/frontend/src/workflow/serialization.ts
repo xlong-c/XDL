@@ -90,6 +90,7 @@ function normalizeSettings(settings: EditorState['settings']): EditorState['sett
   }
   return {
     launcher: settings.launcher ?? 'none',
+    ...(settings.accelerator ? { accelerator: settings.accelerator } : {}),
     devices: [...(settings.devices ?? [])].sort((left, right) => left - right),
     ...(Object.keys(runtime).length ? { runtime } : {}),
   }
@@ -297,6 +298,9 @@ function asSettings(raw: unknown): EditorState['settings'] {
   if (!raw || typeof raw !== 'object') return settings
   const record = raw as Record<string, unknown>
   if (typeof record.launcher === 'string') settings.launcher = record.launcher
+  if (record.accelerator === 'cpu' || record.accelerator === 'cuda' || record.accelerator === 'xpu' || record.accelerator === 'auto') {
+    settings.accelerator = record.accelerator
+  }
   if (Array.isArray(record.devices)) {
     settings.devices = record.devices
       .map((item) => Number(item))

@@ -5,6 +5,7 @@ import type { ArtifactList, Run } from './api'
 import { useI18n } from './i18n'
 import { PreviewGallery } from './preview_gallery'
 import { imageArtifacts } from './run_artifacts'
+import { ReportGallery, reportArtifacts } from './run_reports'
 import { ACTIVE_STATUSES } from './run_matrix'
 
 export function ArtifactPanel({ run, revision, onResume, resuming, projectId }: {
@@ -127,6 +128,7 @@ export function ArtifactPanel({ run, revision, onResume, resuming, projectId }: 
         </li>
       })}</ul> : <div className="artifact-feedback">{l('No indexed checkpoints', '暂无已索引的检查点')}</div>}
       <PreviewGallery images={imageArtifacts(list.artifacts)} copyPath={copyPath} />
+      <ReportGallery runId={run.id} reports={reportArtifacts(list.artifacts)} projectId={projectId} revision={revision} copyPath={copyPath} />
     </>}
     {deleteNotice?.scope === scope && <div className="artifact-feedback" role={deleteNotice.error ? 'alert' : 'status'}>{deleteNotice.message}</div>}
     {copyMessage && <div className="artifact-feedback" role="status">{copyMessage}</div>}

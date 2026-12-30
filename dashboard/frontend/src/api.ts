@@ -44,6 +44,7 @@ export type Template = {
 }
 
 export type RunConfig = {
+  accelerator?: 'cpu' | 'cuda' | 'xpu' | 'auto'
   submitted_parameters?: Record<string, unknown>
   resolved_parameters?: Record<string, unknown>
   name?: string
@@ -277,6 +278,14 @@ export type Artifact = {
   metadata?: Record<string, unknown>
 }
 
+export type ReportContent = {
+  path: string
+  format: 'markdown' | 'json'
+  content: string
+  size_bytes: number
+  modified_at: string
+}
+
 export type ArtifactList = {
   artifacts: Artifact[]
   checkpoint_path?: string
@@ -334,7 +343,17 @@ export type SystemSnapshot = {
   cpu_percent?: number
   memory?: { total: number; used: number; available: number; percent: number }
   disk?: { total: number; used: number; free: number; percent: number }
-  gpus?: Array<{ index: number; utilization: number; memory_used_mib: number; memory_total_mib: number; temperature_c: number; power_w: number }>
+  gpus?: Array<{
+    index: number
+    accelerator?: 'cuda' | 'xpu'
+    name?: string
+    utilization?: number
+    memory_utilization?: number
+    memory_used_mib?: number
+    memory_total_mib?: number
+    temperature_c?: number
+    power_w?: number
+  }>
   processes?: { count: number; rss_bytes: number; cpu_percent: number }
   disk_io?: { read_bytes_per_sec: number; write_bytes_per_sec: number }
   network?: { bytes_sent_per_sec: number; bytes_recv_per_sec: number }
@@ -362,6 +381,7 @@ export type GpuStat = { min: number; avg: number; max: number }
 export type GpuHistoryPoint = [number, number, number, number, number]
 export type GpuHistorySeries = {
   index: number
+  accelerator?: 'cuda' | 'xpu'
   points: GpuHistoryPoint[]
   stats: Partial<Record<'utilization' | 'memory_used_mib' | 'temperature_c' | 'power_w', GpuStat>>
 }
@@ -446,10 +466,14 @@ async function requestWorkflow<T>(path: string, init?: RequestInit): Promise<T> 
 export type WorkflowSubmitPayload = {
   name?: string
   launcher?: string
+  accelerator?: 'cpu' | 'cuda' | 'xpu' | 'auto'
   devices?: number[]
   parent_run_id?: string
   resume_checkpoint?: string
 }
+
+export type RunHistoryCursor = { submitted_at: string; id: string }
+export type RunHistoryFilter = { query: string; status: string; template: string }
 
 export const api = {
   templates: () => request<{ templates: Template[]; reload_error?: string }>('/api/templates'),
@@ -460,8 +484,19 @@ export const api = {
   alerts: (projectId: string, before = 0, signal?: AbortSignal) =>
     request<{ alerts: import('./health_alerts').HealthAlert[]; next_before: number }>(withScope(`/api/alerts?before=${before}`, projectId), { signal }),
   alertStream: (projectId: string, after: number) => withScope(`/api/alerts/stream?after=${after}`, projectId),
-  runs: (projectId?: string, experimentId?: string) =>
-    request<{ runs: Run[] }>(withScope('/api/runs?limit=100', projectId, experimentId)),
+  runs: (projectId?: string, experimentId?: string, signal?: AbortSignal) =>
+    request<{ runs: Run[] }>(withScope('/api/runs?limit=100', projectId, experimentId), { signal }),
+  runHistory: (projectId: string, filter: RunHistoryFilter, cursor?: RunHistoryCursor, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ project_id: projectId })
+    if (filter.query.trim()) params.set('q', filter.query.trim())
+    if (filter.status !== 'all') params.set('status', filter.status)
+    if (filter.template !== 'all') params.set('template_id', filter.template)
+    if (cursor) {
+      params.set('before_time', cursor.submitted_at)
+      params.set('before_id', cursor.id)
+    }
+    return request<{ runs: Run[]; next: RunHistoryCursor | null }>(`/api/runs/history?${params}`, { signal })
+  },
   peerRuns: (signal?: AbortSignal) => request<{ runs: Run[]; unavailable: string[] }>('/api/peers/runs', { signal }),
   peerMetrics: (id: string, query: Omit<MetricQuery, 'view'>, signal?: AbortSignal) =>
     request<MetricSnapshot>(`/api/peers/runs/${encodeURIComponent(id)}/metrics?${metricParams({ ...query, view: 'overview' })}`, { signal }),
@@ -483,6 +518,8 @@ export const api = {
     request<MetricSnapshot>(withScope(`/api/runs/${encodeURIComponent(id)}/metrics?${metricParams(query)}`, projectId), { signal }),
   artifacts: (id: string, signal?: AbortSignal, projectId?: string) =>
     request<ArtifactList>(withScope(`/api/runs/${encodeURIComponent(id)}/artifacts`, projectId), { signal }),
+  report: (id: string, path: string, signal?: AbortSignal, projectId?: string) =>
+    request<ReportContent>(withScope(`/api/runs/${encodeURIComponent(id)}/report/${path.split('/').map(encodeURIComponent).join('/')}`, projectId), { signal }),
   deleteArtifact: (id: string, path: string, projectId?: string) =>
     request<{ deleted: boolean; disk_cleanup_complete: boolean }>(withScope(`/api/runs/${encodeURIComponent(id)}/artifact/${path.split('/').map(encodeURIComponent).join('/')}`, projectId), { method: 'DELETE' }),
   events: (id: string, signal?: AbortSignal, projectId?: string) =>
@@ -492,7 +529,8 @@ export const api = {
   action: (id: string, action: string, payload?: unknown, projectId?: string) =>
     request<unknown>(withScope(`/api/runs/${encodeURIComponent(id)}/actions/${action}`, projectId), { method: 'POST', body: JSON.stringify(payload ?? {}) }),
 
-  workflowComponents: (signal?: AbortSignal) => request<{ components: ComponentMetadata[] }>('/api/workflows/components', { signal }),
+  workflowComponents: (projectId?: string, signal?: AbortSignal) =>
+    request<{ components: ComponentMetadata[] }>(withScope('/api/workflows/components', projectId), { signal }),
   workflowCatalog: () => request<{ catalog: NodeCatalog }>('/api/workflows/catalog'),
   workflows: (projectId?: string) =>
     request<{ workflows: WorkflowRecord[] }>(withScope('/api/workflows?limit=50', projectId)),
@@ -500,8 +538,8 @@ export const api = {
     requestWorkflow<WorkflowRecord>(withScope(`/api/workflows/${encodeURIComponent(id)}`, projectId)),
   createWorkflow: (snapshot: WorkflowSnapshot, projectId?: string, experimentId?: string) =>
     requestWorkflow<WorkflowRecord>(withScope('/api/workflows', projectId, experimentId), { method: 'POST', body: JSON.stringify(snapshot) }),
-  validateWorkflow: (snapshot: WorkflowSnapshot) =>
-    requestWorkflow<ValidateResponse>('/api/workflows/validate', { method: 'POST', body: JSON.stringify({ snapshot }) }),
+  validateWorkflow: (snapshot: WorkflowSnapshot, projectId?: string) =>
+    requestWorkflow<ValidateResponse>(withScope('/api/workflows/validate', projectId), { method: 'POST', body: JSON.stringify({ snapshot }) }),
   submitWorkflow: (id: string, payload: WorkflowSubmitPayload, projectId?: string) =>
     requestWorkflow<Run>(withScope(`/api/workflows/${encodeURIComponent(id)}/runs`, projectId), { method: 'POST', body: JSON.stringify(payload) }),
 

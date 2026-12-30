@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
-import { api, formatDuration, MetricPoint, MetricSnapshot, MetricTrend, Run, TbRunInfo, TbRunSnapshot } from './api'
+import { api, formatDuration, MetricPoint, MetricSnapshot, MetricTrend, Run, TbRunInfo, TbRunSnapshot, type RunHistoryFilter } from './api'
 import { CHART_AXIS, CHART_FONT, runColor } from './run_colors'
 import { seriesKey } from './run_metrics'
-import { devicesLabel, recordIdLabel, runLabel, RunSourceBadge } from './run_archive'
+import { devicesLabel, filterRuns, recordIdLabel, runLabel, RunSourceBadge } from './run_archive'
+import { RunHistoryControls, type useRunHistory } from './run_history'
 import type { Theme } from './theme'
 import { statusLabel, useI18n } from './i18n'
 import { TbArtifactPanel } from './tb_artifact_panel'
@@ -253,13 +254,15 @@ function WorkspaceChart({ tag, entries, axis, smoothing, logY, theme, labelOf }:
   </div>
 }
 
-export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, onNotice, projectId }: {
+export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, onNotice, projectId, history, onFilterHistory }: {
   runs: Run[]
   selectedIds: string[]
   onSelectedChange: (ids: string[]) => void
   theme: Theme
   onNotice: (message: string) => void
   projectId?: string
+  history?: ReturnType<typeof useRunHistory>
+  onFilterHistory?: (filter: RunHistoryFilter) => void
 }) {
   const { l, language } = useI18n()
   const [tbSelected, setTbSelected] = useState<string[]>([])
@@ -271,7 +274,13 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
   const [logY, setLogY] = useState(false)
   const [, setVersion] = useState(0)
   const [source, setSource] = useState<'native' | 'tfevents'>('native')
-  const switchSource = (next: 'native' | 'tfevents') => { setSource(next); setTags(null) }
+  const switchSource = (next: 'native' | 'tfevents') => {
+    setSource(next)
+    setTags(null)
+    setQuery('')
+    setStatus('all')
+    onFilterHistory?.({ query: '', status: 'all', template: 'all' })
+  }
   const [dirInput, setDirInput] = useState('')
   const [loadedDir, setLoadedDir] = useState('')
   const [tbInfos, setTbInfos] = useState<TbRunInfo[]>([])
@@ -311,18 +320,22 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
   useEffect(() => {
     if (source !== 'native') return
     const controller = new AbortController()
-    const missing = liveSelected.filter((id) => !meta.current.has(id))
-    if (!missing.length) return
-    for (const id of missing) {
-      void overviewFor(id, controller.signal).then((snapshot) => {
-        if (controller.signal.aborted) return
-        meta.current.set(id, snapshot)
-        setVersion((value) => value + 1)
-      }).catch(() => { /* A failed source must not delay the remaining records. */ })
+    const refresh = () => {
+      const refreshable = liveSelected.filter((id) => !meta.current.has(id) || activeRuns.find((run) => run.id === id)?.status === 'running')
+      for (const id of refreshable) {
+        void overviewFor(id, controller.signal).then((snapshot) => {
+          if (controller.signal.aborted) return
+          meta.current.set(id, snapshot)
+          cache.current.forEach((_value, key) => { if (key.startsWith(`${id}|`)) cache.current.delete(key) })
+          setVersion((value) => value + 1)
+        }).catch(() => { /* A failed source must not delay the remaining records. */ })
+      }
     }
-    return () => controller.abort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedKey])
+    refresh()
+    const timer = window.setInterval(refresh, 5_000)
+    return () => { window.clearInterval(timer); controller.abort() }
+    /* eslint-disable-next-line react-hooks/exhaustive-deps */
+  }, [selectedKey, source])
 
   // 阶段 2: 按 kind:name 契约取所选 tag 的 trends, 缓存只补缺失.
   useEffect(() => {
@@ -389,9 +402,9 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
     }
     return [...current, id]
   })
-  const visible = matchRuns(activeRuns, query, status)
+  const visible = source === 'native' && history ? filterRuns(activeRuns, status, 'all', query) : matchRuns(activeRuns, query, status)
   const charts = useRef<HTMLDivElement>(null)
-  const statuses = [...new Set(activeRuns.map((run) => run.status))].sort()
+  const statuses = [...new Set([...activeRuns.map((run) => run.status), ...(status === 'all' ? [] : [status])])].sort()
   const snapshotFor = (id: string) => (source === 'native' ? cache.current.get(`${id}|${tagsKey}`) : meta.current.get(id))
   const entriesFor = (tag: string) => liveSelected.map((id, index) => {
     const run = activeRuns.find((item) => item.id === id)!
@@ -410,8 +423,16 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
         <button type="button" className="button subtle" onClick={loadDir}>{l('Load', '加载')}</button>
       </div>}
       <div className="eyebrow">{l('RUNS', '运行')} · {selected.length}/{WORKSPACE_LIMIT}</div>
-      <input className="cw-search" value={query} onInput={(event) => setQuery((event.target as HTMLInputElement).value)} placeholder={l('regex or name, e.g. resnet.*', '正则或名称，例如 resnet.*')} aria-label={l('Filter runs', '筛选运行')} />
-      <select className="cw-status" value={status} onChange={(event) => setStatus((event.target as HTMLSelectElement).value)} aria-label={l('Filter status', '按状态筛选')}><option value="all">{l('all statuses', '全部状态')}</option>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, language)}</option>)}</select>
+      <input className="cw-search" value={query} onInput={(event) => {
+        const next = event.currentTarget.value
+        setQuery(next)
+        if (source === 'native') onFilterHistory?.({ query: next, status, template: 'all' })
+      }} placeholder={source === 'native' && history ? l('run name or id', '运行名称或 ID') : l('regex or name, e.g. resnet.*', '正则或名称，例如 resnet.*')} aria-label={l('Filter runs', '筛选运行')} />
+      <select className="cw-status" value={status} onChange={(event) => {
+        const next = event.currentTarget.value
+        setStatus(next)
+        if (source === 'native') onFilterHistory?.({ query, status: next, template: 'all' })
+      }} aria-label={l('Filter status', '按状态筛选')}><option value="all">{l('all statuses', '全部状态')}</option>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, language)}</option>)}</select>
       {source === 'tfevents' && !loadedDir && <div className="console-empty">{l('Load a TensorBoard logdir inside the configured tb_roots.', '加载 tb_roots 允许范围内的 TensorBoard 日志目录。')}</div>}
       <div className="cw-list" onKeyDown={(event) => {
         if (event.key !== 'Enter' || event.isComposing || !selected.length) return
@@ -426,6 +447,7 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
           <small>{statusLabel(run.status, language)}</small>
         </label>
       })}</div>
+      {source === 'native' && history && <RunHistoryControls history={history} />}
       <div className="cw-rail-actions">
         <button type="button" className="button subtle" onClick={() => updateSelected(visible.filter(selectable).slice(0, WORKSPACE_LIMIT).map((run) => run.id))}>{l('Select visible', '选择可见项')}</button>
         <button type="button" className="button subtle" onClick={() => updateSelected([])}>{l('Clear', '清空')}</button>
@@ -454,7 +476,7 @@ export function CompareWorkspace({ runs, selectedIds, onSelectedChange, theme, o
           return <tr key={id}>
             <td><i style={{ background: runColor(index, theme) }} />{label(run)}</td>
             <td>{statusLabel(run.status, language)}</td>
-            <td>{run.status === 'tfevents' ? '—' : devicesLabel(run.devices)}</td>
+            <td>{run.status === 'tfevents' ? '—' : devicesLabel(run.devices, run.config?.accelerator)}</td>
             <td>{run.last_step.toLocaleString()}</td>
             <td>{run.status === 'tfevents' ? '—' : formatDuration(run.started_at, run.finished_at)}</td>
             {effectiveTags.map((tag) => {

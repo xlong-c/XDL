@@ -122,7 +122,7 @@ func TestMigrateLegacyMetricSamples(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "legacy.sqlite")
 	checkpoint := filepath.Join(directory, "checkpoints", "epoch_1")
-	legacy, err := sql.Open("sqlite3", path)
+	legacy, err := sql.Open(driverName, path)
 	if err != nil {
 		t.Fatal(err)
 	}

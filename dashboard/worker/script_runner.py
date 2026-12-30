@@ -17,6 +17,7 @@ from xdl.callbacks import DashboardCallback, PreviewCallback
 from xdl.trainer import Trainer, TrainerControl
 from .artifact_reporting import preview_reporter
 from .event_sink import EventSink
+from .project_env import apply_project_environment
 from .script_inspector import inspect_source, yaml_fields
 
 
@@ -32,6 +33,7 @@ def run_script(
 ) -> Trainer:
     cfg = manifest["script"]
     root = Path(manifest["project_root"])
+    apply_project_environment(root)
     entry = root / cfg["script_path"]
     output = Path(manifest["config_path"]).parent
     source = _verified(output / "entry.py", cfg["script_sha256"])
@@ -44,15 +46,37 @@ def run_script(
         _, effective = yaml_fields(text, cfg["yaml_overrides"])
         target = output / "effective.yaml"
         target.write_text(effective, encoding="utf-8")
+        config = info["configs"][0]
         for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = ast.unparse(node.func)
             if (
-                isinstance(node, ast.Call)
-                and ast.unparse(node.func) == "OmegaConf.load"
+                func == "OmegaConf.load"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
-                and node.args[0].value == info["configs"][0]
+                and node.args[0].value == config
             ):
                 node.args[0].value = str(target)
+            elif func == "setup_from_yaml":
+                keyword = next(
+                    (
+                        kw
+                        for kw in node.keywords
+                        if kw.arg == "config_path"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value == config
+                    ),
+                    None,
+                )
+                if keyword is not None:
+                    keyword.value.value = str(target)
+                elif (
+                    node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == config
+                ):
+                    node.args[0].value = str(target)
     original = Trainer.fit
     completed: list[Trainer] = []
 
@@ -86,7 +110,11 @@ def run_script(
     with (
         chdir(root),
         patch.dict(os.environ, env),
-        patch.object(sys, "argv", [str(entry)]),
+        patch.object(
+            sys,
+            "argv",
+            [str(entry), *[str(arg) for arg in cfg.get("script_args") or []]],
+        ),
         patch.object(sys, "path", [str(entry.parent), str(root), *sys.path]),
         patch.object(Trainer, "fit", monitored),
     ):

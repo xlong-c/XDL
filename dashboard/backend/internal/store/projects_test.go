@@ -12,7 +12,7 @@ import (
 func TestMigrateLegacyRunsIntoDefaultProjectOnce(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "legacy.sqlite")
-	legacy, err := sql.Open("sqlite3", path)
+	legacy, err := sql.Open(driverName, path)
 	if err != nil {
 		t.Fatal(err)
 	}

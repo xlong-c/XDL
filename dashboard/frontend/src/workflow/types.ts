@@ -74,6 +74,7 @@ export type AtomicWorkflowGraph = { nodes: AtomicWorkflowNode[]; edges: Workflow
 
 export type WorkflowSettings = {
   launcher?: string
+  accelerator?: 'cpu' | 'cuda' | 'xpu' | 'auto'
   devices?: number[]
   runtime?: Params
 }

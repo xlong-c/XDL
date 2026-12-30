@@ -48,22 +48,23 @@ export type GpuOwner = { id: string; name: string; color: string }
 function GpuCard({ gpu, series, compact, owner, onSelect }: { gpu: LiveGpu; series?: GpuHistorySeries; compact: boolean; owner?: GpuOwner; onSelect?: (id: string) => void }) {
   const { l } = useI18n()
   const segments = compact ? 12 : 22
-  const memoryFraction = gpu.memory_total_mib > 0 ? gpu.memory_used_mib / gpu.memory_total_mib : 0
+  const memoryFraction = (gpu.memory_total_mib ?? 0) > 0 && gpu.memory_used_mib !== undefined ? gpu.memory_used_mib / gpu.memory_total_mib! : 0
   const values = (series?.points ?? []).map((point) => point[1])
   const stats = series?.stats.utilization
-  const hot = gpu.temperature_c >= 80
+  const hot = (gpu.temperature_c ?? 0) >= 80
+  const name = gpu.name ?? `${(gpu.accelerator ?? 'cuda').toUpperCase()} ${gpu.index}`
   return <div className="gpu-card">
     <div className="gpu-card-head">
-      <strong>GPU {gpu.index}</strong>
+      <strong>{name}</strong>
       {owner
         ? <button type="button" className="gpu-owner" style={{ borderColor: owner.color, color: owner.color }} title={l(`Focus ${owner.name}`, `聚焦 ${owner.name}`)} onClick={() => onSelect?.(owner.id)}>{owner.name}</button>
         : <span className="gpu-owner idle" title={l('No active run owns this GPU', '没有活跃运行占用此 GPU')}>{l('unassigned', '未分配')}</span>}
-      <span className={`gpu-chips ${hot ? 'hot' : ''}`}>{Math.round(gpu.temperature_c)}°C · {Math.round(gpu.power_w)}W</span>
+      <span className={`gpu-chips ${hot ? 'hot' : ''}`}>{gpu.temperature_c === undefined ? '—' : `${Math.round(gpu.temperature_c)}°C`} · {gpu.power_w === undefined ? '—' : `${Math.round(gpu.power_w)}W`}</span>
     </div>
-    <div className="gpu-meter-row"><span className="meter-key">UTIL</span><BlockMeter fraction={gpu.utilization / 100} segments={segments} tone="util" /><b>{Math.round(gpu.utilization)}%</b></div>
-    <div className="gpu-meter-row"><span className="meter-key">VRAM</span><BlockMeter fraction={memoryFraction} segments={segments} tone="vram" /><b>{(gpu.memory_used_mib / 1024).toFixed(1)}/{(gpu.memory_total_mib / 1024).toFixed(1)}G</b></div>
+    <div className="gpu-meter-row"><span className="meter-key">UTIL</span><BlockMeter fraction={(gpu.utilization ?? 0) / 100} segments={segments} tone="util" /><b>{gpu.utilization === undefined ? '—' : `${Math.round(gpu.utilization)}%`}</b></div>
+    <div className="gpu-meter-row"><span className="meter-key">VRAM</span><BlockMeter fraction={memoryFraction} segments={segments} tone="vram" /><b>{gpu.memory_used_mib === undefined ? '—' : `${(gpu.memory_used_mib / 1024).toFixed(1)}/${gpu.memory_total_mib === undefined ? '—' : (gpu.memory_total_mib / 1024).toFixed(1)}G`}</b></div>
     <div className="gpu-history">
-      <svg viewBox="0 0 100 24" preserveAspectRatio="none" aria-label={l(`GPU ${gpu.index} utilization history`, `GPU ${gpu.index} 利用率历史`)}>
+      <svg viewBox="0 0 100 24" preserveAspectRatio="none" aria-label={l(`${name} utilization history`, `${name} 利用率历史`)}>
         {values.length > 1 && <path d={sparkPath(values, 100, 24)} fill="none" stroke="currentColor" stroke-width="1.2" />}
       </svg>
       <span className="gpu-stats">{stats ? l(`min ${Math.round(stats.min)} · avg ${Math.round(stats.avg)} · max ${Math.round(stats.max)}`, `最小 ${Math.round(stats.min)} · 平均 ${Math.round(stats.avg)} · 最大 ${Math.round(stats.max)}`) : l('collecting…', '采集中…')}</span>
@@ -100,7 +101,7 @@ export function GpuTelemetry({ gpus, owners, onSelect }: { gpus: LiveGpu[]; owne
       {GPU_WINDOWS.map((item) => <button key={item.id} type="button" aria-pressed={historyWindow === item.id} onClick={() => setHistoryWindow(item.id)}>{item.id}</button>)}
     </div>
     {gpus.length ? <div className={`gpu-grid ${gpuLayoutClass(gpus.length)}`}>
-      {gpus.map((gpu) => <GpuCard key={gpu.index} gpu={gpu} compact={compact} owner={owners?.[gpu.index]} onSelect={onSelect} series={history?.gpus.find((item) => item.index === gpu.index)} />)}
-    </div> : <div className="console-empty">{l('no NVIDIA sample', '暂无 NVIDIA 采样')}</div>}
+       {gpus.map((gpu) => <GpuCard key={`${gpu.accelerator ?? 'cuda'}:${gpu.index}`} gpu={gpu} compact={compact} owner={owners?.[gpu.index]} onSelect={onSelect} series={history?.gpus.find((item) => item.index === gpu.index && (item.accelerator ?? 'cuda') === (gpu.accelerator ?? 'cuda'))} />)}
+     </div> : <div className="console-empty">{l('no accelerator sample', '暂无加速器采样')}</div>}
   </section>
 }

@@ -38,7 +38,9 @@ func (s *Server) handleScript(w http.ResponseWriter, r *http.Request, launch boo
 		Overrides     map[string]any `json:"overrides"`
 		YAMLOverrides map[string]any `json:"yaml_overrides"`
 		YAMLDigest    string         `json:"yaml_sha256"`
+		Accelerator   string         `json:"accelerator"`
 		Devices       []int          `json:"devices"`
+		ScriptArgs    []string       `json:"script_args"`
 	}
 	bad := func(msg string) { writeError(w, 400, "invalid_script", msg) }
 	if launch && (r.Header.Get("X-XDL-Script") != "run" || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json")) {
@@ -72,6 +74,12 @@ func (s *Server) handleScript(w http.ResponseWriter, r *http.Request, launch boo
 	if (launch || input.Digest != "") && input.Digest != file.SHA256 {
 		writeError(w, 409, "script_changed", "脚本已改变, 请重新解析")
 		return
+	}
+	for _, arg := range input.ScriptArgs {
+		if strings.ContainsRune(arg, '\x00') {
+			bad("脚本参数不能包含 NUL 字符")
+			return
+		}
 	}
 	req := map[string]any{"action": "inspect_script", "source": file.Text, "overrides": input.Overrides}
 	var result struct {
@@ -124,7 +132,7 @@ func (s *Server) handleScript(w http.ResponseWriter, r *http.Request, launch boo
 		writeError(w, 409, "config_changed", "配置已改变, 请重新解析")
 		return
 	}
-	run, err := s.manager.SubmitScript(ctx, queue.ScriptRequest{ProjectID: scope.ProjectID, ExperimentID: scope.ExperimentID, Path: file.Path, Source: file.Text, Digest: file.SHA256, Epochs: result.Epochs, Devices: input.Devices, Overrides: input.Overrides, YAMLSource: yamlSource, YAMLDigest: yamlHash, YAMLOverrides: input.YAMLOverrides})
+	run, err := s.manager.SubmitScript(ctx, queue.ScriptRequest{ProjectID: scope.ProjectID, ExperimentID: scope.ExperimentID, Path: file.Path, Source: file.Text, Digest: file.SHA256, Epochs: result.Epochs, Accelerator: input.Accelerator, Devices: input.Devices, Overrides: input.Overrides, YAMLSource: yamlSource, YAMLDigest: yamlHash, YAMLOverrides: input.YAMLOverrides, ScriptArgs: input.ScriptArgs})
 	if err != nil {
 		bad(err.Error())
 		return

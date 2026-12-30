@@ -152,7 +152,7 @@ export function ComparePanel({ runs, colors, theme, onExit, onOpenWorkspace, pro
         const valAcc = snapshot?.validation?.val_accuracy?.best
         return <tr key={run.id}>
           <td><i style={{ background: colors[run.id] }} />{runName(run)}</td>
-          <td>{devicesLabel(run.devices)}</td>
+          <td>{devicesLabel(run.devices, run.config?.accelerator)}</td>
           <td>{run.last_step.toLocaleString()}</td>
           <td>{formatDuration(run.started_at, run.finished_at)}</td>
           <td>{loss == null ? '—' : loss.toFixed(3)}</td>

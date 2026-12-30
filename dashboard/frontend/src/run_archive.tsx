@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'preact/hooks'
 import { ChevronRight, CircleAlert, RotateCcw } from 'lucide-preact'
-import { formatDuration, Run } from './api'
+import { formatDuration, Run, type RunHistoryFilter } from './api'
 import { statusLabel, useI18n, type Language } from './i18n'
+import { RunHistoryControls, type useRunHistory } from './run_history'
 import './peer_records.css'
 
 export type ArchiveSortKey = 'submitted' | 'updated' | 'step' | 'name' | 'status'
@@ -21,9 +22,11 @@ export function RunSourceBadge({ run }: { run: Run }) {
 }
 
 /** 设备集语义: 无卡是 cpu, 单卡/多卡显式写 GPU 索引, 避免把 GPU 0 读成 0 张卡. */
-export function devicesLabel(devices: number[] | undefined): string {
+export function devicesLabel(devices: number[] | undefined, accelerator?: string): string {
   const list = devices ?? []
-  return list.length ? `GPU ${list.join(', ')}` : 'cpu'
+  if (accelerator === 'auto') return 'auto'
+  if (!list.length) return accelerator === 'xpu' ? 'xpu' : 'cpu'
+  return `${accelerator === 'xpu' ? 'XPU' : 'GPU'} ${list.join(', ')}`
 }
 
 /** Archive 单行结果摘要: 失败给错误信息, 成功给 checkpoint 或 completed. */
@@ -72,19 +75,21 @@ const COLUMNS: { key: ArchiveSortKey; label: string }[] = [
   { key: 'updated', label: 'DURATION' },
 ]
 
-export function RunArchive({ runs, onOpen, onRerun, rerunning }: {
+export function RunArchive({ runs, onOpen, onRerun, rerunning, history, onFilterHistory }: {
   runs: Run[]
   onOpen: (id: string) => void
   onRerun?: (id: string) => void
   rerunning?: string
+  history?: ReturnType<typeof useRunHistory>
+  onFilterHistory?: (filter: RunHistoryFilter) => void
 }) {
   const { l, language } = useI18n()
   const [status, setStatus] = useState('all')
   const [template, setTemplate] = useState('all')
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<ArchiveSort>({ key: 'submitted', dir: -1 })
-  const statuses = useMemo(() => [...new Set(runs.map((run) => run.status))].sort(), [runs])
-  const templates = useMemo(() => [...new Set(runs.map((run) => run.template_id))].sort(), [runs])
+  const statuses = [...new Set([...runs.map((run) => run.status), ...(status === 'all' ? [] : [status])])].sort()
+  const templates = [...new Set([...runs.map((run) => run.template_id), ...(template === 'all' ? [] : [template])])].sort()
   const visible = useMemo(() => sortRuns(filterRuns(runs, status, template, query), sort), [runs, status, template, query, sort])
   const toggleSort = (key: ArchiveSortKey) => setSort((current) => current.key === key ? { key, dir: current.dir === 1 ? -1 : 1 } : { key, dir: key === 'name' || key === 'status' ? 1 : -1 })
   const columnLabel = (key: ArchiveSortKey): string => {
@@ -101,10 +106,22 @@ export function RunArchive({ runs, onOpen, onRerun, rerunning }: {
 
   return <section className="archive-view" aria-label="Run archive">
     <div className="archive-filters">
-      <label className="field"><span>{l('Status', '状态')}</span><select value={status} onChange={(event) => setStatus((event.target as HTMLSelectElement).value)}><option value="all">{l('all', '全部')}</option>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, language)}</option>)}</select></label>
-      <label className="field"><span>{l('Template', '模板')}</span><select value={template} onChange={(event) => setTemplate((event.target as HTMLSelectElement).value)}><option value="all">{l('all', '全部')}</option>{templates.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
-      <label className="field grow"><span>{l('Search', '搜索')}</span><input value={query} onInput={(event) => setQuery((event.target as HTMLInputElement).value)} placeholder={l('run name or id', '运行名称或 ID')} /></label>
-      <span className="archive-count">{l(`${visible.length} / ${runs.length} runs`, `${visible.length} / ${runs.length} 条运行`)}</span>
+      <label className="field"><span>{l('Status', '状态')}</span><select value={status} onChange={(event) => {
+        const next = event.currentTarget.value
+        setStatus(next)
+        onFilterHistory?.({ query, status: next, template })
+      }}><option value="all">{l('all', '全部')}</option>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, language)}</option>)}</select></label>
+      <label className="field"><span>{l('Template', '模板')}</span><select value={template} onChange={(event) => {
+        const next = event.currentTarget.value
+        setTemplate(next)
+        onFilterHistory?.({ query, status, template: next })
+      }}><option value="all">{l('all', '全部')}</option>{templates.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+      <label className="field grow"><span>{l('Search', '搜索')}</span><input value={query} onInput={(event) => {
+        const next = event.currentTarget.value
+        setQuery(next)
+        onFilterHistory?.({ query: next, status, template })
+      }} placeholder={l('run name or id', '运行名称或 ID')} /></label>
+      <span className="archive-count">{l(`${visible.length} shown · sort applies to loaded rows`, `显示 ${visible.length} 条 · 仅对已加载记录排序`)}</span>
     </div>
     <div className="archive-table-wrap">
     <table className="archive-table">
@@ -120,16 +137,17 @@ export function RunArchive({ runs, onOpen, onRerun, rerunning }: {
         return <tr key={run.id}>
           <td><span className={`status-marker ${run.status}`} />{statusLabel(run.status, language)}</td>
            <td className="archive-name"><strong>{runLabel(run)} <RunSourceBadge run={run} /></strong>{run.parent_run_id ? <small>{run.config?.rerun_from_run_id ? l(' · rerun', ' · 重跑') : l(' · resume', ' · 续训')} {recordIdLabel(run.parent_run_id).slice(0, 6)}</small> : null}<small className="archive-id">{recordIdLabel(run.id).slice(0, 12)}</small></td>
-          <td className="archive-result"><span className={`archive-result-text ${failedWithReason ? 'is-error' : ''}`} title={run.error_message ?? run.checkpoint_path ?? outcome}>{failedWithReason && <CircleAlert size={12} aria-hidden="true" />}<span>{outcome}</span></span></td>
           <td><span className="archive-progress"><span className="bar"><i style={{ width: `${progress}%` }} /></span><small>{run.last_step.toLocaleString()}{total > 0 ? `/${total.toLocaleString()}` : ''}{l(` · ep ${run.last_epoch}`, ` · 第 ${run.last_epoch} 轮`)}</small></span></td>
           <td>{new Date(run.submitted_at).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
-          <td>{formatDuration(run.started_at, run.finished_at)}</td>
-          <td>{devicesLabel(run.devices)}</td>
+           <td>{formatDuration(run.started_at, run.finished_at)}</td>
+           <td className="archive-result"><span className={`archive-result-text ${failedWithReason ? 'is-error' : ''}`} title={run.error_message ?? run.checkpoint_path ?? outcome}>{failedWithReason && <CircleAlert size={12} aria-hidden="true" />}<span>{outcome}</span></span></td>
+          <td>{devicesLabel(run.devices, run.config?.accelerator)}</td>
            <td>{run.source ? <span className="muted">{l('Read only', '只读')}</span> : <><button type="button" className="button subtle" aria-label={l(`Open ${runLabel(run)}`, `打开 ${runLabel(run)}`)} onClick={() => onOpen(run.id)}><ChevronRight size={13} /> {l('Open', '打开')}</button>{run.workflow_id && run.finished_at && onRerun && <button type="button" className="button subtle" disabled={Boolean(rerunning)} aria-label={l(`Rerun ${runLabel(run)}`, `重跑 ${runLabel(run)}`)} onClick={() => onRerun(run.id)}><RotateCcw size={13} /> {rerunning === run.id ? l('Rerunning…', '重跑中…') : l('Rerun', '重跑')}</button>}</>}</td>
         </tr>
       })}</tbody>
     </table>
     </div>
-    {!visible.length && <div className="console-empty">{l('no runs match the filters', '没有符合筛选条件的运行')}</div>}
+    {!visible.length && !history?.loading && !history?.failed && <div className="console-empty">{l('no runs match the filters', '没有符合筛选条件的运行')}</div>}
+    {history && <RunHistoryControls history={history} />}
   </section>
 }

@@ -39,9 +39,9 @@ type CompilerConfig struct {
 type CompilerChecker struct {
 	cfg             CompilerConfig
 	metadataMu      sync.Mutex
-	metadata        json.RawMessage
-	metadataErr     error
-	retryMetadataAt time.Time
+	metadata        map[string]json.RawMessage
+	metadataErr     map[string]error
+	retryMetadataAt map[string]time.Time
 }
 
 // NewCompilerChecker 构造一个 Python compiler 预检器.
@@ -52,7 +52,10 @@ func NewCompilerChecker(cfg CompilerConfig) *CompilerChecker {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 60 * time.Second
 	}
-	return &CompilerChecker{cfg: cfg}
+	return &CompilerChecker{
+		cfg: cfg, metadata: map[string]json.RawMessage{},
+		metadataErr: map[string]error{}, retryMetadataAt: map[string]time.Time{},
+	}
 }
 
 type compileRequest struct {
@@ -82,12 +85,21 @@ type compileResponse struct {
 //
 // 子进程不可用或超时都会返回 compiler_unavailable 错误问题, 而不是静默放行.
 func (c *CompilerChecker) Validate(ctx context.Context, snapshot []byte) ([]Issue, error) {
+	return c.ValidateForProject(ctx, c.cfg.ProjectRoot, snapshot)
+}
+
+// ValidateForProject 按项目根调用 Python compiler 校验快照, 让项目声明的
+// python_paths 与 bootstrap_imports 参与自定义组件注册.
+func (c *CompilerChecker) ValidateForProject(ctx context.Context, projectRoot string, snapshot []byte) ([]Issue, error) {
+	if strings.TrimSpace(projectRoot) == "" {
+		projectRoot = c.cfg.ProjectRoot
+	}
 	response, err := c.call(ctx, compileRequest{
 		Action:   "validate",
 		Snapshot: json.RawMessage(snapshot),
 		Options: compileOptions{
 			DataRoot:      c.cfg.DataRoot,
-			ProjectRoot:   c.cfg.ProjectRoot,
+			ProjectRoot:   projectRoot,
 			CheckRegistry: true,
 			CatalogPath:   c.cfg.CatalogPath,
 		},
@@ -110,30 +122,39 @@ func (c *CompilerChecker) Validate(ctx context.Context, snapshot []byte) ([]Issu
 
 // DescribeComponents caches metadata for the lifetime of the Dashboard process.
 func (c *CompilerChecker) DescribeComponents(ctx context.Context) (json.RawMessage, error) {
+	return c.DescribeComponentsForProject(ctx, c.cfg.ProjectRoot)
+}
+
+// DescribeComponentsForProject 按项目根缓存组件元信息. 不同项目可声明不同的
+// bootstrap_imports, 因此缓存不能跨项目共享.
+func (c *CompilerChecker) DescribeComponentsForProject(ctx context.Context, projectRoot string) (json.RawMessage, error) {
+	if strings.TrimSpace(projectRoot) == "" {
+		projectRoot = c.cfg.ProjectRoot
+	}
 	c.metadataMu.Lock()
 	defer c.metadataMu.Unlock()
-	if c.metadata != nil || time.Now().Before(c.retryMetadataAt) {
-		return c.metadata, c.metadataErr
+	if c.metadata[projectRoot] != nil || time.Now().Before(c.retryMetadataAt[projectRoot]) {
+		return c.metadata[projectRoot], c.metadataErr[projectRoot]
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	response, err := c.call(ctx, compileRequest{
 		Action:  "describe_components",
-		Options: compileOptions{CatalogPath: c.cfg.CatalogPath},
+		Options: compileOptions{CatalogPath: c.cfg.CatalogPath, ProjectRoot: projectRoot},
 	})
 	if err == nil && (!response.OK || len(response.Components) == 0 || response.Action != "describe_components" || response.Components[0] != '[') {
 		err = errors.New("workflow compiler did not return component metadata")
 	}
 	if err != nil {
 		if ctx.Err() == nil {
-			c.retryMetadataAt = time.Now().Add(10 * time.Second)
-			c.metadataErr = err
+			c.retryMetadataAt[projectRoot] = time.Now().Add(10 * time.Second)
+			c.metadataErr[projectRoot] = err
 		}
 		return nil, err
 	}
-	c.metadata, c.metadataErr = response.Components, nil
-	return c.metadata, nil
+	c.metadata[projectRoot], c.metadataErr[projectRoot] = response.Components, nil
+	return c.metadata[projectRoot], nil
 }
 
 func (c *CompilerChecker) call(ctx context.Context, request compileRequest) (compileResponse, error) {

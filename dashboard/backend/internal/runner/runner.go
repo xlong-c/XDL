@@ -18,6 +18,7 @@ import (
 	"github.com/xlong-c/xdl-dashboard/internal/alerts"
 	"github.com/xlong-c/xdl-dashboard/internal/config"
 	"github.com/xlong-c/xdl-dashboard/internal/events"
+	"github.com/xlong-c/xdl-dashboard/internal/projects"
 	"github.com/xlong-c/xdl-dashboard/internal/runartifact"
 	"github.com/xlong-c/xdl-dashboard/internal/store"
 )
@@ -211,18 +212,24 @@ func (r *Runner) buildCommand(run store.Run) (*exec.Cmd, error) {
 	if projectRoot != r.cfg.ProjectRoot {
 		pythonPath = prependPythonPath(projectRoot, pythonPath)
 	}
+	runtime, err := projects.ResolveRuntime(projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	// 项目声明的 python_paths 排在项目根与安装根之前, 让外部组件包优先于同名占位.
+	for i := len(runtime.PythonPaths) - 1; i >= 0; i-- {
+		pythonPath = prependPythonPath(runtime.PythonPaths[i], pythonPath)
+	}
 	cmd.Dir = projectRoot
 	cmd.Env = append(os.Environ(),
 		"XDL_DASHBOARD_MANIFEST="+run.ManifestPath,
 		"PYTHONPATH="+pythonPath,
 	)
-	if len(run.Devices) > 0 {
-		values := make([]string, len(run.Devices))
-		for i, device := range run.Devices {
-			values[i] = strconv.Itoa(device)
-		}
-		cmd.Env = append(cmd.Env, "CUDA_VISIBLE_DEVICES="+strings.Join(values, ","))
+	deviceEnv, err := deviceEnvironment(run)
+	if err != nil {
+		return nil, err
 	}
+	cmd.Env = append(cmd.Env, deviceEnv...)
 	return cmd, nil
 }
 

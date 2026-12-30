@@ -58,12 +58,17 @@ func (s *Server) handleImportWorkflow(writer http.ResponseWriter, request *http.
 		return
 	}
 	format := strings.ToLower(strings.TrimSpace(input.SourceFormat))
+	projectRoot := ""
+	if project, projectErr := s.database.GetProject(request.Context(), scope.ProjectID); projectErr == nil {
+		projectRoot = project.ProjectRoot
+	}
 	workerRequest := map[string]any{
 		"action":        "import",
 		"source_format": format,
 		"options": map[string]any{
 			"catalog_path": s.cfg.WorkflowCatalog,
 			"data_root":    s.cfg.DataRoot,
+			"project_root": projectRoot,
 		},
 	}
 	switch format {
@@ -230,13 +235,17 @@ func (s *Server) handleYAMLExport(writer http.ResponseWriter, request *http.Requ
 		})
 		return
 	}
+	projectRoot := s.cfg.ProjectRoot
+	if project, projectErr := s.database.GetProject(request.Context(), item.ProjectID); projectErr == nil && project.ProjectRoot != "" {
+		projectRoot = project.ProjectRoot
+	}
 	raw, err := s.workerCall(request.Context(), map[string]any{
 		"action":   "compile",
 		"snapshot": json.RawMessage(item.SnapshotJSON),
 		"options": map[string]any{
 			"catalog_path": s.cfg.WorkflowCatalog,
 			"data_root":    s.cfg.DataRoot,
-			"project_root": s.cfg.ProjectRoot,
+			"project_root": projectRoot,
 		},
 	})
 	if err != nil {
@@ -298,6 +307,7 @@ func (s *Server) handleAnalyzeScript(writer http.ResponseWriter, request *http.R
 		"path":   absolute,
 		"options": map[string]any{
 			"catalog_path": s.cfg.WorkflowCatalog,
+			"project_root": project.ProjectRoot,
 		},
 	}
 	if input.Source != "" {

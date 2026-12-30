@@ -21,6 +21,7 @@ from .workflow_export import ExportOptions, export_workflow
 from .workflow_import import import_workflow
 from .workflow_model import COMPILER_VERSION, payload_for_exception
 from .script_analysis import analyze_script
+from .project_env import apply_project_environment
 
 VALID_ACTIONS = (
     "validate",
@@ -58,6 +59,13 @@ def handle_request(request: Mapping[str, Any]) -> Dict[str, Any]:
         return payload_for_exception(
             ValueError("options 必须是 JSON 对象"), action=str(action)
         )
+    project_root = _optional_text(raw_options.get("project_root"))
+    if project_root is None:
+        export_options = request.get("export_options")
+        if isinstance(export_options, Mapping):
+            project_root = _optional_text(export_options.get("project_root"))
+    if project_root is not None:
+        apply_project_environment(project_root)
     if action == "validate_template":
         from omegaconf.errors import OmegaConfBaseException
         from yaml import YAMLError

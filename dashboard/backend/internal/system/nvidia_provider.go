@@ -100,6 +100,7 @@ func parseGPUFields(fields []string) (map[string]any, error) {
 	}
 	return map[string]any{
 		"index":            index,
+		"accelerator":      "cuda",
 		"utilization":      values[0],
 		"memory_used_mib":  values[1],
 		"memory_total_mib": values[2],

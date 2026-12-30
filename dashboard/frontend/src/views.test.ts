@@ -43,6 +43,8 @@ describe('devicesLabel', () => {
     expect(devicesLabel([])).toBe('cpu')
     expect(devicesLabel([0])).toBe('GPU 0')
     expect(devicesLabel([0, 2])).toBe('GPU 0, 2')
+    expect(devicesLabel([0], 'xpu')).toBe('XPU 0')
+    expect(devicesLabel([], 'auto')).toBe('auto')
   })
 })
 

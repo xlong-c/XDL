@@ -108,6 +108,7 @@ function Entry({ project, experiment, path, runs, gpus, onRun }: Props & { path:
   const [busy, setBusy] = useState(false)
   const [tab, setTab] = useState('训练流程')
   const [line, setLine] = useState(0)
+  const [accelerator, setAccelerator] = useState<'cpu' | 'cuda' | 'xpu' | 'auto'>('cpu')
   const [device, setDevice] = useState('')
   const [edits, setEdits] = useState<Record<string, string>>({})
   const [confirming, setConfirming] = useState(false)
@@ -141,7 +142,7 @@ function Entry({ project, experiment, path, runs, gpus, onRun }: Props & { path:
   const value = (field: ScriptField) => edits[field.id] ?? String(field.value)
   const overrides = (yaml: boolean) => Object.fromEntries(changed.filter((field) => (field.line === undefined) === yaml).map((field) => [field.id, field.kind === 'bool' ? value(field) === 'true' : field.kind === 'str' ? value(field) : Number(value(field))]))
   const trainerDevice = fields.find((field) => field.name === 'Trainer.device')
-  const mismatch = trainerDevice && (value(trainerDevice) === 'cuda') !== Boolean(device)
+  const mismatch = trainerDevice && value(trainerDevice) !== accelerator
   const reason = !a.runnable ? l('A recognizable Trainer.fit call is required.', '需要一个可识别的 Trainer.fit 调用。')
     : !data.trusted ? l('Read-only · this entry is outside the service script_roots.', '只读 · 此入口不在服务端 script_roots 可信目录中。')
       : invalid ? l(`Check the numeric value of ${invalid.name}.`, `请检查 ${invalid.name} 的数值。`)
@@ -150,7 +151,7 @@ function Entry({ project, experiment, path, runs, gpus, onRun }: Props & { path:
     if (reason || busy) return
     setBusy(true); setError('')
     try {
-      const result = await api.runScript(project.id, experiment?.id, { path, sha256: data.sha256, yaml_sha256: data.yaml_sha256, overrides: overrides(false), yaml_overrides: overrides(true), devices: device ? [Number(device)] : [] })
+      const result = await api.runScript(project.id, experiment?.id, { path, sha256: data.sha256, yaml_sha256: data.yaml_sha256, overrides: overrides(false), yaml_overrides: overrides(true), accelerator, devices: device ? [Number(device)] : [] })
       onRun(result.id)
     } catch (reason) { setError(message(reason)); setConfirming(false) } finally { setBusy(false) }
   }
@@ -164,7 +165,7 @@ function Entry({ project, experiment, path, runs, gpus, onRun }: Props & { path:
   }
   return <>
     <header className="si-heading"><div><div className="eyebrow">{l(`STATIC ANALYSIS · ${data.sha256.slice(0, 8)}`, `静态分析 · ${data.sha256.slice(0, 8)}`)}</div><h2>{a.models.join(' / ') || path.split('/').pop()}</h2></div>
-      <div className="si-actions"><select aria-label={l('Runtime device', '运行设备')} disabled={busy} value={device} onChange={(event) => { setDevice(event.currentTarget.value); setConfirming(false) }}><option value="">CPU</option>{gpus.map((gpu) => <option key={gpu.index} value={gpu.index}>GPU {gpu.index}</option>)}</select>
+      <div className="si-actions"><select aria-label={l('Accelerator', '加速器')} disabled={busy} value={accelerator} onChange={(event) => { setAccelerator(event.currentTarget.value as 'cpu' | 'cuda' | 'xpu' | 'auto'); setDevice(''); setConfirming(false) }}><option value="cpu">CPU</option><option value="cuda">NVIDIA CUDA</option><option value="xpu">Intel XPU</option><option value="auto">{l('Automatic', '自动选择')}</option></select><select aria-label={l('Runtime device', '运行设备')} disabled={busy || accelerator === 'cpu' || accelerator === 'auto'} value={device} onChange={(event) => { setDevice(event.currentTarget.value); setConfirming(false) }}><option value="">{l('Choose device', '选择设备')}</option>{gpus.filter((gpu) => (gpu.accelerator ?? 'cuda') === accelerator).map((gpu) => <option key={`${gpu.accelerator ?? 'cuda'}:${gpu.index}`} value={gpu.index}>{gpu.name ?? `${accelerator.toUpperCase()} ${gpu.index}`}</option>)}</select>
         <button className="button primary" disabled={!!reason || busy} onClick={() => setConfirming(true)}><Play size={14} /> {l('Start training', '启动训练')}</button></div>
     </header>
     {reason && <p>{reason}</p>}

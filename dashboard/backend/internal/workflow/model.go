@@ -112,9 +112,10 @@ type Edge struct {
 
 // Settings 是排队与运行默认值.
 type Settings struct {
-	Launcher string         `json:"launcher,omitempty"`
-	Devices  []int          `json:"devices,omitempty"`
-	Runtime  map[string]any `json:"runtime,omitempty"`
+	Launcher    string         `json:"launcher,omitempty"`
+	Accelerator string         `json:"accelerator,omitempty"`
+	Devices     []int          `json:"devices,omitempty"`
+	Runtime     map[string]any `json:"runtime,omitempty"`
 }
 
 type StepGraph struct {

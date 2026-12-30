@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,5 +66,65 @@ func TestUnreliableBatchedReliableImmediate(t *testing.T) {
 		case <-timeout:
 			t.Fatalf("sse events missing: %d/101", received)
 		}
+	}
+}
+
+func TestBuildCommandInjectsDeclaredPythonPaths(t *testing.T) {
+	root := t.TempDir()
+	projectRoot := filepath.Join(root, "project")
+	descriptor := "version: 1\nproject_id: p\nname: P\npython_paths:\n  - src\n  - lib\nbootstrap_imports:\n  - mypkg.bootstrap\n"
+	if err := os.MkdirAll(projectRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectRoot, "xdl.project.yaml"), []byte(descriptor), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PYTHONPATH", "")
+	r := New(config.Default(), nil, nil)
+	r.cfg.ProjectRoot = root
+	r.cfg.PythonExecutable = os.Args[0]
+	cmd, err := r.buildCommand(store.Run{
+		ManifestPath: filepath.Join(root, "manifest.json"),
+		Launcher:     "none",
+		ConfigJSON:   map[string]any{"project_root": projectRoot},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{
+		filepath.Join(projectRoot, "src"),
+		filepath.Join(projectRoot, "lib"),
+		projectRoot,
+		root,
+	}, string(os.PathListSeparator))
+	got := ""
+	for _, entry := range cmd.Env {
+		if strings.HasPrefix(entry, "PYTHONPATH=") {
+			got = strings.TrimPrefix(entry, "PYTHONPATH=")
+		}
+	}
+	if got != want {
+		t.Fatalf("PYTHONPATH = %q, want %q", got, want)
+	}
+}
+
+func TestBuildCommandRejectsInvalidDeclaredPythonPaths(t *testing.T) {
+	root := t.TempDir()
+	projectRoot := filepath.Join(root, "project")
+	if err := os.MkdirAll(projectRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	descriptor := "python_paths:\n  - ../outside\n"
+	if err := os.WriteFile(filepath.Join(projectRoot, "xdl.project.yaml"), []byte(descriptor), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := New(config.Default(), nil, nil)
+	r.cfg.ProjectRoot = root
+	r.cfg.PythonExecutable = os.Args[0]
+	if _, err := r.buildCommand(store.Run{
+		Launcher:   "none",
+		ConfigJSON: map[string]any{"project_root": projectRoot},
+	}); err == nil {
+		t.Fatal("expected invalid python_paths to fail")
 	}
 }

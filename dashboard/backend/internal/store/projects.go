@@ -314,6 +314,30 @@ func (s *Store) ExperimentRuns(ctx context.Context, projectID, experimentID stri
 }
 
 func (s *Store) listProjectRuns(ctx context.Context, projectID, experimentID string, limit int) ([]Run, error) {
+	return s.queryProjectRuns(ctx, projectID, experimentID, RunHistoryFilter{}, limit)
+}
+
+type RunHistoryFilter struct {
+	Query, Status, Template string
+	BeforeTime, BeforeID    string
+}
+
+// RunHistoryPage reads a bounded page in descending submission order.
+func (s *Store) RunHistoryPage(ctx context.Context, projectID, experimentID string, filter RunHistoryFilter, limit int) ([]Run, bool, error) {
+	if limit < 1 || limit > 100 {
+		return nil, false, fmt.Errorf("history page size must be between 1 and 100")
+	}
+	runs, err := s.queryProjectRuns(ctx, projectID, experimentID, filter, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(runs) > limit {
+		return runs[:limit], true, nil
+	}
+	return runs, false, nil
+}
+
+func (s *Store) queryProjectRuns(ctx context.Context, projectID, experimentID string, filter RunHistoryFilter, limit int) ([]Run, error) {
 	query := `SELECT
 		id, COALESCE(parent_run_id, ''), template_id, status, submitted_at,
 		updated_at, started_at, finished_at, config_json, config_path,
@@ -327,6 +351,22 @@ func (s *Store) listProjectRuns(ctx context.Context, projectID, experimentID str
 	if experimentID != "" {
 		query += ` AND experiment_id = ?`
 		args = append(args, experimentID)
+	}
+	if filter.Query != "" {
+		query += ` AND (instr(lower(id), lower(?)) > 0 OR instr(lower(COALESCE(json_extract(config_json, '$.name'), json_extract(config_json, '$.workflow_name'), template_id)), lower(?)) > 0)`
+		args = append(args, filter.Query, filter.Query)
+	}
+	if filter.Status != "" {
+		query += ` AND status = ?`
+		args = append(args, filter.Status)
+	}
+	if filter.Template != "" {
+		query += ` AND template_id = ?`
+		args = append(args, filter.Template)
+	}
+	if filter.BeforeTime != "" {
+		query += ` AND (submitted_at, id) < (?, ?)`
+		args = append(args, filter.BeforeTime, filter.BeforeID)
 	}
 	query += ` ORDER BY submitted_at DESC, id DESC`
 	if limit > 0 {

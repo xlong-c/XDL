@@ -30,6 +30,11 @@ func (s *Server) handleWorkflowCatalog(writer http.ResponseWriter) {
 
 func (s *Server) handleWorkflowComponents(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Cache-Control", "no-store")
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
 	provider, ok := s.checker.(interface {
 		DescribeComponents(context.Context) (json.RawMessage, error)
 	})
@@ -37,7 +42,18 @@ func (s *Server) handleWorkflowComponents(writer http.ResponseWriter, request *h
 		writeError(writer, http.StatusServiceUnavailable, "components_unavailable", "workflow component metadata is unavailable")
 		return
 	}
-	components, err := provider.DescribeComponents(request.Context())
+	var components json.RawMessage
+	if project, projectErr := s.database.GetProject(request.Context(), scope.ProjectID); projectErr == nil {
+		if scoped, scopedOK := s.checker.(interface {
+			DescribeComponentsForProject(context.Context, string) (json.RawMessage, error)
+		}); scopedOK {
+			components, err = scoped.DescribeComponentsForProject(request.Context(), project.ProjectRoot)
+		} else {
+			components, err = provider.DescribeComponents(request.Context())
+		}
+	} else {
+		components, err = provider.DescribeComponents(request.Context())
+	}
 	if err != nil {
 		writeError(writer, http.StatusServiceUnavailable, "components_unavailable", "workflow component metadata is unavailable")
 		return
@@ -99,7 +115,7 @@ func (s *Server) handleCreateWorkflow(writer http.ResponseWriter, request *http.
 		writeError(writer, http.StatusBadRequest, "invalid_workflow", err.Error())
 		return
 	}
-	if semanticIssues := s.semanticIssues(request, canonical); workflow.HasErrors(semanticIssues) {
+	if semanticIssues := s.semanticIssuesForProject(request.Context(), scope.ProjectID, canonical); workflow.HasErrors(semanticIssues) {
 		status := http.StatusBadRequest
 		if hasCompilerUnavailable(semanticIssues) {
 			status = http.StatusServiceUnavailable
@@ -128,6 +144,11 @@ func (s *Server) handleCreateWorkflow(writer http.ResponseWriter, request *http.
 }
 
 func (s *Server) handleValidateWorkflow(writer http.ResponseWriter, request *http.Request) {
+	scope, err := s.requestScope(request)
+	if err != nil {
+		writeScopeError(writer, err)
+		return
+	}
 	var input validateWorkflowRequest
 	if err := decodeJSON(request, &input); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_request", err.Error())
@@ -144,7 +165,7 @@ func (s *Server) handleValidateWorkflow(writer http.ResponseWriter, request *htt
 			writeError(writer, http.StatusBadRequest, "invalid_workflow", err.Error())
 			return
 		}
-		issues = append(issues, s.semanticIssues(request, canonical)...)
+		issues = append(issues, s.semanticIssuesForProject(request.Context(), scope.ProjectID, canonical)...)
 	}
 	response := map[string]any{
 		"valid":  !workflow.HasErrors(issues),
@@ -210,6 +231,17 @@ func (s *Server) handleWorkflowPath(writer http.ResponseWriter, request *http.Re
 //
 // 没有配置 checker 时返回一条阻断问题, 不放行未做语义校验的图.
 func (s *Server) semanticIssues(request *http.Request, canonical []byte) []workflow.Issue {
+	scope, err := s.requestScope(request)
+	if err != nil {
+		return []workflow.Issue{workflow.ErrorIssue(
+			workflow.CodeCompilerUnavailable, "无法解析请求作用域: "+err.Error(), "",
+		)}
+	}
+	return s.semanticIssuesForProject(request.Context(), scope.ProjectID, canonical)
+}
+
+// semanticIssuesForProject 解析项目根, 优先调用按项目的语义预检.
+func (s *Server) semanticIssuesForProject(ctx context.Context, projectID string, canonical []byte) []workflow.Issue {
 	if s.checker == nil {
 		return []workflow.Issue{workflow.ErrorIssue(
 			workflow.CodeCompilerUnavailable,
@@ -217,7 +249,21 @@ func (s *Server) semanticIssues(request *http.Request, canonical []byte) []workf
 			"",
 		)}
 	}
-	issues, err := s.checker.Validate(request.Context(), canonical)
+	projectRoot := ""
+	if project, projectErr := s.database.GetProject(ctx, projectID); projectErr == nil {
+		projectRoot = project.ProjectRoot
+	}
+	var (
+		issues []workflow.Issue
+		err    error
+	)
+	if scoped, ok := s.checker.(interface {
+		ValidateForProject(context.Context, string, []byte) ([]workflow.Issue, error)
+	}); ok && projectRoot != "" {
+		issues, err = scoped.ValidateForProject(ctx, projectRoot, canonical)
+	} else {
+		issues, err = s.checker.Validate(ctx, canonical)
+	}
 	if err != nil {
 		return []workflow.Issue{workflow.ErrorIssue(
 			workflow.CodeCompilerUnavailable,

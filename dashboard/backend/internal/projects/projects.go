@@ -133,11 +133,13 @@ type DirectoryListing struct {
 
 // Descriptor 是写入项目根的便携描述, 不包含本机绝对路径.
 type Descriptor struct {
-	Version     int               `yaml:"version"`
-	ProjectID   string            `yaml:"project_id"`
-	Name        string            `yaml:"name"`
-	Environment string            `yaml:"environment,omitempty"`
-	Paths       map[string]string `yaml:"paths"`
+	Version          int               `yaml:"version"`
+	ProjectID        string            `yaml:"project_id"`
+	Name             string            `yaml:"name"`
+	Environment      string            `yaml:"environment,omitempty"`
+	Paths            map[string]string `yaml:"paths"`
+	PythonPaths      []string          `yaml:"python_paths,omitempty"`
+	BootstrapImports []string          `yaml:"bootstrap_imports,omitempty"`
 }
 
 func (s *Service) NowUTC() time.Time {
@@ -154,14 +156,12 @@ func (s *Service) newProjectID() (string, error) {
 	return s.NewID("proj-")
 }
 
-// AllowedRoots 返回后端可浏览的根. 配置为空时使用 HOME, /mnt 与 /tmp.
+// AllowedRoots 返回后端可浏览的根. 配置为空时使用平台默认候选根:
+// Windows 为本地固定/可移动磁盘根与用户 HOME, 其他平台保持 HOME, /mnt 与 /tmp.
 func (s *Service) AllowedRoots() []string {
 	candidates := append([]string(nil), s.cfg.AllowedRoots...)
 	if len(candidates) == 0 {
-		if home, err := os.UserHomeDir(); err == nil {
-			candidates = append(candidates, home)
-		}
-		candidates = append(candidates, "/mnt", "/tmp")
+		candidates = append(candidates, config.DefaultAllowedRoots()...)
 	}
 	seen := make(map[string]bool)
 	result := make([]string, 0, len(candidates))
@@ -545,6 +545,9 @@ func (s *Service) Open(ctx context.Context, request OpenRequest) (OpenResult, er
 		}
 		if descriptor.ProjectID == "" || descriptor.Version != 1 {
 			return OpenResult{}, fieldError("descriptor_invalid", "project_root", "xdl.project.yaml 缺少 version=1 或 project_id")
+		}
+		if _, err := ValidateRuntimeFields(projectRoot, descriptor.PythonPaths, descriptor.BootstrapImports); err != nil {
+			return OpenResult{}, fieldError("descriptor_invalid", "project_root", "xdl.project.yaml: "+err.Error())
 		}
 		if bound, err := s.store.GetProject(ctx, descriptor.ProjectID); err == nil {
 			if bound.ProjectRoot != projectRoot {

@@ -223,6 +223,17 @@ def inspect_source(
             and isinstance(call.args[0].value, str)
         ):
             configs.append(call.args[0].value)
+        if ast.unparse(call.func) == "setup_from_yaml":
+            config_arg: ast.expr | None = call.args[0] if call.args else None
+            if config_arg is None:
+                config_arg = next(
+                    (kw.value for kw in call.keywords if kw.arg == "config_path"),
+                    None,
+                )
+            if isinstance(config_arg, ast.Constant) and isinstance(
+                config_arg.value, str
+            ):
+                configs.append(config_arg.value)
         for kw in call.keywords:
             if not kw.arg or (
                 func not in ("Trainer", "DataLoader", "fit")

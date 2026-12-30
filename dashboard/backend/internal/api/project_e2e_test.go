@@ -105,7 +105,7 @@ func TestProjectE2E(t *testing.T) {
 				t.Fatalf("unexpected run result: %+v", run)
 			}
 			outputDir := run["output_dir"].(string)
-			for _, name := range []string{"workflow.json", "config.yaml", "summary.json"} {
+			for _, name := range []string{"workflow.json", "config.yaml", "xdl_summary.json"} {
 				if _, err := os.Stat(filepath.Join(outputDir, name)); err != nil {
 					t.Fatalf("%s missing after training: %v", name, err)
 				}

@@ -51,9 +51,10 @@ describe('snapshot serialization', () => {
     const base = starterState(index)
     const snapshot = toSnapshot({
       ...base,
-      settings: { launcher: 'torchrun', devices: [2, 0], runtime: { seed: 7, extra: 'dropped' } },
+      settings: { launcher: 'torchrun', accelerator: 'xpu', devices: [2, 0], runtime: { seed: 7, extra: 'dropped' } },
     }, index)
     expect(snapshot.settings.launcher).toBe('torchrun')
+    expect(snapshot.settings.accelerator).toBe('xpu')
     expect(snapshot.settings.devices).toEqual([0, 2])
     expect(snapshot.settings.runtime).toEqual({ seed: 7 })
   })

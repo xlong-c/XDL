@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict
 
@@ -447,6 +448,40 @@ def test_workflow_without_callbacks_keeps_empty_user_callbacks(
     cpu_workflow["execution_profile"] = profile
     manifest = _worker_manifest(cpu_workflow, tmp_path)
     assert build_setup(manifest, tmp_path / "config.yaml", EventSink()).callbacks == []
+
+
+def test_worker_runs_configured_post_run_evaluation_after_training(
+    cpu_workflow: Dict[str, Any], tmp_path: Path
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    command = [
+        sys.executable,
+        "-c",
+        "import os; from pathlib import Path; "
+        "Path(os.environ['XDL_REPORT_DIR'], 'metrics.json').write_text('{\\\"accuracy\\\": 0.9}')",
+    ]
+    descriptor = {
+        "enabled": True,
+        "command": command,
+        "timeout_seconds": 30,
+    }
+    (project / "xdl.project.yaml").write_text(
+        "post_run_evaluation: " + json.dumps(descriptor), encoding="utf-8"
+    )
+    manifest = _worker_manifest(cpu_workflow, tmp_path)
+    manifest["project_root"] = str(project)
+
+    assert run_worker(manifest, EventSink()) == 0
+
+    report = tmp_path / "reports" / "metrics.json"
+    assert json.loads(report.read_text(encoding="utf-8")) == {"accuracy": 0.9}
+    assert (
+        json.loads((tmp_path / "xdl_summary.json").read_text(encoding="utf-8"))[
+            "status"
+        ]
+        == "succeeded"
+    )
 
 
 @pytest.mark.parametrize("profile", ["schema-v1", "dag-runtime"])

@@ -128,6 +128,10 @@ func Stop(databasePath string, timeout time.Duration) (Identity, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if !running(state.Identity) {
+			// A killed process cannot run the deferred Release, so clear its
+			// identity file here. Otherwise status keeps reporting a stale
+			// instance and a second stop is not idempotent.
+			_ = os.Remove(Path(databasePath))
 			return state.Identity, nil
 		}
 		time.Sleep(50 * time.Millisecond)

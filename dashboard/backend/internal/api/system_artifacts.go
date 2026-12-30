@@ -119,6 +119,9 @@ func (s *Server) handleArtifacts(writer http.ResponseWriter, request *http.Reque
 		if artifact.Kind == "preview" || artifact.Kind == "image" {
 			item.URL = artifactURL(runID, artifact.RelativePath)
 		}
+		if artifact.Kind == "report" && runartifact.ReportFormat(artifact.RelativePath) != "" {
+			item.URL = reportURL(runID, artifact.RelativePath)
+		}
 		result = append(result, item)
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"artifacts": result, "checkpoint_path": run.CheckpointPath,

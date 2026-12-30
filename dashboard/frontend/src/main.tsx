@@ -2,7 +2,7 @@ import { render } from 'preact'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { Activity, Archive, ChevronRight, CircleAlert, CirclePause, CirclePlay, FileText, FolderKanban, FolderOpen, Gauge, GitBranch, GitCompare, Layers3, ListPlus, LoaderCircle, Moon, Pause, Play, Plus, RotateCcw, Save, Settings2, Square, Sun, X } from 'lucide-preact'
 import './styles.css'
-import { api, DashboardEvent, Experiment, formatBytes, formatDuration, Project, Run, subscribe, SystemSnapshot, Template, TemplateField } from './api'
+import { api, DashboardEvent, Experiment, formatBytes, formatDuration, Project, Run, subscribe, SystemSnapshot, Template, TemplateField, type RunHistoryFilter } from './api'
 import { ScriptInspector } from './script_inspector'
 import { WorkflowEditor } from './workflow_editor'
 import { RunMetricsPanel } from './run_metrics_panel'
@@ -15,6 +15,7 @@ import { ACTIVE_STATUSES, COMPARE_LIMIT, RunMatrix } from './run_matrix'
 import { ComparePanel } from './compare_panel'
 import { runColor } from './run_colors'
 import { RunArchive } from './run_archive'
+import { EMPTY_HISTORY_FILTER, mergeRuns, useRunHistory } from './run_history'
 import { runLabel } from './run_archive'
 import { CommandPalette, useCommandShortcut, type DashboardView, type PaletteCommand } from './command_palette'
 import { HostSignals } from './host_signals'
@@ -36,10 +37,8 @@ function storedWorkspaceSelection(projectId: string, runs: Run[]): string[] {
       const parsed: unknown = JSON.parse(raw)
       if (Array.isArray(parsed)) {
         const ids = parsed.filter((id): id is string => typeof id === 'string')
-        // Peer records arrive independently of the local project refresh.
-        const local = new Set(runs.map((run) => run.id))
-        const valid = [...new Set(ids)].filter((id) => local.has(id) || id.startsWith('peer/')).slice(0, WORKSPACE_LIMIT)
-        if (valid.length || ids.length === 0) return valid
+        // Historical and peer records may arrive after the recent-run list.
+        return [...new Set(ids)].slice(0, WORKSPACE_LIMIT)
       }
     } catch {
       // Corrupted or stale storage falls back to a fresh default selection.
@@ -48,7 +47,7 @@ function storedWorkspaceSelection(projectId: string, runs: Run[]): string[] {
   return defaultCompareSelection(runs, WORKSPACE_LIMIT)
 }
 
-function App() {
+export function App() {
   const [language, setLanguage] = useState<Language>(initialLanguage)
   useEffect(() => {
     document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en'
@@ -69,13 +68,12 @@ function Dashboard() {
   const { l, language, setLanguage } = useI18n()
   const [templates, setTemplates] = useState<Template[]>([])
   const [runs, setRuns] = useState<Run[]>([])
+  const [focusedRecord, setFocusedRecord] = useState<Run>()
+  const [retainedCompare, setRetainedCompare] = useState<Run[]>([])
+  const [historyFilter, setHistoryFilter] = useState<{ view: DashboardView; project?: string; value: RunHistoryFilter }>()
   const [peerRuns, setPeerRuns] = useState<Run[]>([])
   const [unavailablePeers, setUnavailablePeers] = useState<string[]>([])
   const [peerRequestFailed, setPeerRequestFailed] = useState(false)
-  const federatedRuns = useMemo(() => {
-    const local = new Set(runs.map((run) => run.id))
-    return [...runs, ...peerRuns.filter((run) => !local.has(run.id))]
-  }, [runs, peerRuns])
   const [selectedId, setSelectedId] = useState<string>('')
   const [resuming, setResuming] = useState(false)
   const resumeRequest = useRef(false)
@@ -128,24 +126,44 @@ function Dashboard() {
   useEffect(() => { applyTheme(theme) }, [theme])
 
   const currentProject = projects.find((project) => project.id === projectId) ?? projects[0]
+  const scopeId = currentProject?.id
+  const history = useRunHistory(scopeId, historyFilter && historyFilter.view === view && historyFilter.project === scopeId ? historyFilter.value : EMPTY_HISTORY_FILTER, view)
+  const archiveRuns = useMemo(() => mergeRuns(runs, history.runs, peerRuns), [runs, history.runs, peerRuns])
+  const compareRecords = useMemo(() => mergeRuns(archiveRuns, retainedCompare), [archiveRuns, retainedCompare])
+  const filterHistory = (value: RunHistoryFilter) => setHistoryFilter({ view, project: scopeId, value })
   const healthAlerts = useHealthAlerts(currentProject?.id)
   const activeProject = useRef(currentProject?.id)
   activeProject.current = currentProject?.id
-  const selectedRun = runs.find((run) => run.id === selectedId) ?? runs[0]
+  const runsRequest = useRef<AbortController>()
+  const [loadedRunsProject, setLoadedRunsProject] = useState('')
+  const selectedRun = selectedId
+    ? runs.find((run) => run.id === selectedId) ?? (focusedRecord?.id === selectedId ? focusedRecord : undefined)
+    : runs[0]
   const selectedTemplate = templates.find((template) => template.id === selectedRun?.template_id)
 
   const refreshRuns = useCallback(async () => {
-    if (!currentProject?.id) return
+    const scope = currentProject?.id
+    if (!scope || scope !== activeProject.current) return
+    runsRequest.current?.abort()
+    const controller = new AbortController()
+    runsRequest.current = controller
+    const isCurrent = () => !controller.signal.aborted && scope === activeProject.current
     try {
-      const response = await api.runs(currentProject.id)
+      const response = await api.runs(scope, undefined, controller.signal)
+      if (!isCurrent()) return
       setRuns(response.runs)
+      setLoadedRunsProject(scope)
       setSelectedId((current) => current || response.runs[0]?.id || '')
-      if (workspaceLoaded.current !== currentProject.id) {
-        workspaceLoaded.current = currentProject.id
-        setWorkspaceIds(storedWorkspaceSelection(currentProject.id, response.runs))
+      if (workspaceLoaded.current !== scope) {
+        workspaceLoaded.current = scope
+        setWorkspaceIds(storedWorkspaceSelection(scope, response.runs))
       }
     } catch (error) {
+      if (!isCurrent()) return
+      setLoadedRunsProject(scope)
       setNotice(error instanceof Error ? error.message : l('Unable to load runs', '无法加载运行记录'))
+    } finally {
+      if (runsRequest.current === controller) runsRequest.current = undefined
     }
   }, [currentProject?.id])
 
@@ -189,21 +207,58 @@ function Dashboard() {
         return response.projects.find((project) => project.default)?.id ?? response.projects[0]?.id ?? ''
       })
     }).catch((error) => setNotice(error instanceof Error ? error.message : l('Unable to load projects', '无法加载项目列表')))
-    const timer = window.setInterval(refreshRuns, 3000)
-    return () => { mounted = false; window.clearInterval(timer) }
-  }, [refreshRuns])
+    return () => { mounted = false }
+  }, [])
 
   useEffect(() => {
     if (!currentProject?.id) return
     window.localStorage.setItem('xdl.current.project', currentProject.id)
     setRuns([])
+    setFocusedRecord(undefined)
+    setRetainedCompare([])
+    setHistoryFilter(undefined)
     setSelectedId('')
     setExperiment(null)
     setCompareIds([])
     setWorkspaceIds([])
     workspaceLoaded.current = ''
     void refreshRuns()
-  }, [currentProject?.id])
+    const timer = window.setInterval(() => {
+      // A slow response must be allowed to finish rather than being cancelled every tick.
+      if (!runsRequest.current) void refreshRuns()
+    }, 3000)
+    return () => {
+      window.clearInterval(timer)
+      runsRequest.current?.abort()
+      runsRequest.current = undefined
+    }
+  }, [currentProject?.id, refreshRuns])
+
+  const needsDetail = Boolean(selectedId && !selectedRun && view === 'overview')
+  useEffect(() => {
+    if (!needsDetail || !scopeId) return
+    const controller = new AbortController()
+    void api.run(selectedId, scopeId, controller.signal).then((run) => {
+      if (!controller.signal.aborted && activeProject.current === scopeId) setFocusedRecord(run)
+    }).catch(() => {
+      if (!controller.signal.aborted && activeProject.current === scopeId) setNotice(l('Unable to find the selected run', '无法找到所选运行'))
+    })
+    return () => controller.abort()
+  }, [needsDetail, selectedId, scopeId])
+
+  useEffect(() => {
+    if (view !== 'compare' || !scopeId) return
+    const controller = new AbortController()
+    const missing = workspaceIds.filter((id) => !id.startsWith('peer/') && !compareRecords.some((run) => run.id === id))
+    for (const id of missing) {
+      void api.run(id, scopeId, controller.signal).then((run) => {
+        if (!controller.signal.aborted && activeProject.current === scopeId) setRetainedCompare((previous) => mergeRuns([run], previous))
+      }).catch(() => {
+        if (!controller.signal.aborted && activeProject.current === scopeId) setNotice(l('Unable to load a saved comparison run', '无法加载已保存的对比运行'))
+      })
+    }
+    return () => controller.abort()
+  }, [view, scopeId, workspaceIds])
 
   useEffect(() => {
     const source = subscribe('/api/system/stream', {
@@ -229,6 +284,7 @@ function Dashboard() {
 
   const runAction = async (action: string, checkpoint?: string) => {
     if (!selectedRun) return
+    const scope = currentProject?.id
     const restoring = action === 'resume-from-checkpoint'
     if (restoring) {
       if (resumeRequest.current) return
@@ -237,14 +293,15 @@ function Dashboard() {
     }
     try {
       const payload = checkpoint ? { resume_checkpoint: checkpoint } : undefined
-      const response = await api.action(selectedRun.id, action, payload, currentProject?.id) as Partial<Run>
+      const response = await api.action(selectedRun.id, action, payload, scope) as Partial<Run>
+      if (activeProject.current !== scope) return
       if (action === 'resume-from-checkpoint' && typeof response.id === 'string') {
         setRuns((current) => [response as Run, ...current.filter((run) => run.id !== response.id)])
         setSelectedId(response.id)
       }
       await refreshRuns()
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : l('Action rejected', '操作被拒绝'))
+      if (activeProject.current === scope) setNotice(error instanceof Error ? error.message : l('Action rejected', '操作被拒绝'))
     } finally {
       if (restoring) {
         resumeRequest.current = false
@@ -254,13 +311,14 @@ function Dashboard() {
   }
 
   const openRun = (id: string) => {
+    setFocusedRecord(archiveRuns.find((run) => run.id === id && !run.source))
     setSelectedId(id)
     setView('overview')
   }
 
   const rerunFromArchive = async (id: string) => {
     const scope = currentProject?.id
-    if (!scope || rerunPending.current || !runs.some((run) => run.id === id)) return
+    if (!scope || rerunPending.current || !archiveRuns.some((run) => run.id === id && !run.source)) return
     rerunPending.current = true
     setRerunning(id)
     try {
@@ -297,11 +355,22 @@ function Dashboard() {
     })
   }
   const changeWorkspaceIds = (ids: string[]) => {
+    setRetainedCompare(compareRecords.filter((run) => ids.includes(run.id)))
     setWorkspaceIds(ids)
     if (currentProject?.id) window.localStorage.setItem(`${WORKSPACE_STORAGE_PREFIX}${currentProject.id}`, JSON.stringify(ids))
   }
 
   const selectProject = (project: Project) => {
+    if (project.id !== activeProject.current) {
+      runsRequest.current?.abort()
+      activeProject.current = project.id
+      setRuns([])
+      setFocusedRecord(undefined)
+      setRetainedCompare([])
+      setSelectedId('')
+      setLoadedRunsProject('')
+      setNotice('')
+    }
     window.localStorage.setItem('xdl.current.project', project.id)
     setProjectId(project.id)
     setShowProjectPicker(false)
@@ -332,7 +401,7 @@ function Dashboard() {
         <button className={`nav-item ${view === 'projects' ? 'active' : ''}`} aria-current={view === 'projects' ? 'page' : undefined} onClick={() => setView('projects')}><FolderKanban size={16} /> {l('Projects', '项目')} <span className="nav-count muted">{projects.length || ''}</span></button>
         <button className={`nav-item ${view === 'scripts' ? 'active' : ''}`} aria-current={view === 'scripts' ? 'page' : undefined} onClick={() => {setEntry(''); setView('scripts')}}><GitBranch size={16} /> {l('Training scripts', '训练脚本')}</button>
         <button className={`nav-item ${view === 'compare' ? 'active' : ''}`} onClick={() => setView('compare')}><GitCompare size={16} /> {l('Compare', '对比')} <span className="nav-count muted">{workspaceIds.length || ''}</span></button>
-        <button className={`nav-item ${view === 'archive' ? 'active' : ''}`} onClick={() => setView('archive')}><Layers3 size={16} /> {l('Run archive', '运行归档')} <span className="nav-count muted">{federatedRuns.length}</span></button>
+        <button className={`nav-item ${view === 'archive' ? 'active' : ''}`} onClick={() => setView('archive')}><Layers3 size={16} /> {l('Run archive', '运行归档')}</button>
         <button className={`nav-item ${view === 'host' ? 'active' : ''}`} onClick={() => setView('host')}><Activity size={16} /> {l('Host signals', '主机信号')} <span className={`signal-dot ${systemOnline ? 'online' : ''}`} /></button>
       </nav>
       <div className="sidebar-footer"><div className="tiny-label">{l('CONTROL PLANE', '控制平面')}</div><div className="ssh-line"><span className="signal-dot online" /> {l('loopback / SSH', '本机回环 / SSH')}</div><div className="version">{l('dashboard 0.1 / xdl runtime', 'dashboard 0.1 / xdl 运行时')}</div></div>
@@ -370,6 +439,7 @@ function Dashboard() {
       </header>
 
       {notice && <div className="notice"><CircleAlert size={15} /> {notice}<button className="icon-button" title={l('Dismiss', '关闭')} onClick={() => setNotice('')}><X size={15} /></button></div>}
+      {currentProject && loadedRunsProject !== currentProject.id && (view === 'overview' || view === 'compare' || view === 'archive') && <div className="notice" role="status"><LoaderCircle size={15} className="spin" /> {l('Loading project runs…', '正在加载项目运行记录…')}</div>}
       {observingPeers && (peerRequestFailed || unavailablePeers.length > 0) && <div className="notice" role="status"><CircleAlert size={15} /> {peerRequestFailed ? l('Remote records unavailable', '远端记录暂不可用') : `${l('Unavailable peers', '暂不可用的远端')}: ${unavailablePeers.join(', ')}`}</div>}
 
       {view === 'projects' ? (currentProject
@@ -391,7 +461,7 @@ function Dashboard() {
           scope={currentProject ? { projectId: currentProject.id, experimentId: experiment?.id, revision: experiment?.revision } : undefined}
           initialSnapshot={experiment?.workflow}
           onExperimentSaved={setExperiment}
-        /> : view === 'compare' ? <CompareWorkspace key={currentProject?.id ?? 'none'} runs={federatedRuns} selectedIds={workspaceIds} onSelectedChange={changeWorkspaceIds} theme={theme} onNotice={setNotice} projectId={currentProject?.id} /> : view === 'archive' ? <RunArchive runs={federatedRuns} onOpen={openRun} onRerun={(id) => void rerunFromArchive(id)} rerunning={rerunning} /> : view === 'host' ? <HostSignals system={system} online={systemOnline} /> : <>
+        /> : view === 'compare' ? <CompareWorkspace key={scopeId ?? 'none'} runs={compareRecords} selectedIds={workspaceIds} onSelectedChange={changeWorkspaceIds} theme={theme} onNotice={setNotice} projectId={scopeId} history={history} onFilterHistory={filterHistory} /> : view === 'archive' ? <RunArchive key={scopeId ?? 'none'} runs={archiveRuns} onOpen={openRun} onRerun={(id) => void rerunFromArchive(id)} rerunning={rerunning} history={history} onFilterHistory={filterHistory} /> : view === 'host' ? <HostSignals system={system} online={systemOnline} /> : <>
         <AlertBanner alert={healthAlerts.alerts[0]} onOpenRun={openRun} />
         <ConsoleStatus run={selectedRun} />
         <RunMatrix runs={runs} compareIds={compareIds} onToggleCompare={toggleCompare} onSelect={setSelectedId} theme={theme} projectId={currentProject?.id} />
@@ -616,7 +686,9 @@ function RunComposer({ templates, catalogError, gpus, projectId, experimentId, o
   const template = templates.find((item) => item.id === templateId)
   const [values, setValues] = useState<Record<string, unknown>>(() => defaultsFor(templates[0]))
   const [launcher, setLauncher] = useState('none')
+  const [accelerator, setAccelerator] = useState<'cpu' | 'cuda' | 'xpu' | 'auto'>('cpu')
   const [devices, setDevices] = useState<number[]>([])
+  const availableDevices = gpus.filter((gpu) => (gpu.accelerator ?? 'cuda') === accelerator)
   const [name, setName] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
@@ -642,7 +714,7 @@ function RunComposer({ templates, catalogError, gpus, projectId, experimentId, o
     setSubmitting(true)
     setSubmitError('')
     try {
-      const run = await api.submit({ template_id: templateId, template_revision: template?.revision, name: name || undefined, parameters: values, launcher, devices }, projectId, experimentId)
+      const run = await api.submit({ template_id: templateId, template_revision: template?.revision, name: name || undefined, parameters: values, launcher, accelerator, devices }, projectId, experimentId)
       onCreated(run)
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : l('Submission rejected', '提交被拒绝'))
@@ -663,13 +735,14 @@ function RunComposer({ templates, catalogError, gpus, projectId, experimentId, o
         <div className="form-rule"><span>{l('EXECUTION', '执行方式')}</span></div>
         <div className="form-grid two">
           <label className="field"><span>{l('Launcher', '启动器')}</span><select value={launcher} onChange={(event) => setLauncher((event.target as HTMLSelectElement).value)}><option value="none">{l('Single process', '单进程')}</option><option value="torchrun">Torchrun</option><option value="accelerate">Accelerate</option></select></label>
+          <label className="field"><span>{l('Accelerator', '加速器')}</span><select value={accelerator} onChange={(event) => { setAccelerator((event.target as HTMLSelectElement).value as 'cpu' | 'cuda' | 'xpu' | 'auto'); setDevices([]) }}><option value="cpu">CPU</option><option value="cuda">NVIDIA CUDA</option><option value="xpu">Intel XPU</option><option value="auto">{l('Automatic', '自动选择')}</option></select></label>
           <div className="field"><span>{l('GPU IDs', 'GPU 编号')} <small>({l('select manually', '手动选择')})</small></span>
-            <div className="gpu-select">{gpus.length ? gpus.map((gpu) => <button type="button" key={gpu.index} className={`gpu-choice ${devices.includes(gpu.index) ? 'selected' : ''}`} aria-pressed={devices.includes(gpu.index)} onClick={() => setDevices((current) => current.includes(gpu.index) ? current.filter((item) => item !== gpu.index) : [...current, gpu.index].sort((a, b) => a - b))}><span>GPU {gpu.index}</span><b>{Math.round(gpu.utilization)}%</b></button>) : <span className="no-gpu">{l('No NVIDIA devices reported', '未检测到 NVIDIA 设备')}</span>}</div>
+            <div className="gpu-select">{accelerator === 'cpu' ? <span className="no-gpu">{l('CPU does not reserve accelerator devices', 'CPU 模式不占用加速器设备')}</span> : accelerator === 'auto' ? <span className="no-gpu">{l('The framework will choose a device; this run is exclusive', '框架将自动选择设备, 此运行会独占队列')}</span> : availableDevices.length ? availableDevices.map((gpu) => <button type="button" key={`${gpu.accelerator ?? 'cuda'}:${gpu.index}`} className={`gpu-choice ${devices.includes(gpu.index) ? 'selected' : ''}`} aria-pressed={devices.includes(gpu.index)} onClick={() => setDevices((current) => current.includes(gpu.index) ? current.filter((item) => item !== gpu.index) : [...current, gpu.index].sort((a, b) => a - b))}><span>{gpu.name ?? `${accelerator.toUpperCase()} ${gpu.index}`}</span><b>{gpu.utilization === undefined ? '—' : `${Math.round(gpu.utilization)}%`}</b></button>) : <span className="no-gpu">{l(`No ${accelerator.toUpperCase()} devices reported`, `未检测到 ${accelerator.toUpperCase()} 设备`)}</span>}</div>
           </div>
         </div>
         <div className="composer-foot">
           <span className="composer-note"><Settings2 size={14} /> {l('Validated against XDL schema on start', '启动时按 XDL schema 校验')}</span>
-          <button className="button primary" disabled={submitting || !templateId}>{submitting ? <LoaderCircle className="spin" size={16} /> : <Play size={16} />} {l('Queue run', '排队运行')}</button>
+          <button className="button primary" disabled={submitting || !templateId || ((accelerator === 'cuda' || accelerator === 'xpu') && devices.length === 0) || (template?.requires_gpu && accelerator === 'cpu')}>{submitting ? <LoaderCircle className="spin" size={16} /> : <Play size={16} />} {l('Queue run', '排队运行')}</button>
         </div>
       </form>
     </section>
@@ -687,4 +760,5 @@ function defaultsFor(template?: Template): Record<string, unknown> {
   return Object.fromEntries(template?.fields.map((field) => [field.path, field.default ?? (field.type === 'boolean' ? false : '')]) ?? [])
 }
 
-render(<App />, document.getElementById('app')!)
+const root = document.getElementById('app')
+if (root) render(<App />, root)

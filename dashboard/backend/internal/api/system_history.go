@@ -29,9 +29,10 @@ type gpuStat struct {
 }
 
 type gpuHistorySeries struct {
-	Index  int                `json:"index"`
-	Points []gpuHistoryPoint  `json:"points"`
-	Stats  map[string]gpuStat `json:"stats"`
+	Index       int                `json:"index"`
+	Accelerator string             `json:"accelerator,omitempty"`
+	Points      []gpuHistoryPoint  `json:"points"`
+	Stats       map[string]gpuStat `json:"stats"`
 }
 
 type gpuAccumulator struct {
@@ -73,7 +74,11 @@ func (s *Server) handleGPUHistory(writer http.ResponseWriter, request *http.Requ
 
 // aggregateGPUHistory 按卡聚合原始样本: 统计量用全量原始值, sparkline 用时间桶降采样.
 func aggregateGPUHistory(samples []store.SystemSample, from, to time.Time) []gpuHistorySeries {
-	byIndex := make(map[int]*gpuAccumulator)
+	type deviceKey struct {
+		accelerator string
+		index       int
+	}
+	byIndex := make(map[deviceKey]*gpuAccumulator)
 	spanMS := float64(to.Sub(from).Milliseconds())
 	if spanMS <= 0 {
 		spanMS = 1
@@ -90,14 +95,19 @@ func aggregateGPUHistory(samples []store.SystemSample, from, to time.Time) []gpu
 			if !ok {
 				continue
 			}
-			acc := byIndex[int(index)]
+			accelerator, _ := fields["accelerator"].(string)
+			if accelerator == "" {
+				accelerator = "cuda"
+			}
+			key := deviceKey{accelerator: accelerator, index: int(index)}
+			acc := byIndex[key]
 			if acc == nil {
 				acc = &gpuAccumulator{
 					sums: make(map[string]float64),
 					mins: make(map[string]float64),
 					maxs: make(map[string]float64),
 				}
-				byIndex[int(index)] = acc
+				byIndex[key] = acc
 			}
 			point := gpuHistoryPoint{at}
 			for slot, field := range gpuStatFields {
@@ -118,11 +128,16 @@ func aggregateGPUHistory(samples []store.SystemSample, from, to time.Time) []gpu
 			acc.points = append(acc.points, point)
 		}
 	}
-	indices := make([]int, 0, len(byIndex))
+	indices := make([]deviceKey, 0, len(byIndex))
 	for index := range byIndex {
 		indices = append(indices, index)
 	}
-	sort.Ints(indices)
+	sort.Slice(indices, func(i, j int) bool {
+		if indices[i].accelerator == indices[j].accelerator {
+			return indices[i].index < indices[j].index
+		}
+		return indices[i].accelerator < indices[j].accelerator
+	})
 	result := make([]gpuHistorySeries, 0, len(indices))
 	for _, index := range indices {
 		acc := byIndex[index]
@@ -134,9 +149,10 @@ func aggregateGPUHistory(samples []store.SystemSample, from, to time.Time) []gpu
 			stats[field] = gpuStat{Min: acc.mins[field], Avg: acc.sums[field] / acc.count, Max: acc.maxs[field]}
 		}
 		result = append(result, gpuHistorySeries{
-			Index:  index,
-			Points: downsampleGPUPoints(acc.points, float64(from.UnixMilli()), spanMS),
-			Stats:  stats,
+			Index:       index.index,
+			Accelerator: index.accelerator,
+			Points:      downsampleGPUPoints(acc.points, float64(from.UnixMilli()), spanMS),
+			Stats:       stats,
 		})
 	}
 	return result

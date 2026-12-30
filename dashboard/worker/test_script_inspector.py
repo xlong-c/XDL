@@ -72,3 +72,85 @@ def test_verified_snapshot(tmp_path: Path) -> None:
     snapshot.write_bytes(b"changed")
     with pytest.raises(ValueError, match="摘要"):
         _verified(snapshot, digest)
+
+
+def test_setup_from_yaml_config_literals() -> None:
+    source = (
+        "from xdl.config import setup_from_yaml\n"
+        "from xdl.trainer import Trainer\n"
+        "setup = setup_from_yaml('config.yaml')\n"
+        "Trainer.fit(Dummy())\n"
+    )
+    assert inspect_source(source)["configs"] == ["config.yaml"]
+    keyword = source.replace(
+        "setup_from_yaml('config.yaml')",
+        "setup_from_yaml(config_path='other.yml')",
+    )
+    assert inspect_source(keyword)["configs"] == ["other.yml"]
+
+
+def test_script_runner_rewrites_setup_from_yaml_and_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from xdl.trainer import Trainer
+
+    from .event_sink import EventSink
+    from .script_runner import run_script
+
+    root = tmp_path / "project"
+    output = tmp_path / "run"
+    (root / "scripts").mkdir(parents=True)
+    output.mkdir()
+    entry = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from xdl.trainer import Trainer\n"
+        "def setup_from_yaml(path):\n"
+        "    Path('captured.txt').write_text(\n"
+        "        str(path) + '|' + '|'.join(sys.argv), encoding='utf-8')\n"
+        "class Dummy:\n"
+        "    callbacks = []\n"
+        "    class callback_list:\n"
+        "        @staticmethod\n"
+        "        def add_callback(callback):\n"
+        "            pass\n"
+        "setup_from_yaml('config.yaml')\n"
+        "Trainer.fit(Dummy())\n"
+    )
+    source_bytes = entry.encode("utf-8")
+    (output / "entry.py").write_bytes(source_bytes)
+    (root / "scripts" / "demo.py").write_bytes(source_bytes)
+    yaml_text = "trainer:\n  max_epochs: 3\n"
+    (output / "input.yaml").write_bytes(yaml_text.encode("utf-8"))
+
+    def fake_fit(trainer, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr(Trainer, "fit", fake_fit)
+    manifest = {
+        "kind": "script",
+        "project_root": str(root),
+        "config_path": str(output / "config.yaml"),
+        "metrics_interval_s": 1,
+        "script": {
+            "script_path": "scripts/demo.py",
+            "script_sha256": hashlib.sha256(source_bytes).hexdigest(),
+            "yaml_sha256": hashlib.sha256(yaml_text.encode("utf-8")).hexdigest(),
+            "overrides": {},
+            "yaml_overrides": {},
+            "devices": [],
+            "script_args": ["--epochs", "5"],
+        },
+    }
+    run_script(manifest, EventSink(), None)
+    captured = (root / "captured.txt").read_text(encoding="utf-8")
+    effective = str(output / "effective.yaml")
+    assert captured.split("|")[0] == effective
+    assert captured.split("|")[1:] == [
+        str(root / "scripts" / "demo.py"),
+        "--epochs",
+        "5",
+    ]
+    assert (output / "effective.yaml").read_text(encoding="utf-8") == yaml_text

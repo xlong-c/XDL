@@ -33,6 +33,8 @@ from .config_builder import build_template_config
 from .control_file import ControlFileWatcher
 from .event_sink import EventSink
 from .failure_digest import StderrTail
+from .post_run_evaluation import run_post_run_evaluation
+from .project_env import apply_project_environment
 from .workflow_compiler import CompileOptions, compile_workflow
 from .workflow_model import (
     COMPILER_VERSION,
@@ -107,6 +109,12 @@ def run_worker(
                 resume_from_checkpoint=(
                     str(resume_checkpoint) if resume_checkpoint is not None else None
                 ),
+            )
+        if int(os.environ.get("RANK", "0")) == 0:
+            run_post_run_evaluation(
+                _optional_text(manifest.get("project_root")),
+                config_path.parent,
+                event_sink,
             )
         checkpoint_path = None
         for callback in trainer.callbacks:
@@ -183,7 +191,7 @@ def _write_summary(
     if error:
         payload["error"] = error
     try:
-        (run_dir / "summary.json").write_text(
+        (run_dir / "xdl_summary.json").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     except OSError:
@@ -194,6 +202,9 @@ def build_setup(
     manifest: Mapping[str, Any], config_path: Path, event_sink: EventSink
 ) -> TrainSetup:
     """按 manifest 形态构建 ``TrainSetup``."""
+    project_root = _optional_text(manifest.get("project_root"))
+    if project_root is not None:
+        apply_project_environment(project_root)
     if is_workflow_manifest(manifest):
         return _build_workflow_setup(manifest, config_path, event_sink)
     template_path = manifest.get("template_path")

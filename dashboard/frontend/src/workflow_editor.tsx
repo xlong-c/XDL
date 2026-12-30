@@ -167,7 +167,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
 
   useEffect(() => {
     const controller = new AbortController()
-    api.workflowComponents(controller.signal).then(({ components }) => {
+    api.workflowComponents(scope?.projectId, controller.signal).then(({ components }) => {
       if (controller.signal.aborted) return
       setComponentInfo(components)
       setComponentStatus('ready')
@@ -175,7 +175,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
       if (!controller.signal.aborted) setComponentStatus('unavailable')
     })
     return () => controller.abort()
-  }, [])
+  }, [scope?.projectId])
 
   useEffect(() => {
     api.workflows(scope?.projectId)
@@ -507,7 +507,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
     setPhase('checking')
     const snapshot = toSnapshot(state, index)
     try {
-      const validated = await api.validateWorkflow(snapshot)
+      const validated = await api.validateWorkflow(snapshot, scope?.projectId)
       if (!validated.valid) {
         setServerIssues(validated.issues)
         setPhase('failed')
@@ -522,6 +522,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
           return api.submitExperimentRun(scope.experimentId!, scope.projectId, {
             name: snapshot.name,
             launcher: state.settings.launcher ?? 'none',
+            accelerator: state.settings.accelerator ?? ((state.settings.devices?.length ?? 0) > 0 ? 'cuda' : 'cpu'),
             devices: state.settings.devices ?? [],
           })
         })()
@@ -531,6 +532,7 @@ export function WorkflowEditor({ gpus, onQueued, onNotice, scope, initialSnapsho
           return api.submitWorkflow(record.id, {
             name: snapshot.name,
             launcher: state.settings.launcher ?? 'none',
+            accelerator: state.settings.accelerator ?? ((state.settings.devices?.length ?? 0) > 0 ? 'cuda' : 'cpu'),
             devices: state.settings.devices ?? [],
           }, scope?.projectId)
         })()
@@ -1676,6 +1678,8 @@ function WorkflowSettings({
   const { l } = useI18n()
   const launcher = state.settings.launcher ?? 'none'
   const devices = state.settings.devices ?? []
+  const accelerator = state.settings.accelerator ?? (devices.length > 0 ? 'cuda' : 'cpu')
+  const availableDevices = gpus.filter((gpu) => (gpu.accelerator ?? 'cuda') === accelerator)
   const seed = typeof state.settings.runtime?.seed === 'number' ? state.settings.runtime.seed : 42
   return (
     <div className="workflow-settings">
@@ -1715,14 +1719,38 @@ function WorkflowSettings({
           <option value="accelerate">accelerate</option>
         </select>
       </label>
+      <label className="workflow-field">
+        <span>{l('Accelerator', '加速器')}</span>
+        <select
+          value={accelerator}
+          onChange={(event) =>
+            onPatch({
+              settings: {
+                ...state.settings,
+                accelerator: (event.currentTarget as HTMLSelectElement).value as 'cpu' | 'cuda' | 'xpu' | 'auto',
+                devices: [],
+              },
+            })
+          }
+        >
+          <option value="cpu">CPU</option>
+          <option value="cuda">NVIDIA CUDA</option>
+          <option value="xpu">Intel XPU</option>
+          <option value="auto">{l('Automatic', '自动选择')}</option>
+        </select>
+      </label>
       <div className="workflow-field">
-        <span>GPU</span>
+        <span>{accelerator === 'xpu' ? 'XPU' : 'GPU'}</span>
         <div className="gpu-select">
-          {gpus.length ? (
-            gpus.map((gpu) => (
+          {accelerator === 'cpu' ? (
+            <span className="workflow-empty-signal">{l('CPU does not reserve accelerator devices', 'CPU 模式不占用加速器设备')}</span>
+          ) : accelerator === 'auto' ? (
+            <span className="workflow-empty-signal">{l('The framework will choose a device; this run is exclusive', '框架将自动选择设备, 此运行会独占队列')}</span>
+          ) : availableDevices.length ? (
+            availableDevices.map((gpu) => (
               <button
                 type="button"
-                key={gpu.index}
+                key={`${gpu.accelerator ?? 'cuda'}:${gpu.index}`}
                 className={`gpu-choice ${devices.includes(gpu.index) ? 'selected' : ''}`}
                 aria-pressed={devices.includes(gpu.index)}
                 onClick={() =>
@@ -1736,11 +1764,11 @@ function WorkflowSettings({
                   })
                 }
               >
-                GPU {gpu.index}
+                {gpu.name ?? `${accelerator.toUpperCase()} ${gpu.index}`}
               </button>
             ))
           ) : (
-            <span className="workflow-empty-signal">{l('No NVIDIA GPU detected; CPU will be used', '未检测到 NVIDIA GPU, 将使用 CPU')}</span>
+            <span className="workflow-empty-signal">{l(`No ${accelerator.toUpperCase()} detected`, `未检测到 ${accelerator.toUpperCase()}`)}</span>
           )}
         </div>
       </div>

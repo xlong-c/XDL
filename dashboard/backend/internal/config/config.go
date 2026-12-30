@@ -17,7 +17,8 @@ type Config struct {
 	PythonExecutable string   `json:"python_executable"`
 	DataRoot         string   `json:"data_root"`
 	DataRoots        []string `json:"data_roots"`
-	// AllowedRoots 限制项目与目录选择器可浏览的本机根; 为空时使用 HOME, /mnt, /tmp.
+	// AllowedRoots 限制项目与目录选择器可浏览的本机根; 为空时使用平台默认值,
+	// Windows 为本机固定/可移动磁盘根与用户 HOME, 其他平台为 HOME, /mnt, /tmp.
 	AllowedRoots        []string      `json:"allowed_roots"`
 	ScriptRoots         []string      `json:"script_roots"`
 	OutputRoot          string        `json:"output_root"`

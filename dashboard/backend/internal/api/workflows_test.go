@@ -64,6 +64,28 @@ func (f *fakeChecker) Validate(_ context.Context, _ []byte) ([]workflow.Issue, e
 	return f.issues, f.err
 }
 
+type fakeScopedChecker struct {
+	fakeChecker
+	roots             []string
+	componentRoots    []string
+	componentResponse json.RawMessage
+}
+
+func (f *fakeScopedChecker) ValidateForProject(_ context.Context, projectRoot string, _ []byte) ([]workflow.Issue, error) {
+	f.roots = append(f.roots, projectRoot)
+	f.calls++
+	return f.issues, f.err
+}
+
+func (f *fakeScopedChecker) DescribeComponentsForProject(_ context.Context, projectRoot string) (json.RawMessage, error) {
+	f.componentRoots = append(f.componentRoots, projectRoot)
+	return f.componentResponse, nil
+}
+
+func (f *fakeScopedChecker) DescribeComponents(_ context.Context) (json.RawMessage, error) {
+	return nil, os.ErrNotExist
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -99,6 +121,9 @@ func newTestServer(t *testing.T, checker workflow.SemanticChecker) (*Server, *st
 	t.Cleanup(func() { _ = database.Close() })
 	cfg := config.Default()
 	cfg.ProjectRoot = root
+	// Keep API test fixtures isolated to their temp root on every platform.
+	// Windows builds otherwise default allowed_roots to local drive roots.
+	cfg.AllowedRoots = []string{root, filepath.Dir(root)}
 	cfg.DataRoot = filepath.Join(root, "data")
 	cfg.OutputRoot = filepath.Join(root, "runs")
 	cfg.PythonExecutable = filepath.Join(root, "missing-python")
@@ -319,5 +344,42 @@ func TestCreateRunFromMissingWorkflow(t *testing.T) {
 	response := do(t, server, http.MethodPost, "/api/workflows/wf-missing/runs", []byte(`{}`))
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d; body = %s", response.Code, response.Body.String())
+	}
+}
+
+func TestWorkflowSemanticChecksUseProjectRoot(t *testing.T) {
+	checker := &fakeScopedChecker{componentResponse: json.RawMessage(`[{"kind":"model","target":"registry:Demo","available":true}]`)}
+	server, _, cfg := newTestServer(t, checker)
+	root := filepath.Dir(cfg.ProjectRoot)
+	projectRoot := filepath.Join(root, "code", "A")
+	project := createProject(t, server, "A", projectRoot, filepath.Join(root, "out", "A"))
+	projectID := project["id"].(string)
+
+	created := do(t, server, http.MethodPost, "/api/workflows?project_id="+projectID, fixtureSnapshot(t, "synthetic-cpu-demo.json"))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", created.Code, created.Body.String())
+	}
+	if len(checker.roots) == 0 || checker.roots[0] != projectRoot {
+		t.Fatalf("validated project roots = %v, want %q", checker.roots, projectRoot)
+	}
+	body, err := json.Marshal(map[string]any{
+		"snapshot": json.RawMessage(fixtureSnapshot(t, "synthetic-cpu-demo.json")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validated := do(t, server, http.MethodPost, "/api/workflows/validate?project_id="+projectID, body)
+	if validated.Code != http.StatusOK {
+		t.Fatalf("validate: %d %s", validated.Code, validated.Body.String())
+	}
+	if len(checker.roots) < 2 || checker.roots[1] != projectRoot {
+		t.Fatalf("validate project roots = %v, want %q", checker.roots, projectRoot)
+	}
+	components := do(t, server, http.MethodGet, "/api/workflows/components?project_id="+projectID, nil)
+	if components.Code != http.StatusOK {
+		t.Fatalf("components: %d %s", components.Code, components.Body.String())
+	}
+	if len(checker.componentRoots) == 0 || checker.componentRoots[0] != projectRoot {
+		t.Fatalf("component project roots = %v, want %q", checker.componentRoots, projectRoot)
 	}
 }

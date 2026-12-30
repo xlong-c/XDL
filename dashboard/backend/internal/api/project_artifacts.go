@@ -49,8 +49,14 @@ func (s *Server) handleRescanProject(writer http.ResponseWriter, request *http.R
 		if walkErr != nil {
 			return nil
 		}
-		if entry.IsDir() || entry.Name() != "summary.json" {
+		if entry.IsDir() || (entry.Name() != "xdl_summary.json" && entry.Name() != "summary.json") {
 			return nil
+		}
+		// 同一运行目录同时有新旧摘要时只采用新的 xdl_summary.json.
+		if entry.Name() == "summary.json" {
+			if _, statErr := os.Stat(filepath.Join(filepath.Dir(path), "xdl_summary.json")); statErr == nil {
+				return nil
+			}
 		}
 		raw, readErr := os.ReadFile(path)
 		if readErr != nil {

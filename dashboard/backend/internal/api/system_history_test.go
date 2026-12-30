@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/xlong-c/xdl-dashboard/internal/store"
 )
 
 type gpuHistoryResponse struct {
@@ -158,5 +160,26 @@ func TestGPUHistorySkipsSamplesWithoutGPUs(t *testing.T) {
 	parsed := gpuHistory(t, server, "window=60s")
 	if parsed.SampleCount != 2 || len(parsed.GPUs) != 1 || parsed.GPUs[0].Index != 2 {
 		t.Fatalf("mixed samples: %+v", parsed)
+	}
+}
+
+func TestGPUHistorySeparatesAcceleratorKindsForSameIndex(t *testing.T) {
+	now := time.Now().UTC()
+	samples := []store.SystemSample{{
+		CreatedAt: now,
+		Payload: map[string]any{"gpus": []any{
+			map[string]any{"index": float64(0), "accelerator": "cuda", "utilization": float64(20)},
+			map[string]any{"index": float64(0), "accelerator": "xpu", "utilization": float64(70)},
+		}},
+	}}
+	got := aggregateGPUHistory(samples, now.Add(-time.Minute), now)
+	if len(got) != 2 {
+		t.Fatalf("got %d history series, want 2", len(got))
+	}
+	if got[0].Accelerator != "cuda" || got[1].Accelerator != "xpu" {
+		t.Fatalf("accelerator order = %q, %q", got[0].Accelerator, got[1].Accelerator)
+	}
+	if got[0].Stats["utilization"].Avg != 20 || got[1].Stats["utilization"].Avg != 70 {
+		t.Fatalf("history series were merged: %#v", got)
 	}
 }

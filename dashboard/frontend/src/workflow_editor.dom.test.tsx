@@ -27,6 +27,12 @@ afterEach(() => {
 })
 
 describe('Workflow editor history', () => {
+  it('loads component metadata in the active project scope', async () => {
+    const components = vi.spyOn(api, 'workflowComponents')
+    render(<WorkflowEditor scope={{ projectId: 'external-project' }} gpus={[]} onQueued={noop} onNotice={noop} />)
+    await waitFor(() => expect(components).toHaveBeenCalledWith('external-project', expect.any(AbortSignal)))
+  })
+
   it('undoes 20 drags and one layout step, then restores the current draft after a reload', async () => {
     const scope = { projectId: 'demo', experimentId: 'train', revision: 1 }
     const key = 'xdl.dashboard.workflow.v3.demo.train'

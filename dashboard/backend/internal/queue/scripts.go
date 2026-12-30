@@ -7,14 +7,17 @@ import (
 	"github.com/xlong-c/xdl-dashboard/internal/store"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 type ScriptRequest struct {
 	ProjectID, ExperimentID, Path, Source, Digest, YAMLSource, YAMLDigest string
 	Overrides, YAMLOverrides                                              map[string]any
+	Accelerator                                                           string
 	Devices                                                               []int
 	Epochs                                                                int
+	ScriptArgs                                                            []string
 }
 
 func (m *Manager) SubmitScript(ctx context.Context, in ScriptRequest) (store.Run, error) {
@@ -26,10 +29,19 @@ func (m *Manager) SubmitScript(ctx context.Context, in ScriptRequest) (store.Run
 	if err != nil {
 		return store.Run{}, err
 	}
+	accelerator, err := normalizeAccelerator(in.Accelerator, devices)
+	if err != nil {
+		return store.Run{}, err
+	}
 	if len(devices) > 1 {
 		return store.Run{}, errors.New("脚本模式仅支持 CPU 或单卡")
 	}
-	if err = m.validateDeviceIDs(ctx, devices); err != nil {
+	for _, arg := range in.ScriptArgs {
+		if strings.ContainsRune(arg, '\x00') {
+			return store.Run{}, errors.New("脚本参数不能包含 NUL 字符")
+		}
+	}
+	if err = m.validateDeviceIDs(ctx, accelerator, devices); err != nil {
 		return store.Run{}, err
 	}
 	id, err := newID()
@@ -55,7 +67,8 @@ func (m *Manager) SubmitScript(ctx context.Context, in ScriptRequest) (store.Run
 		}
 	}
 	now := time.Now().UTC()
-	cfg := map[string]any{"name": filepath.Base(in.Path), "execution_profile": "script", "script_path": in.Path, "script_sha256": in.Digest, "max_epochs": in.Epochs, "overrides": in.Overrides, "yaml_overrides": in.YAMLOverrides, "yaml_sha256": in.YAMLDigest, "devices": devices}
+	scriptArgs := append([]string{}, in.ScriptArgs...)
+	cfg := map[string]any{"name": filepath.Base(in.Path), "execution_profile": "script", "script_path": in.Path, "script_sha256": in.Digest, "max_epochs": in.Epochs, "overrides": in.Overrides, "yaml_overrides": in.YAMLOverrides, "yaml_sha256": in.YAMLDigest, "accelerator": accelerator, "devices": devices, "script_args": scriptArgs, "project_root": project.ProjectRoot}
 	run := store.Run{ID: id, ProjectID: project.ID, ExperimentID: in.ExperimentID, Status: store.StatusQueued, SubmittedAt: now, UpdatedAt: now, ConfigJSON: cfg, ConfigPath: filepath.Join(dir, "config.yaml"), ManifestPath: filepath.Join(dir, "manifest.json"), ControlPath: filepath.Join(dir, "control.json"), OutputDir: dir, Launcher: "none", Devices: devices}
 	manifest := map[string]any{"kind": "script", "config_path": run.ConfigPath, "control_path": run.ControlPath, "project_root": project.ProjectRoot, "project_id": project.ID, "experiment_id": in.ExperimentID, "output_root": project.OutputRoot, "metrics_interval_s": m.cfg.MetricsInterval.Seconds(), "script": cfg}
 	parameters := map[string]any{}

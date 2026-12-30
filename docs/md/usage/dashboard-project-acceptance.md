@@ -67,7 +67,7 @@ pnpm --dir dashboard/frontend run build
 
 | 场景 | 结果 |
 | --- | --- |
-| A 项目标准图 S, 实验 Baseline | `succeeded`, 1 epoch, 4 steps; `summary.json`, 非空 checkpoint |
+| A 项目标准图 S, 实验 Baseline | `succeeded`, 1 epoch, 4 steps; `xdl_summary.json`, 非空 checkpoint |
 | B 项目 atomic 双层图 (num_samples=168, batch=8, max_epochs=4) | `succeeded`, 4 epochs, 64 steps, `config.max_epochs=4`, `total_train_steps=64`, `train/accuracy` 68 条, 5 个 checkpoint 目录 |
 | 从 atomic epoch 1 checkpoint 续训 | 子 run `parent_run_id` 指向父 run, 终态 64 steps; 跨项目续训返回 404 |
 | A 运行 atomic 时 B 排队 S | B 依次经历 `queued -> starting -> validating -> running`, A 运行期间 B 未 running; 两个项目输出目录互不混写 |

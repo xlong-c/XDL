@@ -32,7 +32,7 @@ func indexRunArtifacts(ctx context.Context, database *store.Store, run store.Run
 	}
 
 	count := 0
-	return fs.WalkDir(output, ".", func(relative string, entry fs.DirEntry, walkErr error) error {
+	if err := fs.WalkDir(output, ".", func(relative string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -73,7 +73,10 @@ func indexRunArtifacts(ctx context.Context, database *store.Store, run store.Run
 			CreatedAt: info.ModTime().UTC(), SizeBytes: &size,
 			Metadata: map[string]any{"size_bytes": size, "extension": extension, "modified_at": info.ModTime().UTC().Format(time.RFC3339Nano)},
 		})
-	})
+	}); err != nil {
+		return err
+	}
+	return indexRunReports(ctx, database, run, directory)
 }
 
 func indexRunCheckpoints(ctx context.Context, database *store.Store, run store.Run, root string, output fs.FS) (map[string]time.Time, error) {

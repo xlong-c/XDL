@@ -65,6 +65,55 @@ func TestProjectRescanIsIdempotentAndReadOnly(t *testing.T) {
 	}
 }
 
+func TestProjectRescanPrefersXDLSummaryAndKeepsLegacySummary(t *testing.T) {
+	server, database, cfg := newTestServer(t, &fakeChecker{})
+	root := filepath.Dir(cfg.ProjectRoot)
+	projectRoot := filepath.Join(root, "code", "A")
+	outputRoot := filepath.Join(root, "out", "A")
+	project := createProject(t, server, "A", projectRoot, outputRoot)
+	projectID := project["id"].(string)
+	experiment := createExperiment(t, server, projectID, "Baseline", "", fixtureSnapshot(t, "synthetic-cpu-demo.json"))
+	experimentID := experiment["id"].(string)
+	summary := func(runID string, step int) string {
+		raw, _ := json.Marshal(map[string]any{
+			"version": 1, "run_id": runID, "status": "succeeded",
+			"global_step": step, "epoch": 1, "checkpoint_path": "",
+			"workflow_snapshot_hash": experiment["workflow_snapshot_hash"],
+			"project_id":             projectID, "experiment_id": experimentID,
+			"finished_at": "2026-12-13T06:00:00Z",
+		})
+		return string(raw)
+	}
+	newDir := filepath.Join(outputRoot, experimentID, "run-new")
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(newDir, "summary.json"), summary("run-new", 1))
+	writeFile(t, filepath.Join(newDir, "xdl_summary.json"), summary("run-new", 9))
+	legacyDir := filepath.Join(outputRoot, experimentID, "run-legacy")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(legacyDir, "summary.json"), summary("run-legacy", 2))
+
+	response := do(t, server, http.MethodPost, "/api/projects/"+projectID+"/rescan", []byte(`{}`))
+	if response.Code != http.StatusOK {
+		t.Fatalf("rescan: %d %s", response.Code, response.Body.String())
+	}
+	body := decodeBody(t, response)
+	if body["indexed"] != float64(2) || body["skipped"] != float64(0) {
+		t.Fatalf("rescan: %+v", body)
+	}
+	newRun, err := database.GetRun(t.Context(), "run-new")
+	if err != nil || newRun.LastStep != 9 {
+		t.Fatalf("preferred summary: %+v %v", newRun, err)
+	}
+	legacyRun, err := database.GetRun(t.Context(), "run-legacy")
+	if err != nil || legacyRun.LastStep != 2 {
+		t.Fatalf("legacy summary: %+v %v", legacyRun, err)
+	}
+}
+
 func TestRunSearchScopesByProjectUnlessExplicit(t *testing.T) {
 	server, _, cfg := newTestServer(t, &fakeChecker{})
 	root := filepath.Dir(cfg.ProjectRoot)

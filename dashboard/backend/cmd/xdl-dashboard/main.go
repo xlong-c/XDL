@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -157,6 +158,9 @@ func overrideListenAddr(address, host, port string) (string, error) {
 }
 
 func serve(cfg config.Config, builtinTemplateRoot string) error {
+	if runtime.GOOS == "windows" && len(cfg.AllowedRoots) == 0 {
+		log.Printf("allowed_roots is empty; directory picker uses Windows local drives and the user home: %s (set allowed_roots to change browsable folders)", strings.Join(config.DefaultAllowedRoots(), ", "))
+	}
 	instance, err := service.Acquire(cfg.DatabasePath, cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("acquire dashboard instance: %w", err)
@@ -200,7 +204,7 @@ func serve(cfg config.Config, builtinTemplateRoot string) error {
 		Timeout:          cfg.CompilerTimeout,
 	})
 	hub := events.NewHub(cfg.EventBuffer)
-	gpuProvider := system.NewNVIDIAProvider("")
+	gpuProvider := system.NewGPUProvider(pythonExecutable)
 	jobRunner := runner.New(cfg, database, hub)
 	manager := queue.New(cfg, database, catalog, workflowCatalog, jobRunner, hub, gpuProvider)
 	supervisors, err := supervisor.New(cfg, database)

@@ -19,7 +19,7 @@
 | CPU 单进程真实训练 | 已验, 承诺 | R01/R02: 真实 `synthetic-classification` worker, 停机窗口 step 继续推进, 离线完成的 run 保持真实终态. |
 | 单 GPU 单进程真实训练 (`devices` 只有一个, `launcher=none`) | 已验, 承诺 | R11: worker 出现在 `nvidia-smi --query-compute-apps` 且 `CUDA_VISIBLE_DEVICES=0`; 停机后 step 167 -> 300, 重启接回同一 worker, 安全停止后 GPU 占用收回. |
 | 多卡 `torchrun`/`accelerate` 真实多 rank 训练 | 未验, **不承诺** | 本机只有 1 张 GPU (`nvidia-smi` 仅 `index 0`); 仅有 launcher 进程树代理用例, 不覆盖 CUDA/NCCL, 见"多 GPU 待验". |
-| 原生 Windows | 非托管启动已实现, 未实跑, 不承诺续跑 | 交叉编译通过; 托管需要 Linux 进程原语. |
+| 原生 Windows | 非托管启动与 `scripts/dashboard.ps1` 管理已实现, 未承诺续跑 | `TestDashboardPowerShellLifecycle` 在原生 Windows 实跑 start/status/restart/stop; 托管需要 Linux 进程原语. |
 
 未经上表验收的组合 (例如多卡,多机,容器内被整体重启) 不应对外宣称支持停机续跑; 需要时先按"多 GPU 待验"的步骤补验再更新本表.
 
@@ -119,7 +119,7 @@ bash -n scripts/dashboard.sh scripts/start_dashboard.sh
 - 训练代码本身不支持热更新; `restart` 只更新 Go 主服务, 已运行的 supervisor 不加载新代码, 新旧版本必须兼容活跃进程协议与 schema.
 - 停机期间的主机遥测和 UI 不可用, 属预期; 离线窗口只看 run 的 step, 事件与日志.
 - 后代识别依赖进程组, 会话与继承的 run 环境标记; 若训练代码同时 setsid, setsid 后再清空环境变量并关闭继承 FD, 理论上可能漏判, 此时会误报"整棵树已退出". 该组合未在真实训练中出现.
-- 原生 Windows 只保证 Dashboard 可启动 (非托管模式), `stop` 直接结束主进程, 无优雅退出与续跑; 未在原生 Windows 实跑.
+- 原生 Windows 只保证 Dashboard 可启动与管理 (非托管模式), `scripts/dashboard.ps1` 提供 start/stop/restart/status 与 `/api/health` 就绪检查; `stop` 直接结束主进程, 无优雅退出与续跑. 由 `TestDashboardPowerShellLifecycle` 在原生 Windows 实跑.
 - R10 未验: 当前只有单卡, 多 rank 的真实训练无法构造; 代理用例只证明进程树与占用语义, 不证明 CUDA/NCCL 行为, 因此多卡不承诺停机续跑.
 - 承诺范围以"支持范围"表为准: 只有 CPU 单进程与单 GPU 单进程两条路径经过真实训练验收.
 - 观测口径: 安全停止时 `runs.status` 会先由 worker 的 `worker_exit` 事件更新, `run_supervisors.released` 在 supervisor 提交终态后才置 1; 判定"已释放"必须等 `released`, 只看 status 会读到中间态.

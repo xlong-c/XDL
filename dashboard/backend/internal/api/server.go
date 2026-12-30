@@ -178,6 +178,8 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 		s.handleSubmitRun(writer, request)
 	case path == "runs/search" && request.Method == http.MethodGet:
 		s.handleSearchRuns(writer, request)
+	case path == "runs/history" && request.Method == http.MethodGet:
+		s.handleRunHistory(writer, request)
 	case path == "peers/runs" && request.Method == http.MethodGet:
 		s.peers.handleList(writer, request)
 	case strings.HasPrefix(path, "peers/runs/") && request.Method == http.MethodGet:
@@ -373,6 +375,10 @@ func (s *Server) handleRunPath(writer http.ResponseWriter, request *http.Request
 	}
 	if len(parts) >= 3 && parts[1] == "artifact" && request.Method == http.MethodGet {
 		s.handleArtifactFile(writer, request, runID, strings.Join(parts[2:], "/"))
+		return
+	}
+	if len(parts) >= 3 && parts[1] == "report" && request.Method == http.MethodGet {
+		s.handleReportFile(writer, request, runID, strings.Join(parts[2:], "/"))
 		return
 	}
 	if len(parts) == 3 && parts[1] == "actions" && request.Method == http.MethodPost {

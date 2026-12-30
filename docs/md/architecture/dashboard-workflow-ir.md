@@ -314,7 +314,7 @@ run 请求体:
 
 工作流不再只属于全局队列. `workflows` 与 `runs` 都带 `project_id` 和 `experiment_id`; 旧记录迁移到 `project_id=default`. 所有读写接口用 `?project_id=<id>&experiment_id=<id>` 显式限定作用域, 缺省只访问默认项目. 跨项目读取 run/workflow/experiment 的详情, 指标, SSE, 产物和续训请求返回 404, 不泄露其他项目内容.
 
-项目根写 `xdl.project.yaml` (`version`, `project_id`, `name`, 相对路径, 环境别名), 不写本机绝对路径. 项目目录与产物目录分别绑定; 运行目录为 `<产物根>/<experiment_id>/<run_id>`. 实验保存 `experiment.yaml`, `workflow.json`, `notes.md`; 保存修订使用 `expected_revision` 做乐观并发控制.
+项目根写 `xdl.project.yaml` (`version`, `project_id`, `name`, 相对路径, 环境别名), 不写本机绝对路径. 可选字段 `python_paths` 列出项目根内的相对目录, `bootstrap_imports` 列出导入时会触发组件注册的点分 Python 模块名. 项目目录与产物目录分别绑定; 运行目录为 `<产物根>/<experiment_id>/<run_id>`. 实验保存 `experiment.yaml`, `workflow.json`, `notes.md`; 保存修订使用 `expected_revision` 做乐观并发控制. 运行目录的摘要文件保留名为 `xdl_summary.json` (旧目录可用 `summary.json`, rescan 时以 `xdl_summary.json` 优先); 用户回调不应占用该文件名.
 
 Python worker 的转换动作与语义预检共用同一协议:
 
@@ -327,6 +327,7 @@ Python worker 的转换动作与语义预检共用同一协议:
 - JSON 导入把 v1 的 `kind/target/params` 显式转成 v2 `type/implementation/fields`, 保留节点 ID, 坐标, 边与设置, 不混用 legacy 字段.
 - YAML 导入先用 OmegaConf 与 XDL schema 解析, 再映射标准字段. 不能证明等价的键进入 `unsupported`/`differences`, 不静默删除; DAG 训练步无法用标准 YAML 表达时 `available=false`.
 - Python 导出默认包用 `setup_from_yaml(BASE/"config.yaml")`; DAG 包用 `WorkflowExecutor.build_setup`; 展开式只支持 schema-v1, 把组件构造与 `optimizer.step()` 写进入口. 所有入口先 `chdir` 到包目录, 不依赖 Dashboard 地址, 数据库或原项目路径.
+- 语义预检 (工作流创建/校验, 实验保存, 组件元信息) 按请求作用域里的项目根启动 worker, 在解析自定义组件前应用该项目声明的 `python_paths` 与 `bootstrap_imports`; 组件元信息缓存按项目根隔离. 脚本模式入口的 `OmegaConf.load` 与 `setup_from_yaml` 配置字面量可被冻结与改写, 可选 `script_args` 作为 `sys.argv[1:]` 传递.
 - 脚本分析只调用 `ast.parse`, 不 import 用户模块, 不执行顶层代码. 副作用, 动态分支, 动态参数和未注册组件都保留源码行并阻止直接运行; 只有经过目录中已注册且端口匹配的显式绑定才可解除阻断.
 
 模板 run 路径 `POST /api/runs` 保持不变, 旧模板不依赖 workflow.
@@ -426,6 +427,7 @@ worker 处理顺序:
 - Worker 捕获训练异常时发可靠的 `run_state` (`state: failed`), 可附带 `failure_digest` 对象: `exception_type`, `stderr_tail` (至多 40 行且限制总字节数) 和可选 `last_batch` (最后上报的 batch 步数/轮次). `GET /api/runs/:id` 可返回同一对象. 无摘要的旧 run 或异常退出继续显示 `error_message`; 不会为生成摘要重复持久化完整日志.
 - `POST /api/runs/:id/actions/rerun` 仅适用于有冻结工作流的 run. 新 run 沿用同一快照, 记录 `parent_run_id` 和 `config.rerun_from_run_id`, 不加载旧 checkpoint. 归档只在已结束的此类 run 上显示 Rerun.
 - `GET /api/runs/:id/events?tail=logs` 仍只回补近端日志. `GET /api/runs/:id/logs/history?before=<event_id>` 反向翻页, `before` 不包含端点且可省略, 返回 `{events, next_before?}`. `GET /api/runs/:id/logs/raw` 以请求开始时的事件 ID 为水位, 按事件 ID 升序流式返回已持久化的 Worker log (UTF-8 纯文本). 三者复用 run 作用域.
+- 报告: `GET /api/runs/:id/artifacts` 会把 run 输出目录 `reports/` 顶层的 `*.md` 和 `*.json` 常规非空文件索引为 `kind: "report"` 的产物, 元数据含 `format` (`markdown`|`json`), `extension`, `size_bytes` 与 `modified_at`; 单次扫描最多 100 个, 不递归子目录, 不跟随符号链接. `GET /api/runs/:id/report/:path` 以 `{path, format, content, size_bytes, modified_at}` 返回 UTF-8 文本, 单文件上限 1 MiB. 错误码: `400 invalid_report_path` (路径非法或子目录), `403 report_type_denied` (扩展名不支持, 空文件或非普通文件), `413 report_too_large`, `404 report_not_found`, `422 report_not_utf8`. 前端在 `Artifacts` 的 `Reports` 区域按需读取: Markdown 仅渲染安全子集 (标题, 列表, 表格, 引用, 围栏代码, 强调与 http(s) 链接, 原始 HTML 作为文本, 不执行), JSON 顶层对象/对象数组渲染为表格 (最多 200 行 50 列) 并对其余结构或非法 JSON 给出文本或错误提示. 训练后自动评估钩子 (post-run evaluation hook) 尚未实现, 报告由外部写入 `reports/`.
 - 产物列表的 `size_bytes` 可为 `null` (未知); `total_size_bytes` 汇总已知大小, `unknown_size_count` 非零表示合计不完整. `delete_allowed` 供 UI 判断是否展示删除入口, 不代替服务端复验. `DELETE /api/runs/:id/artifact/:path` 仅接受 loopback 服务收到的同源 loopback 请求, 每次针对一个已结束 run 的已索引 checkpoint. 目标必须在 run output 内; 可删除常规文件或标准 XDL 平面 PT/safetensors 目录的已知文件, 不跟随链接或重解析点, 不做递归或批量删除. 正被未结束的续训引用时拒绝. 成功从索引移除并写 `artifact_deleted`; `disk_cleanup_complete: false` 表示文件清理未完成, 需查看服务日志.
 
 ### 实验聚合,队列与健康告警
